@@ -18,6 +18,24 @@ static BOOL Count(id value, NSInteger maximum) {
     if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID()) return NO;
     double n=[value doubleValue];return isfinite(n) && n>=0 && n<=maximum && floor(n)==n;
 }
+BOOL BO2UNCPlayerNameValid(NSString *name) {
+    NSString *trimmed=[name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSCharacterSet *allowed=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-."];
+    return name.length>=3 && name.length<=16 && [name isEqual:trimmed] &&
+        ![name.lowercaseString isEqual:@"player"] &&
+        [name rangeOfCharacterFromSet:allowed.invertedSet].location==NSNotFound;
+}
+NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
+    NSString *identifier=server[@"id"];
+    NSCharacterSet *allowed=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"];
+    if(!Text(identifier,7) || [identifier rangeOfCharacterFromSet:allowed.invertedSet].location!=NSNotFound)
+        return @"This server identifier is not supported.";
+    if(![server[@"mode"] isEqual:@"mp"])return @"Zombies joining is not supported yet.";
+    if(![server[@"state"] isEqual:@"match"])return @"This server is in a lobby. Wait for its match to start, then refresh.";
+    if([server[@"locked"] boolValue])return @"Password-protected matches are not supported yet.";
+    if([server[@"players"] integerValue]>=[server[@"max"] integerValue])return @"This server is full. Refresh to check for a free slot.";
+    return nil;
+}
 NSArray<NSDictionary *> *BO2UNCDecodeDirectory(NSData *data, NSError **error) {
     if (error) *error=nil;
     if (data.length>MaxBytes) { if(error)*error=Failure(@"Server list is too large.");return nil; }

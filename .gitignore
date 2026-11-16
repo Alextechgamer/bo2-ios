@@ -44,7 +44,17 @@
 !/ios/UNCDirectory.m
 !/ios/UNCServerBrowser.h
 !/ios/UNCServerBrowser.m
+!/ios/UNCProtocol.h
+!/ios/UNCProtocol.cpp
+!/ios/UNCSession.h
+!/ios/UNCSession.mm
+!/ios/UNCTransport.cpp
 !/ios/tests/
+!/ios/tests/UNCProtocolTests.cpp
+!/ios/tests/UNCTransportTests.cpp
+!/ios/tests/UNCSessionTimeoutTests.mm
+!/ios/tests/unc-transport-stub/
+!/ios/tests/unc-transport-stub/win32_shim.h
 !/ios/tests/UNCDirectoryTests.m
 !/ios/tests/UNCBrowserUITests.swift
 !/ios/assemble_full.py

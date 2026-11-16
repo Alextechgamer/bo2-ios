@@ -14,6 +14,13 @@ int main(void) { @autoreleasepool {
     NSArray *decoded=BO2UNCDecodeDirectory(JSON(@[row]),&error);
     assert(decoded.count==1 && !error);
     assert([decoded[0][@"hostname"] isEqual:@"Test lobby"]);
+    assert(!BO2UNCJoinUnavailableReason(decoded[0]));
+    for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"lobby"},@{@"locked":@YES},@{@"players":@8},@{@"id":@"too-long-id"}]) {
+        NSMutableDictionary *candidate=[decoded[0] mutableCopy];[candidate addEntriesFromDictionary:change];
+        assert(BO2UNCJoinUnavailableReason(candidate));
+    }
+    for(NSString *name in @[@"Alex-iOS",@"Good Name",@"a_b.1",@"1234567890123456"])assert(BO2UNCPlayerNameValid(name));
+    for(NSString *name in @[@"",@"ab",@"Player",@"PLAYER",@"12345678901234567",@"a\"b",@"a\\b",@"a\nb",@"   "])assert(!BO2UNCPlayerNameValid(name));
     NSMutableDictionary *wire=[row mutableCopy];wire[@"players"]=@"2";wire[@"max"]=@"8";wire[@"lock"]=@"0";
     assert(BO2UNCDecodeDirectory(JSON(@[wire]),nil).count==1);
     wire[@"lock"]=@""; // The public directory uses an empty string for unlocked servers.

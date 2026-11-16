@@ -5,8 +5,10 @@ map, game type, host platform and lock indicators. It reads UNC's public HTTPS d
 Refresh is manual or every 30 seconds while visible; leaving the browser or backgrounding
 the app cancels its request. Failed refreshes retain the previous list with a stale warning.
 
-**Browsing is implemented; joining and crossplay are not yet implemented.** No Join button
-is offered. Steam and the existing private-server option remain separate launcher paths.
+**Browsing is implemented; joining and crossplay are still experimental.** Builds whose
+Multiplayer runtime exports the UNC entry points offer experimental joining for unlocked,
+non-full Multiplayer matches. Other builds remain browse-only. Zombies, lobby joins,
+passwords and modded matches are not supported yet. Steam and the existing private-server option remain separate launcher paths.
 The browser does not use Steam credentials or tickets.
 
 ## How the other ports connect
@@ -20,8 +22,34 @@ metadata and mod requirements, obtains the destination, and punches NAT for a di
 route. It then dispatches the game's `join` or `connect` path. Relay handling is separate.
 The web directory contains neither those routes nor the full compatibility metadata.
 
-iOS still needs verified request correlation, identity handling, reply validation,
-socket/relay integration and game protocol compatibility. A playable spawn with advancing
+The experimental native resolver obtains its own per-install identity, exchanges the
+indexer's cookie, rechecks server metadata and requests a direct or relay route. It
+retains the same UDP socket for the game transport. It does not reuse a Steam session.
+The protocol parser checks bounds, sender, selected server ID and route metadata.
+Live directory and route resolution have passed; this does not establish game compatibility.
+
+The transport reproduces the retail three-byte routing header and two-byte checksum.
+Socket tests cover ownership, framing, checksum rejection and fallback to the original
+transport when UNC is inactive or the destination is unrelated. The native session
+resolver compiles for the simulator and has obtained a live route on macOS.
+
+Live tests have received `infoResponse`, `challengeResponse`, `connectResponse` and
+`statresponse`; a server accepted the simulator's connection and stats. A full spawn
+has not been verified. The tested Android client
+advertises `71093125`, while retail computes `1437611153`. Offline comparison found
+matching current field tables and all 44 party fields. Emulating Android's checksum
+routine twice over unchanged tables reproduced both values: its first call loses the
+CRC seed while initializing the CRC table. The experimental adapter supports this
+specific handshake compatibility case only when the directory expects it and the
+game supplies the known retail checksum. Unknown schemas are rejected.
+
+The next observed failure was map/config-string validation before any match fastfile
+loaded. The experimental adapter now prepares map-layout client memory and delivers
+the retail map-loading notification after stats acknowledgement, using validated map
+and game-type metadata from the selected server. Map/config-string checks remain enabled.
+This preparation still needs a successful live gameplay test.
+
+iOS still needs complete NAT/relay integration and game protocol compatibility. A playable spawn with advancing
 snapshots is the crossplay acceptance test. No platform pair has passed that test on iOS.
 
 ## Validation
@@ -34,10 +62,23 @@ On a Mac, from the repository root:
 clang -Werror -fobjc-arc -framework Foundation -Iios \
   ios/UNCDirectory.m ios/tests/UNCDirectoryTests.m -o /tmp/bo2-unc-tests
 /tmp/bo2-unc-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
+  ios/UNCProtocol.cpp ios/tests/UNCProtocolTests.cpp -o /tmp/bo2-unc-protocol-tests
+/tmp/bo2-unc-protocol-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
+  ios/UNCTransport.cpp ios/tests/UNCTransportTests.cpp -o /tmp/bo2-unc-transport-tests
+/tmp/bo2-unc-transport-tests
+
+clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -Iios \
+  ios/UNCSession.mm ios/UNCProtocol.cpp ios/tests/UNCSessionTimeoutTests.mm \
+  -o /tmp/bo2-unc-session-tests
+/tmp/bo2-unc-session-tests
 ```
 
 `ios/tests/UNCBrowserUITests.swift` is an XCTest UI test for a launcher host target. It
-requires the live directory to be available and populated. It covers listing, filters,
+allows an empty or unavailable directory. It covers browser navigation, filters,
 background/resume, dismissal/reopening, Steam play menus and the signed-out Game Files
 path. These navigation checks do not establish a fresh Steam sign-in or live-match result.
 

@@ -1,0 +1,115 @@
+#import "UNCSession.h"
+#include "UNCProtocol.h"
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#include <unistd.h>
+#include <chrono>
+#include <set>
+
+@interface BO2UNCRoute ()
+@property(nonatomic,readwrite) int socketFD;
+@property(nonatomic,readwrite,copy) NSString *host;
+@property(nonatomic,readwrite) uint16_t port;
+@property(nonatomic,readwrite) BOOL relay;
+@property(nonatomic,readwrite,copy) NSDictionary<NSString *,NSString *> *serverInfo;
+@end
+@implementation BO2UNCRoute
+- (instancetype)init {if((self=[super init]))_socketFD=-1;return self;}
+- (void)dealloc {if(_socketFD>=0)close(_socketFD);}
+@end
+@interface BO2UNCSession ()
+@property(atomic) BOOL cancelled;
+@property(nonatomic) BOOL started;
+@property(nonatomic) BOOL finished;
+@end
+@implementation BO2UNCSession
+- (void)cancel {self.cancelled=YES;}
+- (void)resolveServer:(NSString *)serverID mode:(NSString *)mode pin:(NSString *)pin
+               relay:(BOOL)relay completion:(void (^)(BO2UNCRoute *,NSError *))completion {
+    NSAssert(NSThread.isMainThread,@"Main thread required");
+    NSAssert(!self.started,@"Each UNC request is single use");self.started=YES;
+    auto requestDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+    // Bound the user-visible request even when the system DNS resolver stalls.
+    // getaddrinfo itself is not interruptible; its worker drops late results.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if(self.finished || self.cancelled)return;
+        self.finished=YES;self.cancelled=YES;
+        completion(nil,[NSError errorWithDomain:@"BO2UNC" code:3 userInfo:@{NSLocalizedDescriptionKey:@"UNC connection timed out. Refresh and retry."}]);
+    });
+    NSString *identity=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCIdentity"];
+    if(!identity.length){identity=[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""];[NSUserDefaults.standardUserDefaults setObject:identity forKey:@"BO2UNCIdentity"];}
+    std::string idValue=serverID.UTF8String?:"",modeValue=mode.UTF8String?:"",pinValue=pin.UTF8String?:"",uid=identity.UTF8String;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        @autoreleasepool {
+        BO2UNCRoute *result=nil;NSString *failure=@"UNC did not return a route. Try refreshing the server list.";
+        struct Socket {int fd=-1;~Socket(){if(fd>=0)close(fd);}} socket;
+        auto run=[&] {
+            if(!bo2unc::listRequest("-",modeValue,uid) || !bo2unc::joinRequest("-",idValue,relay,uid,pinValue)) {failure=@"Invalid UNC server selection.";return;}
+            addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_DGRAM;addrinfo *resolved=nullptr;
+            int dns=getaddrinfo("connect.unc-bo2.fun","20800",&hints,&resolved);
+            if(dns || !resolved){failure=@"Could not resolve the UNC directory.";return;}
+            sockaddr_in indexer=*reinterpret_cast<sockaddr_in *>(resolved->ai_addr);freeaddrinfo(resolved);
+            if(self.cancelled)return;
+            socket.fd=::socket(AF_INET,SOCK_DGRAM,0);if(socket.fd<0){failure=@"Could not open the UNC connection.";return;}
+            sockaddr_in local{};local.sin_family=AF_INET;local.sin_len=sizeof(local);
+            if(bind(socket.fd,(sockaddr*)&local,sizeof(local))){failure=@"Could not bind the UNC connection.";return;}
+            char indexerText[INET_ADDRSTRLEN];inet_ntop(AF_INET,&indexer.sin_addr,indexerText,sizeof(indexerText));
+            using Clock=std::chrono::steady_clock;
+            auto deadline=requestDeadline,next=Clock::now();
+            std::string cookie="-";std::optional<bo2unc::Server> selected;std::set<unsigned> pages;unsigned total=0,sends=0,challenges=0;
+            while(!self.cancelled && Clock::now()<deadline) {
+                if(Clock::now()>=next && sends<8) {
+                    auto request=selected?bo2unc::joinRequest(cookie,idValue,relay,uid,pinValue):bo2unc::listRequest(cookie,modeValue,uid);
+                    if(!request)return;
+                    if(sendto(socket.fd,request->data(),request->size(),0,(sockaddr*)&indexer,sizeof(indexer))!=ssize_t(request->size())){failure=@"Could not send the UNC request.";return;}
+                    ++sends;next=Clock::now()+std::chrono::milliseconds(900);
+                }
+                pollfd pending{socket.fd,POLLIN,0};if(poll(&pending,1,100)<=0)continue;
+                char bytes[1401];sockaddr_in sender{};socklen_t length=sizeof(sender);
+                ssize_t n=recvfrom(socket.fd,bytes,sizeof(bytes),0,(sockaddr*)&sender,&length);
+                if(n<=0 || sender.sin_family!=AF_INET || sender.sin_addr.s_addr!=indexer.sin_addr.s_addr || sender.sin_port!=indexer.sin_port)continue;
+                auto packet=bo2unc::decode(std::string(bytes,size_t(n)));if(!packet)continue;
+                const auto &fields=packet->fields;
+                if(fields[0]=="cookie" && fields.size()==2 && ++challenges<=3 && bo2unc::listRequest(fields[1],modeValue,uid)) {
+                    cookie=fields[1];next=Clock::now();NSLog(@"[unc-session] directory cookie received");continue;
+                }
+                if(fields[0]=="err") {failure=@"UNC refused the route request. The server may be full, locked, unavailable or require a different client.";return;}
+                if(!selected) {
+                    auto page=bo2unc::page(*packet);if(!page)continue;
+                    if(total && total!=page->total){failure=@"UNC directory changed during the request. Refresh and retry.";return;}
+                    total=page->total;pages.insert(page->number);
+                    for(const auto &server:page->servers)if(server.id==idValue)selected=server;
+                    if(selected) {
+                        auto &info=selected->info;
+                        if(info["mode"]!=modeValue || info["protocol"]!="2091" || info["state"]!="match" ||
+                           !info["mod"].empty() || info["modded"]=="1" || !info["mm"].empty()) {
+                            failure=@"This UNC server needs lobby, mod or protocol support that is not available yet.";return;
+                        }
+                        // Listing retries must not consume the subsequent join budget.
+                        sends=0;next=Clock::now();NSLog(@"[unc-session] selected server metadata received");
+                    } else if(pages.size()==total){failure=@"The selected UNC server is no longer listed.";return;}
+                    continue;
+                }
+                auto route=bo2unc::route(*packet,idValue,indexerText);if(!route)continue;
+                if(route->lobby || !route->info["mm"].empty() || route->info["mods"]=="1") {
+                    failure=@"This UNC route needs lobby or mod support that is not available yet.";return;
+                }
+                NSMutableDictionary *metadata=[NSMutableDictionary new];
+                for(const auto &item:selected->info) {
+                    NSString *key=[[NSString alloc] initWithBytes:item.first.data() length:item.first.size() encoding:NSUTF8StringEncoding];
+                    NSString *value=[[NSString alloc] initWithBytes:item.second.data() length:item.second.size() encoding:NSUTF8StringEncoding];
+                    if(key && value)metadata[key]=value;
+                }
+                result=[BO2UNCRoute new];result.host=[NSString stringWithUTF8String:route->ip.c_str()];result.port=route->port;result.relay=route->relay;
+                result.serverInfo=metadata;result.socketFD=socket.fd;socket.fd=-1;
+                NSLog(@"[unc-session] %@ route ready",result.relay?@"relay":@"direct");return;
+            }
+        };
+        run();
+        NSError *error=result?nil:[NSError errorWithDomain:@"BO2UNC" code:2 userInfo:@{NSLocalizedDescriptionKey:failure}];
+        dispatch_async(dispatch_get_main_queue(),^{if(!self.cancelled && !self.finished){self.finished=YES;completion(result,error);}});
+        }
+    });
+}
+@end

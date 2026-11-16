@@ -15,6 +15,11 @@
 #include <string>
 #include <vector>
 
+extern "C" bool bo2_unc_active();
+extern "C" bool bo2_unc_is_peer_text(const char*);
+extern "C" void *bo2_unc_send(State*,uint32_t,void*);
+extern "C" void *bo2_unc_receive(State*,uint32_t,void*);
+
 extern "C" void *pluto_original_send(State*, uint32_t, void*);
 extern "C" void *pluto_original_receive(State*, uint32_t, void*);
 extern "C" void *pluto_original_ui_dispatch(State*, uint32_t, void*);
@@ -179,6 +184,15 @@ bool privateConnectCommand(const State& s) {
     if(level>=8 || win32_mem_read32(cmd+0x84+4*level)!=2) return false;
     uint32_t argv=win32_mem_read32(cmd+0xa4+4*level);
     uint32_t arg=argv?win32_mem_read32(argv+4):0;
+    if(bo2_unc_active()) {
+        char text[INET_ADDRSTRLEN+6]={};
+        if(!arg || uint64_t(arg)+sizeof(text)>UINT32_MAX)return false;
+        for(size_t i=0;i<sizeof(text);++i) {
+            text[i]=char(win32_mem_read8(arg+i));
+            if(!text[i])return bo2_unc_is_peer_text(text);
+        }
+        return false;
+    }
     char ip[INET_ADDRSTRLEN],endpoint[INET_ADDRSTRLEN+6];
     if(!arg || !inet_ntop(AF_INET,&peerIP,ip,sizeof ip)) return false;
     int n=snprintf(endpoint,sizeof endpoint,"%s:%u",ip,unsigned(peerPort));
@@ -239,9 +253,10 @@ Member tableValue(uint32_t table,const char *key) {
 }
 }
 
+extern "C" bool bo2_pluto_active(){return configured;}
 extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB) {
     std::lock_guard<std::mutex> guard(lock);
-    if(configured || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
+    if(configured || bo2_unc_active() || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
     peerPort=port;usb=useUSB;
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_len=sizeof(addr);
     int fd=socket(AF_INET,useUSB?SOCK_STREAM:SOCK_DGRAM,0);
@@ -261,6 +276,7 @@ extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB) {
 }
 
 extern "C" void *bo2_pluto_send(State *s,uint32_t pc,void *mem){
+    if(bo2_unc_active())return bo2_unc_send(s,pc,mem);
     uint32_t addr=s->gpr.rsp.dword+16;
     if(!configured || win32_mem_read32(addr)!=peerIP.s_addr ||
        (win32_mem_read32(addr+4)&65535)!=peerPort || win32_mem_read32(addr+8)!=4)
@@ -304,6 +320,7 @@ extern "C" void *bo2_pluto_send(State *s,uint32_t pc,void *mem){
 }
 
 extern "C" void *bo2_pluto_receive(State *s,uint32_t pc,void *mem){
+    if(bo2_unc_active())return bo2_unc_receive(s,pc,mem);
     if(!configured) return pluto_original_receive(s,pc,mem);
     Packet p;
     std::array<uint8_t,20> sender;
@@ -374,11 +391,14 @@ extern "C" void *bo2_pluto_server_id(State *s,uint32_t pc,void *mem){
 extern "C" void *bo2_pluto_client_memory(State *s,uint32_t pc,void *mem){
     uint32_t sp=s->gpr.rsp.dword;
     constexpr uint32_t connectCaller=BO2_PLUTONIUM_ZOMBIES?0x556f3c:0x554ffc;
-    if(configured && win32_mem_read32(sp)==connectCaller && win32_arg(*s,1)==3 &&
+    if((configured || bo2_unc_active()) && win32_mem_read32(sp)==connectCaller && win32_arg(*s,1)==3 &&
        privateConnectCommand(*s)){
         // CL_InitCGame requests layout 2. Allocate it before connecting so
         // that its later call reuses the live netchan and snapshot buffers.
         win32_mem_write32(sp+8,2);
+        // The Android direct-join path activates its local slots before asking
+        // for map-layout client memory. Console connect omits the lobby step.
+        if(bo2_unc_active())activateLocalSlot(s,mem);
         fprintf(stderr,"[Plutonium LAN] requested map client memory before connect\n");
     }
     return pluto_original_client_memory(s,pc,mem);
@@ -509,7 +529,7 @@ extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
 #endif
 
 extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
-    if(configured && phase!=Phase::Idle){
+    if((configured && phase!=Phase::Idle) || bo2_unc_active()){
         const char *event=(const char*)win32_guest_ptr(win32_arg(*s,1));
         const char *root=(const char*)win32_guest_ptr(win32_arg(*s,0));
         uint32_t vm=win32_arg(*s,2);

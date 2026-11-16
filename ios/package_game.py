@@ -33,12 +33,16 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
     mode_dirs = {mode: (lan_root if lan_root and mode in ("mps", "zms") else root/"device") / mode for mode in MODES}
     # A mode joins private servers when its link left the converted memory sections next to the framework.
     private = {mode: mode != "sps" and (bool(lan_root) or (mode_dirs[mode]/"pluto_pe_sections.bin").is_file()) for mode in MODES}
+    unc_joining = False
     for mode, mode_dir in mode_dirs.items():
         binary = mode_dir/(mode+".framework")/mode
         sections = root/"conversion/boot_cache"/mode/"pe_sections.bin"
         if not sections.is_file() or not binary.is_file():
             raise RuntimeError(f"Missing full {mode} framework or PE sections")
         exports = subprocess.check_output(["xcrun","nm","-gUj",str(binary)],text=True).splitlines()
+        if mode == "mps":
+            unc_joining = {"_bo2_unc_start", "_bo2_unc_set_netfield_checksum", "_bo2_unc_set_map",
+                           "_bo2_cmd_queue", "_ios_game_event"} <= set(exports)
         if not {"_bo2_ios_start","_bo2_ios_create_surface"} <= set(exports):
             raise ValueError(f"Incomplete {mode} runtime")
         if private[mode]:
@@ -51,11 +55,12 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                   INFOPLIST_KEY_UILaunchScreen_Generation="YES",INFOPLIST_KEY_UIRequiresFullScreen="YES",
                   INFOPLIST_KEY_UISupportedInterfaceOrientations="UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
                   CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.1",IPHONEOS_DEPLOYMENT_TARGET="16.0",
-                  SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h")
+                  SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h",
+                  CLANG_CXX_LANGUAGE_STANDARD="c++17")
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
-                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","GameFileImport.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
+                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","UNCSession.mm","UNCProtocol.cpp","GameFileImport.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
                  dependencies=[{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"}],settings={"base":settings})})
     out.parent.mkdir(parents=True,exist_ok=True)
@@ -77,6 +82,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(src/"SteamInstaller.h",stage/"SteamInstaller.h")
         for name in ("TouchOverlay.h","TouchOverlay.m"): shutil.copyfile(src/name,stage/name)
         for name in ("UNCDirectory.h","UNCDirectory.m","UNCServerBrowser.h","UNCServerBrowser.m"): shutil.copyfile(src/name,stage/name)
+        for name in ("UNCSession.h","UNCSession.mm","UNCProtocol.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
         for name in ("GameFileImport.h","GameFileImport.m"): shutil.copyfile(src/name,stage/name)
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")
         shutil.copyfile(src/"SteamRuntimeProvider.h",stage/"SteamRuntimeProvider.h")
@@ -102,6 +108,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         info_path=app/"Info.plist"
         info=plistlib.loads(info_path.read_bytes())
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
+        info["BO2UNCJoiningEnabled"] = unc_joining
         # Without this an iPhone shows at most 60 frames a second, whatever the game's own limit is.
         info["CADisableMinimumFrameDurationOnPhone"] = True
         info["UIFileSharingEnabled"] = True

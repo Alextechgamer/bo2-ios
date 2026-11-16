@@ -22,7 +22,7 @@
     _status=[UILabel new];_status.numberOfLines=0;_status.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     _status.text=@"Loading server list…";_status.accessibilityIdentifier=@"unc-status";
     UILabel *notice=[UILabel new];notice.numberOfLines=0;notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    notice.text=@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
+    notice.text=self.joinServer?@"Experimental Multiplayer joining. Select an unlocked match to try connecting. Crossplay is still being tested. Steam play remains available from the launcher.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
     UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_filter,notice,_status]];
     header.axis=UILayoutConstraintAxisVertical;header.spacing=8;header.layoutMargins=UIEdgeInsetsMake(12,16,12,16);header.layoutMarginsRelativeArrangement=YES;
     self.tableView.tableHeaderView=header;
@@ -95,6 +95,33 @@
     NSDictionary *platforms=@{@"pc":@"PC",@"android":@"Android",@"switch":@"Switch",@"nx":@"Switch / Android",@"wiiu":@"Wii U"};
     cell.detailTextLabel.text=[NSString stringWithFormat:@"%@ · %@ · %@ · %@\n%@",[r[@"mode"] isEqual:@"mp"]?@"Multiplayer":@"Zombies",
         r[@"mapname"],r[@"gametype"],platforms[r[@"plat"]]?:@"Unknown platform",[r[@"state"] isEqual:@"match"]?@"In match":[r[@"state"] isEqual:@"lobby"]?@"In lobby":@"Unknown state"];
-    cell.selectionStyle=UITableViewCellSelectionStyleNone;return cell;
+    cell.selectionStyle=self.joinServer?UITableViewCellSelectionStyleDefault:UITableViewCellSelectionStyleNone;return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if(!self.joinServer || indexPath.row>=_rows.count)return;
+    NSDictionary *server=[_rows[indexPath.row] copy];
+    NSString *reason=BO2UNCJoinUnavailableReason(server);
+    UIAlertController *prompt=[UIAlertController alertControllerWithTitle:reason?@"Cannot Join":@"Join UNC Match"
+        message:reason?:@"Choose a player name. This experimental connection may fail; reopen the app to retry."
+        preferredStyle:UIAlertControllerStyleAlert];
+    if(reason){[prompt addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];}
+    else {
+        [prompt addTextFieldWithConfigurationHandler:^(UITextField *field){
+            field.placeholder=@"Player name";field.text=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
+            field.autocorrectionType=UITextAutocorrectionTypeNo;field.autocapitalizationType=UITextAutocapitalizationTypeNone;
+        }];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Join" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+            NSString *name=[prompt.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if(!BO2UNCPlayerNameValid(name)) {
+                self->_status.text=@"Use 3–16 letters, numbers, spaces, underscores, periods or hyphens. Choose a name other than Player.";return;
+            }
+            [NSUserDefaults.standardUserDefaults setObject:name forKey:@"BO2UNCPlayerName"];
+            void (^join)(NSDictionary *,NSString *)=self.joinServer;
+            [self dismissViewControllerAnimated:YES completion:^{if(join)join(server,name);}];
+        }]];
+    }
+    [self presentViewController:prompt animated:YES completion:nil];
 }
 @end

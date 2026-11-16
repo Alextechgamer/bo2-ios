@@ -1,0 +1,178 @@
+// UNC datagram transport. No Plutonium framing or Steam ticket rewriting.
+// Configuration is performed before guest entry; the UDP socket is duplicated
+// so the indexer route and game packets retain the same NAT mapping.
+#include "win32_shim.h"
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+extern "C" void *pluto_original_send(State*,uint32_t,void*);
+extern "C" void *pluto_original_receive(State*,uint32_t,void*);
+extern "C" bool bo2_pluto_active();
+namespace {
+std::atomic<int> channel{-1};
+sockaddr_in endpoint{};
+std::array<uint8_t,20> guestPeer{};
+bool haveGuestPeer=false;
+std::mutex mutex;
+uint32_t expectedNetFields=1437611153;
+std::string mapNotification;
+bool pendingMap=false;
+uint8_t mapRoute=4;
+void result(State &s,uint32_t value){s.gpr.rax.dword=value;win32_cdecl_ret(s);}
+// Retail Sys_Checksum: big-endian pairs, but an odd final byte is unshifted.
+uint16_t checksum(const uint8_t *data,size_t size) {
+    uint32_t sum=0;
+    while(size>=2){sum+=(uint32_t(data[0])<<8)|data[1];data+=2;size-=2;}
+    if(size)sum+=*data;
+    while(sum>>16)sum=(sum&65535)+(sum>>16);
+    return uint16_t(~sum);
+}
+void logPacket(const char *direction,const uint8_t *data,size_t size) {
+    if(size<5 || memcmp(data,"\xff\xff\xff\xff",4))return;
+    char command[33]={};size_t n=0;
+    while(n<32 && n+4<size && data[n+4]>32 && data[n+4]<127){command[n]=data[n+4];++n;}
+    fprintf(stderr,"[unc-game] %s %s bytes=%zu\n",direction,command,size);
+}
+}
+extern "C" bool bo2_unc_active(){return channel.load()>=0;}
+extern "C" bool bo2_unc_set_map(const char *map,const char *type) {
+    std::lock_guard<std::mutex> guard(mutex);
+    auto valid=[](const char *text,size_t maximum) {
+        if(!text || !*text)return false;
+        size_t n=0;
+        for(;text[n];++n)if(n>=maximum || !((text[n]>='a'&&text[n]<='z') ||
+            (text[n]>='0'&&text[n]<='9') || text[n]=='_'))return false;
+        return true;
+    };
+    if(channel.load()>=0 || !valid(map,63) || strncmp(map,"mp_",3) || !valid(type,31))return false;
+    mapNotification=std::string("\xff\xff\xff\xff" "loadingnewmap\n")+map+"\n"+type;
+    return true;
+}
+extern "C" bool bo2_unc_is_peer_text(const char *text) {
+    if(channel.load()<0 || !text)return false;
+    char ip[INET_ADDRSTRLEN],address[INET_ADDRSTRLEN+6];
+    if(!inet_ntop(AF_INET,&endpoint.sin_addr,ip,sizeof ip))return false;
+    snprintf(address,sizeof address,"%s:%u",ip,unsigned(ntohs(endpoint.sin_port)));
+    return !strcmp(address,text);
+}
+extern "C" bool bo2_unc_set_netfield_checksum(uint32_t value) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(channel.load()>=0 || (value!=1437611153 && value!=71093125))return false;
+    expectedNetFields=value;return true;
+}
+extern "C" bool bo2_unc_start(int socketFD,const char *ip,uint16_t port) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(channel.load()>=0 || bo2_pluto_active() || socketFD<0 || !ip || !port)return false;
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_len=sizeof(address);address.sin_port=htons(port);
+    if(inet_pton(AF_INET,ip,&address.sin_addr)!=1)return false;
+    int type=0;socklen_t size=sizeof(type);
+    if(getsockopt(socketFD,SOL_SOCKET,SO_TYPE,&type,&size) || type!=SOCK_DGRAM)return false;
+    int fd=dup(socketFD);if(fd<0)return false;
+    if(fcntl(fd,F_SETFL,fcntl(fd,F_GETFL,0)|O_NONBLOCK)<0){close(fd);return false;}
+    endpoint=address;haveGuestPeer=false;pendingMap=false;channel.store(fd);
+    fprintf(stderr,"[unc-game] UDP route installed\n");return true;
+}
+extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
+    uint32_t address=s->gpr.rsp.dword+16;
+    if(channel.load()<0 || win32_mem_read32(address)!=endpoint.sin_addr.s_addr ||
+       (win32_mem_read32(address+4)&65535)!=ntohs(endpoint.sin_port) || win32_mem_read32(address+8)!=4)
+        return pluto_original_send(s,pc,mem);
+    std::lock_guard<std::mutex> guard(mutex);
+    uint32_t count=win32_arg(*s,1),pointer=win32_arg(*s,2);
+    // A resolved match route is a server endpoint (NS_SERVER=4). The retail
+    // direct-connect command leaves localNetID=0 until the first response.
+    uint32_t source=win32_arg(*s,0),target=4;
+    if(!count || count>1264 || source>4 || uint64_t(pointer)+count>UINT32_MAX){result(*s,0);return mem;}
+    std::array<uint8_t,65536> bytes;
+    for(size_t i=0;i<guestPeer.size();++i)guestPeer[i]=win32_mem_read8(address+i);
+    haveGuestPeer=true;
+    // PC-derived UNC ports use g_clientPlatform=0: BigShort is ShortNoSwap.
+    bytes[0]=0x57;bytes[1]=4;bytes[2]=uint8_t((target<<4)|source);
+    for(uint32_t i=0;i<count;++i)bytes[i+3]=win32_mem_read8(pointer+i);
+    if(count>=12 && !memcmp(bytes.data()+3,"\xff\xff\xff\xff" "connect ",12)) {
+        std::string payload(reinterpret_cast<char*>(bytes.data()+3),count);
+        auto begin=payload.find('"'),end=begin==payload.npos?payload.npos:payload.find('"',begin+1);
+        if(end==payload.npos){result(*s,0);return mem;}
+        size_t value=payload.npos,limit=payload.npos,pos=begin+1;
+        bool valid=true;
+        while(pos<end) {
+            if(payload[pos]!='\\'){valid=false;break;}
+            size_t split=payload.find('\\',pos+1);
+            if(split==payload.npos || split>=end || split==pos+1){valid=false;break;}
+            size_t next=payload.find('\\',split+1);
+            if(next==payload.npos || next>end)next=end;
+            if(payload.compare(pos+1,split-pos-1,"netfieldchk")==0) {
+                if(value!=payload.npos){valid=false;break;}
+                value=split+1;limit=next;
+            }
+            pos=next;
+        }
+        if(!valid || value==payload.npos || payload.substr(value,limit-value)!="1437611153") {
+            fprintf(stderr,"[unc-game] unsupported local netfield schema\n");result(*s,0);return mem;
+        }
+        // Android's first CRC call loses the seed when it initializes the CRC
+        // table. Its second call returns the retail digest over identical field
+        // and party tables. Adapt only this verified schema's handshake digest.
+        if(expectedNetFields==71093125) {
+            payload.replace(value,limit-value,"71093125");count=uint32_t(payload.size());
+            memcpy(bytes.data()+3,payload.data(),count);
+            fprintf(stderr,"[unc-game] using verified first-call CRC compatibility\n");
+        }
+    }
+    uint16_t check=checksum(bytes.data()+3,count);
+    bytes[count+3]=uint8_t(check);bytes[count+4]=uint8_t(check>>8);
+    ssize_t sent=sendto(channel.load(),bytes.data(),count+5,0,(sockaddr*)&endpoint,sizeof(endpoint));
+    logPacket("send",bytes.data()+3,count);result(*s,sent==count+5);return mem;
+}
+extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
+    if(channel.load()<0)return pluto_original_receive(s,pc,mem);
+    std::unique_lock<std::mutex> guard(mutex);
+    std::array<uint8_t,65536> bytes;sockaddr_in sender{};
+    for(int attempt=0;haveGuestPeer && attempt<8;++attempt) {
+        socklen_t size=sizeof(sender);
+        ssize_t count;
+        bool synthetic=pendingMap;
+        if(synthetic) {
+            // Direct UNC joins preload the directory's map. Deliver the retail
+            // loading notification after stats are acknowledged, before reading
+            // any queued gamestate. No map/config checksum checks are disabled.
+            bytes[0]=0x57;bytes[1]=4;bytes[2]=mapRoute;
+            memcpy(bytes.data()+3,mapNotification.data(),mapNotification.size());
+            uint16_t check=checksum(bytes.data()+3,mapNotification.size());
+            count=ssize_t(mapNotification.size()+5);
+            bytes[count-2]=uint8_t(check);bytes[count-1]=uint8_t(check>>8);
+            sender=endpoint;
+        } else count=recvfrom(channel.load(),bytes.data(),bytes.size(),0,(sockaddr*)&sender,&size);
+        if(count<=0)break;
+        if(sender.sin_family!=AF_INET || sender.sin_addr.s_addr!=endpoint.sin_addr.s_addr || sender.sin_port!=endpoint.sin_port)continue;
+        if(count==12 && !memcmp(bytes.data(),"T6PUNCH\2",8)) {
+            memcpy(bytes.data(),"T6PACK!\2",8);
+            sendto(channel.load(),bytes.data(),12,0,(sockaddr*)&endpoint,sizeof(endpoint));continue;
+        }
+        if(count<6 || bytes[0]!=0x57 || bytes[1]!=4 || (bytes[2]&15)>4 || (bytes[2]>>4)>4)continue;
+        size_t payload=size_t(count)-5;
+        uint16_t check=checksum(bytes.data()+3,payload);
+        if(bytes[count-2]!=uint8_t(check) || bytes[count-1]!=uint8_t(check>>8))continue;
+        uint32_t from=win32_arg(*s,0),message=win32_arg(*s,1),dest=win32_mem_read32(message+8);
+        if(payload>win32_mem_read32(message+16) || uint64_t(dest)+payload>UINT32_MAX){result(*s,0);return mem;}
+        for(size_t i=0;i<payload;++i)win32_mem_write8(dest+i,bytes[i+3]);
+        for(size_t i=0;i<guestPeer.size();++i)win32_mem_write8(from+i,guestPeer[i]);
+        win32_mem_write32(from+12,bytes[2]&15);
+        win32_mem_write8(from+16,0x57);win32_mem_write8(from+17,4);
+        win32_mem_write32(message+20,uint32_t(payload));win32_mem_write32(message+28,0);win32_mem_write32(message+44,bytes[2]>>4);
+        if(synthetic){pendingMap=false;mapNotification.clear();}
+        else if(!mapNotification.empty() && payload>=16 &&
+           !memcmp(bytes.data()+3,"\xff\xff\xff\xff" "statresponse",16) &&
+           (payload==16 || bytes[19]<=32)) {pendingMap=true;mapRoute=bytes[2];}
+        logPacket("receive",bytes.data()+3,payload);result(*s,1);return mem;
+    }
+    guard.unlock();return pluto_original_receive(s,pc,mem);
+}

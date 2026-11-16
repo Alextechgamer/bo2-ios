@@ -187,7 +187,11 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
             f".globl _pluto_original_{name}\n_pluto_original_{name}:\n.rept 6\n nop\n.endr\n" for name in targets)+lua_asm)
         trampoline = output/"entry.o"
         run(clang+["-c",str(asm),"-o",str(trampoline)])
-        transport = [shim,trampoline]
+        unc = output/"unc.o"
+        run(clang+["-std=c++17","-O2","-DADDRESS_SIZE_BITS=32",
+            "-I"+str(tc/"remill/include"),"-I"+str(src/"runtime/win32"),
+            "-c",str(root/"ios/UNCTransport.cpp"),"-o",str(unc)])
+        transport = [shim,trampoline,unc]
     framework = output/(mode+".framework")
     framework.mkdir(exist_ok=True)
     binary=framework/mode

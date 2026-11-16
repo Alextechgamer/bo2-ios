@@ -4,6 +4,7 @@
 #import "SteamSignInBridge.h"
 #import "TouchOverlay.h"
 #import "UNCServerBrowser.h"
+#import "UNCSession.h"
 #import "GameFileImport.h"
 #include <dlfcn.h>
 #include <unistd.h>
@@ -268,6 +269,10 @@ static void EndRunLog(void) {
     NSString *_server;
     uint16_t _port;
     BOOL _wired;
+    NSString *_uncServerID;
+    NSString *_uncPlayerName;
+    BO2UNCSession *_uncSession;
+    BOOL _gameEnded;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -465,7 +470,25 @@ static void EndRunLog(void) {
 - (void)browseUNC {
     if (_checking || _started || _installer) return;
     BO2UNCServerBrowser *browser=[[BO2UNCServerBrowser alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    if([[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue]) {
+        __weak typeof(self) weakSelf=self;
+        browser.joinServer=^(NSDictionary *server,NSString *name){
+            typeof(self) self=weakSelf;if(!self || self->_started || self->_checking)return;
+            self->_uncServerID=server[@"id"];self->_uncPlayerName=name;
+            self->_server=nil;self->_onlineRequested=NO;
+            [self startLocal:@"mps"];
+        };
+    }
     [self presentViewController:[[UINavigationController alloc] initWithRootViewController:browser] animated:YES completion:nil];
+}
+- (void)uncConnectionFailed:(NSString *)message {
+    NSLog(@"[unc-session] connection did not start");
+    if(_gameEnded)return;
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"UNC Connection"
+        message:[message stringByAppendingString:@" Reopen the app to select another server or play with Steam."]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)pickServer {
     if (_checking || _started || _installer) return;
@@ -494,6 +517,7 @@ static void EndRunLog(void) {
 }
 - (void)join:(NSString *)mode address:(NSString *)input {
     if (_checking || _started || _installer) return;
+    _uncServerID=nil;_uncPlayerName=nil;
     NSArray<NSString *> *parts = [[input stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsSeparatedByString:@":"];
     struct in_addr ip;
@@ -561,6 +585,7 @@ static void EndRunLog(void) {
 }
 - (void)choose:(UIButton *)sender {
     if (_checking) return;
+    _uncServerID=nil;_uncPlayerName=nil;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
     if ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]) {
@@ -666,6 +691,8 @@ static void EndRunLog(void) {
     _steamLaunch = nil;
 }
 - (void)startSteam:(NSString *)mode {
+    if (_installer || _started || _checking || !Modes()[mode]) return;
+    _uncServerID=nil;_uncPlayerName=nil;
     [self startSteam:mode online:NO];
 }
 - (void)startSteam:(NSString *)mode online:(BOOL)online {
@@ -760,8 +787,44 @@ static void EndRunLog(void) {
             QueueConnect(handle,queue,command,mp,2);
         });
     }
+    if(_uncServerID) {
+        bool (*uncStart)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_start");
+        bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
+        bool (*map)(const char*,const char*)=dlsym(handle,"bo2_unc_set_map");
+        void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
+        void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
+        if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
+            _status.text=@"This runtime does not support UNC Multiplayer joining.";return;
+        }
+        NSTimeInterval delay=Delay(@"BO2ConnectDelay",65);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(30,delay-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            if(!self->_started || self->_gameEnded)return;
+            post(0x100,13,1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{post(0x101,13,0xc0000001);});
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            if(!self->_started || self->_gameEnded)return;
+            // Resolve after startup, so the route's NAT socket stays fresh.
+            self->_uncSession=[BO2UNCSession new];
+            [self->_uncSession resolveServer:self->_uncServerID mode:@"mp" pin:nil relay:NO
+                completion:^(BO2UNCRoute *route,NSError *failure){
+                self->_uncSession=nil;if(self->_gameEnded)return;
+                if(!route){[self uncConnectionFailed:failure.localizedDescription];return;}
+                NSString *checksum=route.serverInfo[@"netfieldchk"];
+                if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
+                   !compat(checksum.intValue) || !map([route.serverInfo[@"mapname"] UTF8String],[route.serverInfo[@"gametype"] UTF8String]) ||
+                   !uncStart(route.socketFD,route.host.UTF8String,route.port)) {
+                    [self uncConnectionFailed:@"This server's connection format is not supported."];return;
+                }
+                NSString *command=[NSString stringWithFormat:@"connect %@:%u",route.host,(unsigned)route.port];
+                QueueConnect(handle,queue,command,YES,0);
+            }];
+        });
+    }
     _started = YES;
+    _gameEnded = NO;
     if (_steamLaunch.personaName.length) setenv("BO2_NAME",_steamLaunch.personaName.UTF8String,1);
+    if (_uncPlayerName.length) setenv("BO2_NAME",_uncPlayerName.UTF8String,1);
     if (_steamLaunch) setenv("BO2_DW_TRACE","0",1);   // keep network payloads out of the saved log
     BeginRunLog();
     fprintf(stderr, "[fps-session] build=%s mode=%s\n",
@@ -800,6 +863,7 @@ static void EndRunLog(void) {
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
         dispatch_async(dispatch_get_main_queue(), ^{
+            self->_gameEnded=YES;[self->_uncSession cancel];self->_uncSession=nil;
             [self finishSteamLaunch];
             [touch removeFromSuperview];
             [surface removeFromSuperview];
