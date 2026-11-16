@@ -1,6 +1,6 @@
 # UNC browser and crossplay integration
 
-Status: proposed specification; design direction approved, implementation pending review.
+Status: specification approved by the user; implementation in progress.
 
 ## Outcome and constraints
 

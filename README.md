@@ -44,6 +44,9 @@ password or a QR code and Steam Guard, and hands the game a real Steam identity,
 app tickets. With that, the stock game client reaches the official online service and joins public matches. A
 second transport joins LAN-mode private servers by address, over Wi-Fi or through a Mac over USB.
 
+The launcher also includes a [UNC server browser](docs/UNC.md). Discovery is implemented; UNC joining and
+crossplay are still in development.
+
 Because iOS forbids JIT, the static translation is what makes this possible at all: the app is ordinary signed
 ARM64 code.
 

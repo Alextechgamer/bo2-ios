@@ -1,0 +1,102 @@
+#import "UNCDirectory.h"
+#include <math.h>
+
+static const NSUInteger MaxBytes=1024*1024;
+static NSError *Failure(NSString *message) {
+    return [NSError errorWithDomain:@"BO2UNC" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
+}
+static BOOL Text(id value, NSUInteger maximum) {
+    return [value isKindOfClass:NSString.class] && [value length]>0 && [value length]<=maximum &&
+        [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location==NSNotFound;
+}
+static BOOL Count(id value, NSInteger maximum) {
+    if ([value isKindOfClass:NSString.class]) {
+        if (![value length] || [value length]>4 ||
+            [value rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location!=NSNotFound) return NO;
+        return [value integerValue]<=maximum;
+    }
+    if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value)==CFBooleanGetTypeID()) return NO;
+    double n=[value doubleValue];return isfinite(n) && n>=0 && n<=maximum && floor(n)==n;
+}
+NSArray<NSDictionary *> *BO2UNCDecodeDirectory(NSData *data, NSError **error) {
+    if (error) *error=nil;
+    if (data.length>MaxBytes) { if(error)*error=Failure(@"Server list is too large.");return nil; }
+    id root=[NSJSONSerialization JSONObjectWithData:data options:0 error:error];
+    if (![root isKindOfClass:NSArray.class] || [root count]>1000) {
+        if(error)*error=Failure(@"Server list has an unsupported format.");return nil;
+    }
+    NSMutableArray *rows=[NSMutableArray new];NSMutableSet *ids=[NSMutableSet new];
+    for(id raw in root) {
+        if (![raw isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *r=raw;
+        if (!Text(r[@"id"],64) || !Text(r[@"hostname"],256) ||
+            ![@[@"mp",@"zm"] containsObject:r[@"mode"]?:@""] ||
+            !Text(r[@"mapname"],128) || !Text(r[@"gametype"],64) ||
+            !Text(r[@"plat"],64) || !Text(r[@"state"],32) ||
+            !Count(r[@"players"],1024) || !Count(r[@"max"],1024) ||
+            [r[@"max"] integerValue]<1 || [r[@"players"] integerValue]>[r[@"max"] integerValue]) continue;
+        id lock=r[@"lock"];
+        BOOL locked=[lock isEqual:@"1"] || (Count(lock,1) && [lock integerValue]==1);
+        if (!locked && ![lock isEqual:@""] && ![lock isEqual:@"0"] && !(Count(lock,1) && [lock integerValue]==0)) continue;
+        if ([ids containsObject:r[@"id"]]) continue;
+        [ids addObject:r[@"id"]];
+        NSMutableDictionary *row=[NSMutableDictionary new];
+        for(NSString *key in @[@"id",@"hostname",@"mode",@"mapname",@"gametype",@"plat",@"state",@"players",@"max"])
+            row[key]=[r[key] copy];
+        row[@"players"]=@([r[@"players"] integerValue]);row[@"max"]=@([r[@"max"] integerValue]);
+        row[@"locked"]=@(locked);[rows addObject:[row copy]];
+    }
+    if ([root count] && !rows.count) {if(error)*error=Failure(@"No supported records in the server list.");return nil;}
+    return [rows copy];
+}
+
+@interface BO2UNCDirectoryRequest () <NSURLSessionDataDelegate>
+@property(nonatomic,strong) NSURLSession *session;
+@property(nonatomic,strong) NSMutableData *bytes;
+@property(nonatomic,copy) void (^completion)(NSArray *, NSError *);
+@end
+@implementation BO2UNCDirectoryRequest
+- (void)start:(void (^)(NSArray<NSDictionary *> *, NSError *))completion {
+    NSAssert(NSThread.isMainThread,@"Main thread required");
+    [self cancel];self.completion=completion;self.bytes=[NSMutableData new];
+    NSURLSessionConfiguration *config=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    config.timeoutIntervalForRequest=10;config.timeoutIntervalForResource=10;
+    config.requestCachePolicy=NSURLRequestReloadIgnoringLocalCacheData;
+    config.URLCache=nil;config.HTTPCookieStorage=nil;
+    self.session=[NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:NSOperationQueue.mainQueue];
+    [[self.session dataTaskWithURL:[NSURL URLWithString:@"https://unc-bo2.fun/api/servers"]] resume];
+}
+- (void)cancel {
+    NSAssert(NSThread.isMainThread,@"Main thread required");
+    self.completion=nil;[self.session invalidateAndCancel];self.session=nil;self.bytes=nil;
+}
+- (void)finish:(NSArray *)rows error:(NSError *)error {
+    void (^completion)(NSArray *,NSError *)=self.completion;
+    [self cancel];if(completion)completion(rows,error);
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    // Do not redirect directory traffic to an unrelated service.
+    completionHandler(nil);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task
+ didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    if(session!=self.session) {completionHandler(NSURLSessionResponseCancel);return;}
+    BOOL valid=[response isKindOfClass:NSHTTPURLResponse.class] && [(NSHTTPURLResponse *)response statusCode]==200;
+    if(!valid || response.expectedContentLength>(int64_t)MaxBytes) {
+        completionHandler(NSURLSessionResponseCancel);[self finish:nil error:Failure(@"UNC server list is unavailable.")];return;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
+    if(session!=self.session)return;
+    if(data.length>MaxBytes-self.bytes.length) {[self finish:nil error:Failure(@"Server list is too large.")];return;}
+    [self.bytes appendData:data];
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if(session!=self.session)return;
+    NSArray *rows=nil;if(!error)rows=BO2UNCDecodeDirectory(self.bytes,&error);
+    [self finish:rows error:error];
+}
+@end

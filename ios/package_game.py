@@ -55,7 +55,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
-                 sources=["FullGame.m","TouchOverlay.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
+                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","GameFileImport.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
                  dependencies=[{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"}],settings={"base":settings})})
     out.parent.mkdir(parents=True,exist_ok=True)
@@ -76,6 +76,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(src/"FullGame.m",stage/"FullGame.m")
         shutil.copyfile(src/"SteamInstaller.h",stage/"SteamInstaller.h")
         for name in ("TouchOverlay.h","TouchOverlay.m"): shutil.copyfile(src/name,stage/name)
+        for name in ("UNCDirectory.h","UNCDirectory.m","UNCServerBrowser.h","UNCServerBrowser.m"): shutil.copyfile(src/name,stage/name)
+        for name in ("GameFileImport.h","GameFileImport.m"): shutil.copyfile(src/name,stage/name)
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")
         shutil.copyfile(src/"SteamRuntimeProvider.h",stage/"SteamRuntimeProvider.h")
         shutil.copyfile(src/"SwiftBridge.h",stage/"SwiftBridge.h")
@@ -102,6 +104,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
         # Without this an iPhone shows at most 60 frames a second, whatever the game's own limit is.
         info["CADisableMinimumFrameDurationOnPhone"] = True
+        info["UIFileSharingEnabled"] = True
+        info["LSSupportsOpeningDocumentsInPlace"] = True
         if private_server:
             info["BO2PrivateServer"] = str(private_server)
         if library_origin:

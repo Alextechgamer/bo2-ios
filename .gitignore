@@ -8,6 +8,7 @@
 !/THIRD-PARTY-NOTICES.md
 !/docs/
 !/docs/INSTALL.md
+!/docs/UNC.md
 !/docs/FPS.md
 !/docs/PRIVATE-SERVERS.md
 !/docs/assets/
@@ -39,6 +40,13 @@
 !/ios/SteamGuestCallbacks.h
 !/ios/TouchOverlay.h
 !/ios/TouchOverlay.m
+!/ios/UNCDirectory.h
+!/ios/UNCDirectory.m
+!/ios/UNCServerBrowser.h
+!/ios/UNCServerBrowser.m
+!/ios/tests/
+!/ios/tests/UNCDirectoryTests.m
+!/ios/tests/UNCBrowserUITests.swift
 !/ios/assemble_full.py
 !/ios/build_shader_library.py
 !/ios/convert_modes.py
@@ -68,3 +76,8 @@
 !/lan/verify_tranzit.py
 !/lan/usb_join_fallback.py
 !/lan/usb_mux.py
+
+!/ios/GameFileImport.h
+!/ios/GameFileImport.m
+!/ios/tests/GameFileImportTests.m
+!/ios/tests/GameAssetLinksTests.swift

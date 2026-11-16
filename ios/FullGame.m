@@ -3,6 +3,8 @@
 #import "SteamInstaller.h"
 #import "SteamSignInBridge.h"
 #import "TouchOverlay.h"
+#import "UNCServerBrowser.h"
+#import "GameFileImport.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -105,28 +107,39 @@ static void ConfigureRuntime(NSString *mode) {
     }
 }
 
-// Keep game assets in the sealed bundle, with a writable players directory
-// beside links to the immutable files. The guest sees a normal install tree.
+// Keep assets in their source folder, with writable players beside links.
 static NSURL *GameDirectory(NSError **error) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *assets = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"];
     NSURL *support = [files URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                            appropriateForURL:nil create:YES error:error];
     if (!support) return nil;
+    BOOL imported=[NSUserDefaults.standardUserDefaults boolForKey:@"BO2UseImportedFiles"];
+    if(imported) {
+        assets=BO2ImportFolder(error);
+        if(!assets || !BO2ValidateImportFolder(assets,error))return nil;
+    }
     if (![assets checkResourceIsReachableAndReturnError:nil]) {
         assets = [support URLByAppendingPathComponent:@"BO2GameFiles"];
         if (![assets checkResourceIsReachableAndReturnError:nil]) {
             if (error) *error = [NSError errorWithDomain:@"BO2" code:1 userInfo:@{
-                NSLocalizedDescriptionKey:@"Sign in to Steam, then tap Game Files to download your game."
+                NSLocalizedDescriptionKey:@"Tap Game Files to import your files or download them from Steam."
             }];
             return nil;
         }
     }
     NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:assets includingPropertiesForKeys:nil options:0 error:error];
     if (!entries) return nil;
-    NSURL *root = [support URLByAppendingPathComponent:@"BO2"];
+    NSURL *root = [support URLByAppendingPathComponent:imported?@"BO2Imported":@"BO2"];
     if (![files createDirectoryAtURL:[root URLByAppendingPathComponent:@"players"] withIntermediateDirectories:YES
                            attributes:nil error:error]) return nil;
+    if(imported) {
+        // Do not leave links to files removed from a previous import.
+        NSArray<NSURL *> *oldLinks=[files contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil options:0 error:error];
+        if(!oldLinks)return nil;
+        for(NSURL *oldLink in oldLinks)if([files destinationOfSymbolicLinkAtPath:oldLink.path error:nil])
+            if(![files removeItemAtURL:oldLink error:error])return nil;
+    }
     for (NSURL *entry in entries) {
         if ([entry.lastPathComponent.lowercaseString isEqualToString:@"players"]) continue;
         NSURL *link = [root URLByAppendingPathComponent:entry.lastPathComponent];
@@ -258,6 +271,7 @@ static void EndRunLog(void) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    BO2ImportFolder(nil); // Make the Files-app folder visible on first launch.
     self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.045 blue:0.055 alpha:1];
     UILabel *title = [UILabel new];
     title.attributedText = [[NSAttributedString alloc] initWithString:@"BLACK OPS II" attributes:@{
@@ -285,6 +299,9 @@ static void EndRunLog(void) {
 
     UIButton *join = Chip(@"Join Private Server", @"network");
     [join addTarget:self action:@selector(pickServer) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *unc = Chip(@"UNC Servers", @"list.bullet.rectangle");
+    unc.accessibilityIdentifier = @"unc-servers";
+    [unc addTarget:self action:@selector(browseUNC) forControlEvents:UIControlEventTouchUpInside];
     UIButton *library = Chip(@"Steam Library", @"square.grid.2x2.fill");
     library.accessibilityIdentifier = @"steam-library";
     [library addTarget:self action:@selector(steamLibrary) forControlEvents:UIControlEventTouchUpInside];
@@ -292,7 +309,7 @@ static void EndRunLog(void) {
     [files addTarget:self action:@selector(steamInstall) forControlEvents:UIControlEventTouchUpInside];
     UIButton *fpsLog = Chip(@"Share FPS log", @"square.and.arrow.up");
     [fpsLog addTarget:self action:@selector(shareFPSLog:) forControlEvents:UIControlEventTouchUpInside];
-    UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[join, library, files, fpsLog]];
+    UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[join, unc, library, files, fpsLog]];
     tools.distribution = UIStackViewDistributionFillEqually;
     tools.spacing = 12;
 
@@ -445,6 +462,11 @@ static void EndRunLog(void) {
     return saved ?: (host.length ? [NSString stringWithFormat:@"%@:%d",host,
                                         [mode isEqualToString:@"mps"] ? 24985 : 24988] : @"");
 }
+- (void)browseUNC {
+    if (_checking || _started || _installer) return;
+    BO2UNCServerBrowser *browser=[[BO2UNCServerBrowser alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    [self presentViewController:[[UINavigationController alloc] initWithRootViewController:browser] animated:YES completion:nil];
+}
 - (void)pickServer {
     if (_checking || _started || _installer) return;
     UIAlertController *list = [UIAlertController alertControllerWithTitle:@"Join Private Server"
@@ -565,15 +587,23 @@ static void EndRunLog(void) {
     if(_installer || _started || _checking) return;
     // A second tap pauses a running download; finished parts are kept.
     if(BO2GameDownload.running){ [BO2GameDownload cancel]; return; }
-    if([NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"].hasDirectoryPath &&
-       [[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"] checkResourceIsReachableAndReturnError:nil]){
-        _status.text=@"This app already contains its game files."; return;
-    }
     NSString *origin=[NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
-    if(![origin isKindOfClass:NSString.class] || !origin.length){ [self steamDownload]; return; }
-    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Game Files" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Game Files"
+        message:@"Import: copy your extracted game files into Files → On My iPhone → BlackOpsII → GameFiles, then choose Use Imported Files. Keep zone directly inside GameFiles."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Use Imported Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        NSError *error=nil;NSURL *folder=BO2ImportFolder(&error);
+        if(!folder || !BO2ValidateImportFolder(folder,&error)){self->_status.text=error.localizedDescription;return;}
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"BO2UseImportedFiles"];
+        self->_status.text=@"Imported folder selected. Choose a mode to play. Steam sign-in is still required. Complete game files are needed for that mode.";
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Use Bundled or Downloaded Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"BO2UseImportedFiles"];
+        self->_status.text=@"Using bundled or downloaded game files.";
+    }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Download from Steam" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self steamDownload]; }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Private Library" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self libraryInstall]; }]];
+    if([origin isKindOfClass:NSString.class] && origin.length)
+        [menu addAction:[UIAlertAction actionWithTitle:@"Private Library" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self libraryInstall]; }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:menu animated:YES completion:nil];
 }
