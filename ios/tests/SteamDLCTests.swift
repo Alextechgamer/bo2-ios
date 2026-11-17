@@ -108,6 +108,36 @@ enum SteamSignIn {
         app.depots = [.init(depotID: 2, dlcAppID: 219091, manifests: ["public": 20])]
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        // Windows installers bundled inside base depots must not block iOS
+        // game/DLC repair, even if their existing path cannot be written.
+        let install = root.appendingPathComponent("install")
+        let journals = root.appendingPathComponent("journals")
+        try FileManager.default.createDirectory(at: install, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: journals, withIntermediateDirectories: true)
+        let sentinel = Data("existing non-game item".utf8)
+        let redist = install.appendingPathComponent("redist")
+        try FileManager.default.createDirectory(at: redist, withIntermediateDirectories: true)
+        try sentinel.write(to: redist.appendingPathComponent("keep.txt"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: redist.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: redist.path) }
+        let manifest = DepotManifest(depotID: 219091, manifestGID: 1, creationTime: 0,
+            totalUncompressedSize: 4, totalCompressedSize: 0, files: [
+                .init(filename: "redist\\DirectX", size: 0, flags: 0x40, chunks: []),
+                .init(filename: "REDIST\\DirectX\\DXSETUP.exe", size: 9, flags: 0, chunks: []),
+                .init(filename: "_CommonRedist\\vcredist\\setup.exe", size: 9, flags: 0, chunks: []),
+                .init(filename: "zone\\all\\mp_nuketown_2020.ff", size: 4, flags: 0, chunks: [
+                    .init(sha: Data(repeating: 0, count: 20), crc: 0, offset: 0,
+                          compressedSize: 3, uncompressedSize: 4)])])
+        let plan = DepotDownloader.DepotPlan(depotID: 219091, manifestGID: 1, key: Data(),
+            manifest: manifest, hosts: [], auth: [:], declaredSize: 4, health: ContentHostHealth())
+        let prepared = try DepotDownloader.prepare(plans: [plan], installURL: install, journalDir: journals)
+        precondition(prepared.fileCount == 1 && prepared.totalUncompressed == 4)
+        precondition(prepared.paths[0].prefix(3).allSatisfy { $0.isEmpty })
+        precondition(prepared.totalBytes == 3 && prepared.pending[0].map(\.key) == [UInt64(3) << 32],
+            "Skipped entries must preserve manifest indices for chunk downloads and resume journals")
+        let retained = try Data(contentsOf: redist.appendingPathComponent("keep.txt"))
+        precondition(retained == sentinel)
+        precondition(FileManager.default.fileExists(atPath: install.appendingPathComponent("zone/all/mp_nuketown_2020.ff").path))
         do {
             try await downloader.install(app, into: root, journals: root.appendingPathComponent("journal"),
                 ownedDLC: [219091], ownedDepots: { [1] }, progress: { _ in })

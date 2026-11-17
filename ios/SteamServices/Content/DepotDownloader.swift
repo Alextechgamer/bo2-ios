@@ -244,7 +244,7 @@ final class DepotDownloader {
         var fileCount = 0
     }
 
-    private nonisolated static func prepare(plans: [DepotPlan], installURL: URL, journalDir: URL) throws -> Prepared {
+    nonisolated static func prepare(plans: [DepotPlan], installURL: URL, journalDir: URL) throws -> Prepared {
         let fm = FileManager.default
         var result = Prepared()
         var folded: [String: String] = [:]   // lowercased relative dir -> first spelling
@@ -261,11 +261,21 @@ final class DepotDownloader {
             var existing: [Bool] = []
             var pending: [WorkItem] = []
             paths.reserveCapacity(plan.manifest.files.count)
+            var skippedInstallers = 0
             for (fileIndex, file) in plan.manifest.files.enumerated() {
                 // Symlinks (flag 0x200) have no Windows meaning here; skip them.
                 guard file.flags & 0x200 == 0,
                       let relative = SteamInstallFiles.safeRelativePath(file.filename, folded: &folded) else {
                     if file.flags & 0x200 == 0 { SteamLog.trace("rejected manifest path in depot \(plan.depotID)") }
+                    paths.append(""); existing.append(false); continue
+                }
+                // Some base depots embed Windows prerequisite installers,
+                // independently of sharedinstall depots. iOS never runs these.
+                // Skip the entire subtree before any filesystem operation so
+                // an old, read-only redist folder cannot block game/DLC repair.
+                let top = relative.split(separator: "/").first?.lowercased()
+                if top == "redist" || top == "_commonredist" {
+                    skippedInstallers += 1
                     paths.append(""); existing.append(false); continue
                 }
                 let url = installURL.appendingPathComponent(relative)
@@ -302,6 +312,9 @@ final class DepotDownloader {
             result.existing.append(existing)
             result.pending.append(pending)
             result.journals.append(journalURL)
+            if skippedInstallers > 0 {
+                SteamLog.event("[steam-depot] skipped Windows installers depot=\(plan.depotID) entries=\(skippedInstallers)")
+            }
         }
         return result
     }
