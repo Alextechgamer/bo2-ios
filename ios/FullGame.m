@@ -511,7 +511,9 @@ static void EndRunLog(void) {
     [self presentViewController:[[UINavigationController alloc] initWithRootViewController:browser] animated:YES completion:nil];
 }
 - (void)uncConnectionFailed:(NSString *)message {
-    NSLog(@"[unc-session] connection did not start");
+    // The saved run log is the only record on a phone, so the reason goes there too.
+    fprintf(stderr,"[unc-session] connection did not start: %s\n",message.UTF8String?:"");
+    [[self.view viewWithTag:0xB02C] removeFromSuperview];
     if(_gameEnded)return;
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"UNC Connection"
         message:[message stringByAppendingString:@" Reopen the app to select another server or play with Steam."]
@@ -834,12 +836,15 @@ static void EndRunLog(void) {
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             if(!self->_started || self->_gameEnded)return;
+            fprintf(stderr,"[unc-session] game loaded, finding a route to the server\n");
             // Resolve after startup, so the route's NAT socket stays fresh.
             self->_uncSession=[BO2UNCSession new];
             [self->_uncSession resolveServer:self->_uncServerID mode:@"mp" pin:nil relay:NO
                 completion:^(BO2UNCRoute *route,NSError *failure){
                 self->_uncSession=nil;if(self->_gameEnded)return;
-                if(!route){[self uncConnectionFailed:failure.localizedDescription];return;}
+                if(!route){[self uncConnectionFailed:failure.localizedDescription?:@"No route to the server was found."];return;}
+                fprintf(stderr,"[unc-session] %s route ready, map %s, format %s\n",route.relay?"relay":"direct",
+                    [route.serverInfo[@"mapname"] description].UTF8String?:"",[route.serverInfo[@"netfieldchk"] description].UTF8String?:"");
                 if(!BO2UNCHasMapFiles(game,route.serverInfo[@"mapname"])) {
                     [self uncConnectionFailed:@"The server's current map is not installed."];return;
                 }
@@ -851,6 +856,8 @@ static void EndRunLog(void) {
                 }
                 NSString *command=[NSString stringWithFormat:@"connect %@:%u",route.host,(unsigned)route.port];
                 QueueConnect(handle,queue,command,YES,0);
+                fprintf(stderr,"[unc-session] connect queued\n");
+                [[self.view viewWithTag:0xB02C] removeFromSuperview];
             }];
         });
     }
@@ -889,6 +896,23 @@ static void EndRunLog(void) {
             [notice.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8]
         ]];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(Delay(@"BO2ConnectDelay",65)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [notice removeFromSuperview]; });
+    }
+    if (_uncServerID) {
+        // The game has to reach its menu before it can connect, and nothing else on screen says so.
+        UILabel *notice=[UILabel new];
+        notice.tag=0xB02C;
+        notice.text=[NSString stringWithFormat:@"Joining UNC match. The game loads first, then connects in about %.0f seconds. Wait at the menu.",Delay(@"BO2ConnectDelay",65)];
+        notice.numberOfLines=0;notice.textAlignment=NSTextAlignmentCenter;
+        notice.textColor=UIColor.whiteColor;
+        notice.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.75];
+        notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCallout];
+        notice.translatesAutoresizingMaskIntoConstraints=NO;
+        [self.view addSubview:notice];
+        [NSLayoutConstraint activateConstraints:@[
+            [notice.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+            [notice.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
+            [notice.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.7]
+        ]];
     }
     _menu.hidden = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{

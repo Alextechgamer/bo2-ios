@@ -1,4 +1,6 @@
 #import "UNCSession.h"
+// NSLog does not reach the saved run log on a phone, so these milestones are written to it as well.
+#define UNCLog(...) do{NSLog(__VA_ARGS__);fprintf(stderr,"%s\n",[NSString stringWithFormat:__VA_ARGS__].UTF8String);}while(0)
 #include "UNCProtocol.h"
 #include "UNCPunch.h"
 #include <arpa/inet.h>
@@ -77,7 +79,7 @@
                 auto packet=bo2unc::decode(std::string(bytes,size_t(n)));if(!packet)continue;
                 const auto &fields=packet->fields;
                 if(fields[0]=="cookie" && fields.size()==2 && ++challenges<=3 && bo2unc::listRequest(fields[1],modeValue,uid)) {
-                    cookie=fields[1];next=Clock::now();NSLog(@"[unc-session] directory cookie received");continue;
+                    cookie=fields[1];next=Clock::now();UNCLog(@"[unc-session] directory cookie received");continue;
                 }
                 if(fields[0]=="err") {failure=@"UNC refused the route request. The server may be full, locked, unavailable or require a different client.";return;}
                 if(!selected) {
@@ -92,7 +94,7 @@
                             failure=@"This UNC server needs lobby, mod or protocol support that is not available yet.";return;
                         }
                         // Listing retries must not consume the subsequent join budget.
-                        sends=0;next=Clock::now();NSLog(@"[unc-session] selected server metadata received");
+                        sends=0;next=Clock::now();UNCLog(@"[unc-session] selected server metadata received");
                         playlistVerified=info["mm"].empty();
                     } else if(pages.size()==total){failure=@"The selected UNC server is no longer listed.";return;}
                     continue;
@@ -106,7 +108,7 @@
                         failure=@"The server's map or game type does not match its UNC playlist. Refresh and retry.";return;
                     }
                     playlistVerified=true;sends=0;next=Clock::now();
-                    NSLog(@"[unc-session] match playlist revision verified");continue;
+                    UNCLog(@"[unc-session] match playlist revision verified");continue;
                 }
                 auto route=bo2unc::route(*packet,idValue,indexerText);if(!route)continue;
                 if(route->lobby || route->info["mods"]=="1") {
@@ -119,7 +121,7 @@
                     sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(route->port);
                     if(inet_pton(AF_INET,route->ip.c_str(),&peer.sin_addr)!=1)return;
                     bool acknowledged=bo2unc::punch(socket.fd,peer,deadline,[&]{return bool(self.cancelled);});
-                    NSLog(@"[unc-session] NAT punch %@",acknowledged?@"acknowledged":@"sent without acknowledgement");
+                    UNCLog(@"[unc-session] NAT punch %@",acknowledged?@"acknowledged":@"sent without acknowledgement");
                     if(self.cancelled || Clock::now()>=deadline)return;
                 }
                 NSMutableDictionary *metadata=[NSMutableDictionary new];
@@ -130,7 +132,7 @@
                 }
                 result=[BO2UNCRoute new];result.host=[NSString stringWithUTF8String:route->ip.c_str()];result.port=route->port;result.relay=route->relay;
                 result.serverInfo=metadata;result.socketFD=socket.fd;socket.fd=-1;
-                NSLog(@"[unc-session] %@ route ready",result.relay?@"relay":@"direct");return;
+                UNCLog(@"[unc-session] %@ route ready",result.relay?@"relay":@"direct");return;
             }
         };
         run();
