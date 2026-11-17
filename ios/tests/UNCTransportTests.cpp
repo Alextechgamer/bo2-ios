@@ -15,10 +15,12 @@ extern "C" bool bo2_unc_start(int,const char*,uint16_t);
 extern "C" bool bo2_unc_set_netfield_checksum(uint32_t);
 extern "C" bool bo2_unc_set_map(const char*,const char*);
 extern "C" bool bo2_unc_is_peer_text(const char*);
+extern "C" bool bo2_unc_is_peer_address(uint32_t,uint16_t);
 extern "C" void *bo2_unc_send(State*,uint32_t,void*);
 extern "C" void *bo2_unc_receive(State*,uint32_t,void*);
 int main(){
     State state{};state.gpr.rsp.dword=100;
+    assert(!bo2_unc_is_peer_address(0,0));
     bo2_unc_send(&state,0,nullptr);bo2_unc_receive(&state,0,nullptr);
     assert(originalSends==1 && originalReceives==1);
     int server=socket(AF_INET,SOCK_DGRAM,0),client=socket(AF_INET,SOCK_DGRAM,0);
@@ -34,6 +36,9 @@ int main(){
     assert(bo2_unc_set_map("mp_hijacked","tdm"));
     assert(bo2_unc_set_netfield_checksum(71093125));
     assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
+    assert(bo2_unc_is_peer_address(address.sin_addr.s_addr,ntohs(address.sin_port)));
+    assert(!bo2_unc_is_peer_address(address.sin_addr.s_addr,0));
+    assert(!bo2_unc_is_peer_address(0,ntohs(address.sin_port)));
     // The adapter retains its own descriptor; closing the caller's fd is safe.
     int observer=dup(client);close(client);
     win32_mem_write32(108,4);win32_mem_write32(112,300);

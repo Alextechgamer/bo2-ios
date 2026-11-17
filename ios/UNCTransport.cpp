@@ -56,6 +56,9 @@ extern "C" bool bo2_unc_set_map(const char *map,const char *type) {
     mapNotification=std::string("\xff\xff\xff\xff" "loadingnewmap\n")+map+"\n"+type;
     return true;
 }
+extern "C" bool bo2_unc_is_peer_address(uint32_t ip,uint16_t port) {
+    return channel.load()>=0 && ip==endpoint.sin_addr.s_addr && port==ntohs(endpoint.sin_port);
+}
 extern "C" bool bo2_unc_is_peer_text(const char *text) {
     if(channel.load()<0 || !text)return false;
     char ip[INET_ADDRSTRLEN],address[INET_ADDRSTRLEN+6];

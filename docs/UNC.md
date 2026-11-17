@@ -1,11 +1,13 @@
-# UNC server discovery
+# UNC multiplayer and server discovery
 
 The launcher has a **UNC Servers** browser with Multiplayer/Zombies filters, population,
 map, game type, host platform and lock indicators. It reads UNC's public HTTPS directory.
 Refresh is manual or every 30 seconds while visible; leaving the browser or backgrounding
 the app cancels its request. Failed refreshes retain the previous list with a stale warning.
 
-**Browsing is implemented; joining and crossplay are still experimental.** Builds whose
+**Browsing is implemented; native Multiplayer joining is experimental.** A Mac iOS
+simulator has spawned and moved in a public Android-hosted UNC match. This does not
+establish phone performance, every host platform, lobby transitions or relay support. Builds whose
 Multiplayer runtime exports the UNC entry points offer experimental joining for unlocked,
 non-full Multiplayer matches. Other builds remain browse-only. Zombies, lobby joins,
 passwords and modded matches are not supported yet. Steam and the existing private-server option remain separate launcher paths.
@@ -37,8 +39,9 @@ transport when UNC is inactive or the destination is unrelated. The native sessi
 resolver compiles for the simulator and has obtained a live route on macOS.
 
 Live tests have received `infoResponse`, `challengeResponse`, `connectResponse` and
-`statresponse`; a server accepted the simulator's connection and stats. A full spawn
-has not been verified. The tested Android client
+`statresponse`; a server accepted the simulator's connection and stats. The live
+Android-hosted test then reached class selection, spawned with a weapon and HUD, and
+continued receiving server messages and rendering while movement input was exercised. The tested Android client
 advertises `71093125`, while retail computes `1437611153`. Offline comparison found
 matching current field tables and all 44 party fields. Emulating Android's checksum
 routine twice over unchanged tables reproduced both values: its first call loses the
@@ -50,20 +53,24 @@ The next observed failure was map/config-string validation before any match fast
 loaded. The experimental adapter now prepares map-layout client memory and delivers
 the retail map-loading notification after stats acknowledgement, using validated map
 and game-type metadata from the selected server. Map/config-string checks remain enabled.
-A live simulator test loaded Meltdown and reached the primed client state, but repeatedly
-reinitialized the client game and then timed out. A playable spawn is not yet verified.
+Initial tests loaded a map but repeatedly restarted or froze in client scripts. Tracing
+identified two direct-join setup failures: map initialization cleared the parsed server ID,
+and loading deactivated the local-player slot. The adapter now preserves the already-parsed
+ID only at the verified empty-configstring call site and prepares the in-game UI/player
+slot while loading. Packet timing is refreshed only for an original, accepted, advancing
+server message from the selected peer on the same connection. The Plutonium-specific
+gamestate format and Lua bytecode replacement remain disabled for UNC.
 
 The launcher checks that the selected map fastfile is present before joining and rechecks
 the resolved map before handoff. This checks presence, not file integrity. For Multiplayer,
 Nuketown installed status requires both existing Steam ownership of DLC 219091 and its
 local map fastfile; local files alone never establish ownership.
 
-An Android host completed the connection and stats exchange after NAT punching. A Switch
-host reached the active state and rendered Raid, but then froze in client-script error
-recovery; that is not a playable spawn.
-
-iOS still needs relay and game protocol compatibility verification. A playable spawn with advancing
-snapshots is the crossplay acceptance test. No platform pair has passed that test on iOS.
+NAT punching has been exercised against an Android host. A Switch host reached an active
+world in an earlier build, but a playable Switch-hosted spawn has not been retested with
+the final setup fixes. Relay routes, Zombies, lobbies and round-to-lobby transitions still
+need implementation or live verification. Restart the app before switching from UNC to
+Steam; the current runtime installs one transport for the process lifetime.
 
 ## Validation
 

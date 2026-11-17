@@ -17,6 +17,7 @@
 
 extern "C" bool bo2_unc_active();
 extern "C" bool bo2_unc_is_peer_text(const char*);
+extern "C" bool bo2_unc_is_peer_address(uint32_t,uint16_t);
 extern "C" void *bo2_unc_send(State*,uint32_t,void*);
 extern "C" void *bo2_unc_receive(State*,uint32_t,void*);
 
@@ -371,7 +372,7 @@ extern "C" void *bo2_pluto_allocate(State *s,uint32_t pc,void *mem){
 extern "C" void *bo2_pluto_server_id(State *s,uint32_t pc,void *mem){
     constexpr uint32_t mapInitCaller=BO2_PLUTONIUM_ZOMBIES?0x4d95df:0x4d7f2f;
     constexpr uint32_t state=BO2_PLUTONIUM_ZOMBIES?0x10e7e18:0x10e9d88;
-    if(configured && phase==Phase::Playing && win32_mem_read32(s->gpr.rsp.dword)==mapInitCaller &&
+    if(((configured && phase==Phase::Playing) || bo2_unc_active()) && win32_mem_read32(s->gpr.rsp.dword)==mapInitCaller &&
        win32_arg(*s,0)==0 && win32_mem_read32(state)==8){
         // CG_Init rereads configstring 3 after the map has cleared it. Keep
         // the ID that CL_ParseGamestate already parsed for this connection.
@@ -381,7 +382,7 @@ extern "C" void *bo2_pluto_server_id(State *s,uint32_t pc,void *mem){
         if(active && id && id<=UINT8_MAX && win32_mem_read32(active+0x2abc)==id &&
            offset<0x10000 && !win32_mem_read8(configOffsets+0x57b0+offset)){
             returns(*s,id);
-            fprintf(stderr,"[Plutonium LAN] retained gamestate server ID %u during CG_Init\n",id);
+            fprintf(stderr,"[direct join] retained gamestate server ID %u during CG_Init\n",id);
             return mem;
         }
     }
@@ -406,8 +407,10 @@ extern "C" void *bo2_pluto_client_memory(State *s,uint32_t pc,void *mem){
 
 extern "C" void *bo2_pluto_packet_event(State *s,uint32_t pc,void *mem){
     uint32_t peer=s->gpr.rsp.dword+8;
-    if(!configured || phase!=Phase::Playing || win32_mem_read32(peer)!=peerIP.s_addr ||
-       (win32_mem_read32(peer+4)&65535)!=peerPort || win32_arg(*s,0)!=0)
+    bool selectedPeer=bo2_unc_is_peer_address(win32_mem_read32(peer),uint16_t(win32_mem_read32(peer+4))) ||
+        (configured && phase==Phase::Playing && win32_mem_read32(peer)==peerIP.s_addr &&
+         (win32_mem_read32(peer+4)&65535)==peerPort);
+    if(!selectedPeer || win32_arg(*s,0)!=0)
         return pluto_original_packet_event(s,pc,mem);
     constexpr uint32_t connection=BO2_PLUTONIUM_ZOMBIES?0x10e8348:0x10ea2b8;
     constexpr uint32_t realtime=BO2_PLUTONIUM_ZOMBIES?0x10e84b0:0x10ea420;
@@ -470,7 +473,9 @@ extern "C" void *bo2_pluto_audio_fill(State *s,uint32_t pc,void *mem){
 }
 
 extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
-    if(configured && phase==Phase::Playing){
+    uint32_t clientState=win32_mem_read32(BO2_PLUTONIUM_ZOMBIES?0x10e7e18:0x10e9d88);
+    bool uncLoading=bo2_unc_active() && clientState>=6 && clientState<=9;
+    if((configured && phase==Phase::Playing) || uncLoading){
         // A private join reaches this call asking for the frontend UI. Select
         // the in-game initializer while the client is connecting or loading.
         uint32_t sp=s->gpr.rsp.dword;
@@ -481,7 +486,7 @@ extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
         // The in-game initializer creates the player's UI root and adds the
         // HUD menu only while local player slot zero is active.
         if(!(win32_arg(*s,0)&255) && activateLocalSlot(s,mem))
-            fprintf(stderr,"[Plutonium LAN] activated local player slot before in-game UI init\n");
+            fprintf(stderr,"[direct join] activated local player slot before in-game UI init\n");
     }
     return pluto_original_lua_init(s,pc,mem);
 }
