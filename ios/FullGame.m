@@ -81,7 +81,7 @@ static NSTimeInterval Delay(NSString *key, NSTimeInterval fallback) {
     return value>=5 && value<=600 ? value : fallback;
 }
 
-static NSTimeInterval UNCConnectDelay(void) { return Delay(@"BO2ConnectDelay",25); }
+static NSTimeInterval UNCConnectDelay(void) { return Delay(@"BO2ConnectDelay",10); }
 
 static uint32_t ClientState(void *handle, BOOL mp) {
     uint8_t **arena=dlsym(handle,"bo2_g_base");
@@ -834,10 +834,10 @@ static void EndRunLog(void) {
             _status.text=@"This runtime does not support UNC Multiplayer joining.";return;
         }
         // On the test phone the title screen is up about 3 seconds after launch and the menu
-        // loads within 6 seconds of the key press. A public match can end while this waits,
-        // so it does not use the longer private-server schedule unless a delay has been set.
+        // takes about 11 seconds to load after the key press. A public match can end while this
+        // waits, so the connect is queued early and runs when the menu has loaded.
         NSTimeInterval delay=UNCConnectDelay();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(10,delay-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(4,delay-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             if(!self->_started || self->_gameEnded)return;
             post(0x100,13,1);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{post(0x101,13,0xc0000001);});
