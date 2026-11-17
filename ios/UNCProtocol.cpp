@@ -26,6 +26,37 @@ std::optional<Info> info(const std::string &s) {
     return result;
 }
 bool ipv4(const std::string &s){in_addr address{};return inet_pton(AF_INET,s.c_str(),&address)==1 && address.s_addr!=0;}
+bool revision(const std::string &s) {
+    return s.size()==16 && std::all_of(s.begin(),s.end(),[](unsigned char c){return (c>='0'&&c<='9') || (c>='a'&&c<='f');});
+}
+}
+std::optional<std::string> playlistRequest(const std::string &cookie,const std::string &nonce) {
+    if(!word(cookie,23) || !word(nonce,23))return {};
+    return "T6IX1 playlists2 "+cookie+" "+nonce;
+}
+std::optional<Playlist> playlist(const Packet &p,const std::string &nonce,const std::string &expectedRevision) {
+    if(!word(nonce,23) || !revision(expectedRevision) || p.fields.size()!=5 || p.fields[0]!="playlist2" ||
+       p.fields[1]!=nonce || p.fields[2]!=expectedRevision)return {};
+    auto index=number(p.fields[3],31),count=number(p.fields[4],32);
+    if(!index || !count || !*count || *index>=*count)return {};
+    std::vector<std::string> lines;size_t pos=0;
+    while(pos<p.body.size()) {
+        auto end=p.body.find('\n',pos);lines.push_back(p.body.substr(pos,end==p.body.npos?p.body.size()-pos:end-pos));
+        if(lines.size()>4)return {};if(end==p.body.npos)break;pos=end+1;
+    }
+    if(lines.size()!=4 || !word(lines[0],15) || lines[1].empty() || lines[1].size()>128)return {};
+    auto csv=[](const std::string &text,size_t maxItem,size_t maxCount)->std::optional<std::vector<std::string>> {
+        std::vector<std::string> result;size_t pos=0;
+        do {
+            auto end=text.find(',',pos);auto item=text.substr(pos,end==text.npos?text.size()-pos:end-pos);
+            if(!word(item,maxItem) || result.size()>=maxCount || std::find(result.begin(),result.end(),item)!=result.end())return {};
+            result.push_back(item);if(end==text.npos)break;pos=end+1;
+        }while(pos<=text.size());
+        return result;
+    };
+    auto modes=csv(lines[2],31,32),maps=csv(lines[3],63,64);
+    if(!modes || !maps)return {};
+    return Playlist{lines[0],std::move(*modes),std::move(*maps)};
 }
 std::optional<Packet> decode(const std::string &bytes) {
     if(bytes.size()<7 || bytes.size()>1400 || bytes.compare(0,6,"T6IX1 ") ||

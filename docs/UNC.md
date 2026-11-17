@@ -26,7 +26,9 @@ The experimental native resolver obtains its own per-install identity, exchanges
 indexer's cookie, rechecks server metadata and requests a direct or relay route. It
 retains the same UDP socket for the game transport. It does not reuse a Steam session.
 The protocol parser checks bounds, sender, selected server ID and route metadata.
-Live directory and route resolution have passed; this does not establish game compatibility.
+For playlist-backed matches, it fetches the advertised playlist revision and checks the
+profile, map and game type before joining. Lobby and mod requirements remain unsupported.
+Live directory, playlist and route resolution have passed; this does not establish game compatibility.
 
 The transport reproduces the retail three-byte routing header and two-byte checksum.
 Socket tests cover ownership, framing, checksum rejection and fallback to the original
@@ -47,7 +49,13 @@ The next observed failure was map/config-string validation before any match fast
 loaded. The experimental adapter now prepares map-layout client memory and delivers
 the retail map-loading notification after stats acknowledgement, using validated map
 and game-type metadata from the selected server. Map/config-string checks remain enabled.
-This preparation still needs a successful live gameplay test.
+A live simulator test loaded Meltdown and reached the primed client state, but repeatedly
+reinitialized the client game and then timed out. A playable spawn is not yet verified.
+
+The launcher checks that the selected map fastfile is present before joining and rechecks
+the resolved map before handoff. This checks presence, not file integrity. For Multiplayer,
+Nuketown installed status requires both existing Steam ownership of DLC 219091 and its
+local map fastfile; local files alone never establish ownership.
 
 iOS still needs complete NAT/relay integration and game protocol compatibility. A playable spawn with advancing
 snapshots is the crossplay acceptance test. No platform pair has passed that test on iOS.

@@ -134,8 +134,12 @@ final class BO2SteamRuntime: NSObject {
                 verifiedLegacySteamID: legacySteamID, steamID: snapshot.steamID, appID: appID)
             let game = try BO2GameAssetLinks.prepare(assets: assets, players: paths.players)
             guard SteamSignIn.revision == revision else { throw SteamError.disconnected }
+            var installedDLC = Set<UInt32>()
+            if appID == 202990 && BO2NuketownMPInstalled(game.path, owned.contains(219091)) {
+                installedDLC.insert(219091)
+            }
             let context = try BO2SteamRuntimeContext(services: services, steamID: snapshot.steamID,
-                appID: appID, ownedApps: owned, installedDLC: [])
+                appID: appID, ownedApps: owned, installedDLC: installedDLC)
             try await services.authentication.beginGameSession(appID: appID)
             guard SteamSignIn.revision == revision, context.steamID() == snapshot.steamID else {
                 context.close()

@@ -91,6 +91,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")
         shutil.copyfile(src/"SteamRuntimeProvider.h",stage/"SteamRuntimeProvider.h")
         shutil.copyfile(src/"SwiftBridge.h",stage/"SwiftBridge.h")
+        shutil.copyfile(src/"InstalledContent.h",stage/"InstalledContent.h")
         shutil.copytree(src/"SteamAuth",stage/"SteamAuth")
         shutil.copytree(src/"SteamServices",stage/"SteamServices")
         spec=stage/"project.json"

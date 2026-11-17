@@ -1,4 +1,5 @@
 #import "UNCDirectory.h"
+#import "InstalledContent.h"
 #include <math.h>
 
 static const NSUInteger MaxBytes=1024*1024;
@@ -35,6 +36,9 @@ NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
     if([server[@"locked"] boolValue])return @"Password-protected matches are not supported yet.";
     if([server[@"players"] integerValue]>=[server[@"max"] integerValue])return @"This server is full. Refresh to check for a free slot.";
     return nil;
+}
+BOOL BO2UNCHasMapFiles(NSURL *gameDirectory, NSString *mapName) {
+    return gameDirectory.isFileURL && BO2MPMapFilePresent(gameDirectory.path,mapName);
 }
 NSArray<NSDictionary *> *BO2UNCDecodeDirectory(NSData *data, NSError **error) {
     if (error) *error=nil;

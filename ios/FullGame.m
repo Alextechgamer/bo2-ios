@@ -4,6 +4,7 @@
 #import "SteamSignInBridge.h"
 #import "TouchOverlay.h"
 #import "UNCServerBrowser.h"
+#import "UNCDirectory.h"
 #import "UNCSession.h"
 #import "GameFileImport.h"
 #include <dlfcn.h>
@@ -497,6 +498,11 @@ static void EndRunLog(void) {
         __weak typeof(self) weakSelf=self;
         browser.joinServer=^(NSDictionary *server,NSString *name){
             typeof(self) self=weakSelf;if(!self || self->_started || self->_checking)return;
+            NSError *failure=nil;NSURL *assets=GameDirectory(&failure);
+            if(!assets){self->_status.text=failure.localizedDescription;return;}
+            if(!BO2UNCHasMapFiles(assets,server[@"mapname"])) {
+                self->_status.text=@"This map is not installed. Import its game files or choose another server.";return;
+            }
             self->_uncServerID=server[@"id"];self->_uncPlayerName=name;
             self->_server=nil;self->_onlineRequested=NO;
             [self startLocal:@"mps"];
@@ -834,6 +840,9 @@ static void EndRunLog(void) {
                 completion:^(BO2UNCRoute *route,NSError *failure){
                 self->_uncSession=nil;if(self->_gameEnded)return;
                 if(!route){[self uncConnectionFailed:failure.localizedDescription];return;}
+                if(!BO2UNCHasMapFiles(game,route.serverInfo[@"mapname"])) {
+                    [self uncConnectionFailed:@"The server's current map is not installed."];return;
+                }
                 NSString *checksum=route.serverInfo[@"netfieldchk"];
                 if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
                    !compat(checksum.intValue) || !map([route.serverInfo[@"mapname"] UTF8String],[route.serverInfo[@"gametype"] UTF8String]) ||

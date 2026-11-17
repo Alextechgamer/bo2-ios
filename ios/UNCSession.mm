@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <set>
+#include <algorithm>
 
 @interface BO2UNCRoute ()
 @property(nonatomic,readwrite) int socketFD;
@@ -58,9 +59,12 @@
             using Clock=std::chrono::steady_clock;
             auto deadline=requestDeadline,next=Clock::now();
             std::string cookie="-";std::optional<bo2unc::Server> selected;std::set<unsigned> pages;unsigned total=0,sends=0,challenges=0;
+            bool playlistVerified=false;
+            std::string nonce=[[[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] substringToIndex:23] UTF8String];
             while(!self.cancelled && Clock::now()<deadline) {
                 if(Clock::now()>=next && sends<8) {
-                    auto request=selected?bo2unc::joinRequest(cookie,idValue,relay,uid,pinValue):bo2unc::listRequest(cookie,modeValue,uid);
+                    auto request=!selected?bo2unc::listRequest(cookie,modeValue,uid):
+                        !playlistVerified?bo2unc::playlistRequest(cookie,nonce):bo2unc::joinRequest(cookie,idValue,relay,uid,pinValue);
                     if(!request)return;
                     if(sendto(socket.fd,request->data(),request->size(),0,(sockaddr*)&indexer,sizeof(indexer))!=ssize_t(request->size())){failure=@"Could not send the UNC request.";return;}
                     ++sends;next=Clock::now()+std::chrono::milliseconds(900);
@@ -83,17 +87,32 @@
                     if(selected) {
                         auto &info=selected->info;
                         if(info["mode"]!=modeValue || info["protocol"]!="2091" || info["state"]!="match" ||
-                           !info["mod"].empty() || info["modded"]=="1" || !info["mm"].empty()) {
+                           !info["mod"].empty() || info["modded"]=="1") {
                             failure=@"This UNC server needs lobby, mod or protocol support that is not available yet.";return;
                         }
                         // Listing retries must not consume the subsequent join budget.
                         sends=0;next=Clock::now();NSLog(@"[unc-session] selected server metadata received");
+                        playlistVerified=info["mm"].empty();
                     } else if(pages.size()==total){failure=@"The selected UNC server is no longer listed.";return;}
                     continue;
                 }
+                if(!playlistVerified) {
+                    auto &info=selected->info;
+                    auto profile=bo2unc::playlist(*packet,nonce,info["mmrev"]);
+                    if(!profile || profile->id!=info["mm"])continue;
+                    if(std::find(profile->maps.begin(),profile->maps.end(),info["mapname"])==profile->maps.end() ||
+                       std::find(profile->modes.begin(),profile->modes.end(),info["gametype"])==profile->modes.end()) {
+                        failure=@"The server's map or game type does not match its UNC playlist. Refresh and retry.";return;
+                    }
+                    playlistVerified=true;sends=0;next=Clock::now();
+                    NSLog(@"[unc-session] match playlist revision verified");continue;
+                }
                 auto route=bo2unc::route(*packet,idValue,indexerText);if(!route)continue;
-                if(route->lobby || !route->info["mm"].empty() || route->info["mods"]=="1") {
+                if(route->lobby || route->info["mods"]=="1") {
                     failure=@"This UNC route needs lobby or mod support that is not available yet.";return;
+                }
+                if(route->info["mm"]!=selected->info["mm"] || route->info["mmrev"]!=selected->info["mmrev"]) {
+                    failure=@"The UNC server's playlist changed during the request. Refresh and retry.";return;
                 }
                 NSMutableDictionary *metadata=[NSMutableDictionary new];
                 for(const auto &item:selected->info) {

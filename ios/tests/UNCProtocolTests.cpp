@@ -25,5 +25,16 @@ int main(){
     assert(!page(*decode("T6IX1 servers 1 33 0\n")));
     assert(!page(*decode("T6IX1 servers 1 1 1\nABC123 - \\mode\\mp\\mode\\zm")));
     assert(page(*decode("T6IX1 servers 1 1 0\n")));
+    assert(playlistRequest("cookie","nonce")=="T6IX1 playlists2 cookie nonce");
+    assert(!playlistRequest("cookie","bad nonce"));
+    auto profile=decode("T6IX1 playlist2 nonce f7ca7aef944f6a18 0 5\nffa\nFree For All\ndm\nmp_socotra,mp_la");
+    assert(profile);
+    auto parsed=playlist(*profile,"nonce","f7ca7aef944f6a18");
+    assert(parsed && parsed->id=="ffa" && parsed->maps.size()==2 && parsed->modes[0]=="dm");
+    assert(!playlist(*profile,"stale","f7ca7aef944f6a18"));
+    assert(!playlist(*profile,"nonce","0000000000000000"));
+    for(const char *body:{"ffa\nTitle\ndm,\nmp_la","ffa\nTitle\ndm\n../mp_la","ffa\nTitle\ndm\nmp_la,mp_la","ffa\nTitle\ndm\nmp_la\nextra"}) {
+        auto invalid=*profile;invalid.body=body;assert(!playlist(invalid,"nonce","f7ca7aef944f6a18"));
+    }
     puts("UNC wire codec: PASS");
 }

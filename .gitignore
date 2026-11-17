@@ -88,6 +88,7 @@
 !/lan/usb_mux.py
 
 !/ios/GameFileImport.h
+!/ios/InstalledContent.h
 !/ios/GameFileImport.m
 !/ios/tests/GameFileImportTests.m
 !/ios/tests/GameAssetLinksTests.swift

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "UNCDirectory.h"
+#import "InstalledContent.h"
 #include <assert.h>
 
 @interface BO2UNCDirectoryRequest (Testing) <NSURLSessionDataDelegate>
@@ -21,6 +22,27 @@ int main(void) { @autoreleasepool {
     }
     for(NSString *name in @[@"Alex-iOS",@"Good Name",@"a_b.1",@"1234567890123456"])assert(BO2UNCPlayerNameValid(name));
     for(NSString *name in @[@"",@"ab",@"Player",@"PLAYER",@"12345678901234567",@"a\"b",@"a\\b",@"a\nb",@"   "])assert(!BO2UNCPlayerNameValid(name));
+    NSURL *assets=[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSURL *zone=[assets URLByAppendingPathComponent:@"zone/all" isDirectory:YES];
+    assert([NSFileManager.defaultManager createDirectoryAtURL:zone withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked"));
+    NSURL *map=[zone URLByAppendingPathComponent:@"mp_hijacked.ff"];
+    assert([[NSData data] writeToURL:map atomically:YES]);assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked"));
+    assert([[@"fixture" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:map atomically:YES]);
+    assert(BO2UNCHasMapFiles(assets,@"mp_hijacked"));
+    assert(!BO2UNCHasMapFiles(assets,@"../mp_hijacked"));assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked\nquit"));
+    assert(!BO2UNCHasMapFiles(assets,@"mp_skate"));
+    assert(!BO2NuketownMPInstalled(assets.path,YES));
+    NSURL *nuketown=[zone URLByAppendingPathComponent:@"mp_nuketown_2020.ff"];
+    assert([[@"fixture" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:nuketown atomically:YES]);
+    assert(BO2NuketownMPInstalled(assets.path,YES));
+    assert(!BO2NuketownMPInstalled(assets.path,NO));
+    NSURL *localized=[assets URLByAppendingPathComponent:@"zone/french" isDirectory:YES];
+    assert([NSFileManager.defaultManager createDirectoryAtURL:localized withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([NSFileManager.defaultManager moveItemAtURL:nuketown toURL:[localized URLByAppendingPathComponent:nuketown.lastPathComponent] error:nil]);
+    assert(BO2UNCHasMapFiles(assets,@"mp_nuketown_2020") && BO2NuketownMPInstalled(assets.path,YES));
+    assert(!BO2NuketownMPInstalled(assets.path,NO));
+    assert([NSFileManager.defaultManager removeItemAtURL:assets error:nil]);
     NSMutableDictionary *wire=[row mutableCopy];wire[@"players"]=@"2";wire[@"max"]=@"8";wire[@"lock"]=@"0";
     assert(BO2UNCDecodeDirectory(JSON(@[wire]),nil).count==1);
     wire[@"lock"]=@""; // The public directory uses an empty string for unlocked servers.
