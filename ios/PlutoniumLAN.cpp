@@ -35,6 +35,8 @@ extern "C" void *pluto_original_lua_init(State*, uint32_t, void*);
 extern "C" void *sub_9664a0(State*, uint32_t, void*);
 #else
 extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
+extern "C" void *pluto_original_disconnect(State*, uint32_t, void*);
+extern "C" void bo2_unc_disconnected(uint32_t,bool);
 extern "C" void *sub_969120(State*, uint32_t, void*);
 extern "C" uint32_t win32_shim_alloc(uint32_t, uint32_t);
 extern "C" const uint8_t bo2_mp_lua_bytes[];
@@ -492,6 +494,16 @@ extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
 }
 
 #if !BO2_PLUTONIUM_ZOMBIES
+
+extern "C" void *bo2_pluto_disconnect(State *s,uint32_t pc,void *mem){
+    uint32_t localClient=win32_arg(*s,0);
+    bool connectReset=win32_mem_read32(s->gpr.rsp.dword)==0x55508e;
+    // Let retail send its final disconnect packets and finish guest cleanup.
+    // The initial CL_Connect_f reset is distinguished inside the transport.
+    void *result=pluto_original_disconnect(s,pc,mem);
+    bo2_unc_disconnected(localClient,connectReset);
+    return result;
+}
 
 extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
     struct Script { const char *name; uint32_t offset,size,compiledSize,rawfile; };

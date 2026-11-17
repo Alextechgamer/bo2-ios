@@ -12,6 +12,9 @@ extern "C" bool bo2_pluto_active(){return false;}
 extern "C" void *pluto_original_send(State*,uint32_t,void*p){++originalSends;return p;}
 extern "C" void *pluto_original_receive(State*,uint32_t,void*p){++originalReceives;return p;}
 extern "C" bool bo2_unc_start(int,const char*,uint16_t);
+extern "C" bool bo2_unc_active();
+extern "C" void bo2_unc_stop();
+extern "C" void bo2_unc_disconnected(uint32_t,bool);
 extern "C" bool bo2_unc_set_netfield_checksum(uint32_t);
 extern "C" bool bo2_unc_set_map(const char*,const char*);
 extern "C" bool bo2_unc_is_peer_text(const char*);
@@ -36,6 +39,9 @@ int main(){
     assert(bo2_unc_set_map("mp_hijacked","tdm"));
     assert(bo2_unc_set_netfield_checksum(71093125));
     assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
+    // Console connect first resets the old guest connection before sending.
+    bo2_unc_disconnected(0,true);
+    assert(bo2_unc_active());
     assert(bo2_unc_is_peer_address(address.sin_addr.s_addr,ntohs(address.sin_port)));
     assert(!bo2_unc_is_peer_address(address.sin_addr.s_addr,0));
     assert(!bo2_unc_is_peer_address(0,ntohs(address.sin_port)));
@@ -111,5 +117,38 @@ int main(){
     state.gpr.rsp.dword=100;win32_mem_write32(116,0);
     bo2_unc_send(&state,0,nullptr);assert(originalSends==2);
     bo2_unc_receive(&state,0,nullptr);assert(originalReceives==2);
-    close(observer);close(server);puts("UNC transport socket handoff and fallback: PASS");
+    // Queue an old host reply, then disconnect. It must never reach the guest.
+    assert(sendto(server,reply,sizeof(reply),0,(sockaddr*)&sender,sizeof(sender))==sizeof(reply));
+    bo2_unc_disconnected(1,false);assert(bo2_unc_active()); // other local slot
+    bo2_unc_disconnected(0,false);
+    assert(!bo2_unc_active() && !bo2_unc_is_peer_text(peerText));
+    assert(!bo2_unc_is_peer_address(address.sin_addr.s_addr,ntohs(address.sin_port)));
+    state.gpr.rsp.dword=100;win32_mem_write32(520,123);
+    bo2_unc_receive(&state,0,nullptr);
+    assert(originalReceives==3 && win32_mem_read32(520)==123);
+    state.gpr.rsp.dword=100;win32_mem_write32(116,address.sin_addr.s_addr);
+    bo2_unc_send(&state,0,nullptr);assert(originalSends==3);
+    close(observer);
+    // A new route may use a different map/checksum. No old map or peer remains.
+    client=socket(AF_INET,SOCK_DGRAM,0);
+    assert(bo2_unc_set_map("mp_la","dm"));
+    assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));close(client);
+    assert(sendConnect("\"\\netfieldchk\\1437611153\"")==1);
+    memset(joined,0,sizeof(joined));assert(recvfrom(server,joined,sizeof(joined)-1,0,(sockaddr*)&sender,&size)>0);
+    assert(strstr(joined+7,"\\netfieldchk\\1437611153\"")); // reset to retail
+    // A second connect's reset closes an already-used route, even to this host.
+    bo2_unc_disconnected(0,true);assert(!bo2_unc_active());
+    client=socket(AF_INET,SOCK_DGRAM,0);
+    assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
+    observer=dup(client);close(client);
+    assert(sendConnect("\"\\netfieldchk\\1437611153\"")==1);
+    assert(recvfrom(server,joined,sizeof(joined)-1,0,(sockaddr*)&sender,&size)>0);
+    assert(sendto(server,stats,sizeof(stats),0,(sockaddr*)&sender,sizeof(sender))==sizeof(stats));
+    pending={observer,POLLIN,0};assert(poll(&pending,1,1000)==1);
+    state.gpr.rsp.dword=100;win32_mem_write32(104,400);win32_mem_write32(108,500);
+    bo2_unc_receive(&state,0,nullptr);assert(win32_mem_read32(520)==18);
+    state.gpr.rsp.dword=100;bo2_unc_receive(&state,0,nullptr);
+    assert(originalReceives==4); // no stale map notification from previous route
+    bo2_unc_stop();bo2_unc_stop();assert(!bo2_unc_active());
+    close(observer);close(server);puts("UNC transport socket handoff, disconnect/reconnect and fallback: PASS");
 }

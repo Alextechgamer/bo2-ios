@@ -41,6 +41,7 @@ HOOKS = {
     "allocate": (0x54f700,0x5516b0), "audio_fill": (0x830d60,0x831d40), "gamestate_long": (0x6cd630,0x6ce640),
     "client_memory": (0x554df0,0x556dd0), "server_id": (0x558320,0x5592f0), "packet_event": (0x553800,0x5557a0),
     "lua_init": (0x938090,0x935060), "lua_read": (0x9386b0,None),
+    "disconnect": (0x554450,None),
 }
 
 

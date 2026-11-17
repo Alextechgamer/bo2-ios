@@ -1,5 +1,5 @@
 // UNC datagram transport. No Plutonium framing or Steam ticket rewriting.
-// Configuration is performed before guest entry; the UDP socket is duplicated
+// Configuration is performed after guest startup; the UDP socket is duplicated
 // so the indexer route and game packets retain the same NAT mapping.
 #include "win32_shim.h"
 #include <arpa/inet.h>
@@ -26,6 +26,14 @@ uint32_t expectedNetFields=1437611153;
 std::string mapNotification;
 bool pendingMap=false;
 uint8_t mapRoute=4;
+void stopLocked() {
+    int fd=channel.exchange(-1);
+    if(fd>=0)close(fd);
+    endpoint={};guestPeer.fill(0);haveGuestPeer=false;
+    mapNotification.clear();pendingMap=false;mapRoute=4;
+    expectedNetFields=1437611153;
+    if(fd>=0)fprintf(stderr,"[unc-game] disconnected: closed UDP route and cleared peer/map state\n");
+}
 void result(State &s,uint32_t value){s.gpr.rax.dword=value;win32_cdecl_ret(s);}
 // Retail Sys_Checksum: big-endian pairs, but an odd final byte is unshifted.
 uint16_t checksum(const uint8_t *data,size_t size) {
@@ -43,6 +51,18 @@ void logPacket(const char *direction,const uint8_t *data,size_t size) {
 }
 }
 extern "C" bool bo2_unc_active(){return channel.load()>=0;}
+extern "C" void bo2_unc_stop() {
+    std::lock_guard<std::mutex> guard(mutex);
+    stopLocked();
+}
+extern "C" void bo2_unc_disconnected(uint32_t localClient,bool connectReset) {
+    if(localClient!=0)return;
+    std::lock_guard<std::mutex> guard(mutex);
+    // CL_Connect_f calls CL_Disconnect before its first packet. Preserve only
+    // that initial reset; a later connect must obtain a fresh directory route.
+    if(channel.load()<0 || (connectReset && !haveGuestPeer))return;
+    stopLocked();
+}
 extern "C" bool bo2_unc_set_map(const char *map,const char *type) {
     std::lock_guard<std::mutex> guard(mutex);
     auto valid=[](const char *text,size_t maximum) {
@@ -57,9 +77,11 @@ extern "C" bool bo2_unc_set_map(const char *map,const char *type) {
     return true;
 }
 extern "C" bool bo2_unc_is_peer_address(uint32_t ip,uint16_t port) {
+    std::lock_guard<std::mutex> guard(mutex);
     return channel.load()>=0 && ip==endpoint.sin_addr.s_addr && port==ntohs(endpoint.sin_port);
 }
 extern "C" bool bo2_unc_is_peer_text(const char *text) {
+    std::lock_guard<std::mutex> guard(mutex);
     if(channel.load()<0 || !text)return false;
     char ip[INET_ADDRSTRLEN],address[INET_ADDRSTRLEN+6];
     if(!inet_ntop(AF_INET,&endpoint.sin_addr,ip,sizeof ip))return false;
@@ -84,11 +106,13 @@ extern "C" bool bo2_unc_start(int socketFD,const char *ip,uint16_t port) {
     fprintf(stderr,"[unc-game] UDP route installed\n");return true;
 }
 extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
+    std::unique_lock<std::mutex> guard(mutex);
     uint32_t address=s->gpr.rsp.dword+16;
     if(channel.load()<0 || win32_mem_read32(address)!=endpoint.sin_addr.s_addr ||
-       (win32_mem_read32(address+4)&65535)!=ntohs(endpoint.sin_port) || win32_mem_read32(address+8)!=4)
+       (win32_mem_read32(address+4)&65535)!=ntohs(endpoint.sin_port) || win32_mem_read32(address+8)!=4) {
+        guard.unlock();
         return pluto_original_send(s,pc,mem);
-    std::lock_guard<std::mutex> guard(mutex);
+    }
     uint32_t count=win32_arg(*s,1),pointer=win32_arg(*s,2);
     // A resolved match route is a server endpoint (NS_SERVER=4). The retail
     // direct-connect command leaves localNetID=0 until the first response.
@@ -136,8 +160,8 @@ extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
     logPacket("send",bytes.data()+3,count);result(*s,sent==count+5);return mem;
 }
 extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
-    if(channel.load()<0)return pluto_original_receive(s,pc,mem);
     std::unique_lock<std::mutex> guard(mutex);
+    if(channel.load()<0){guard.unlock();return pluto_original_receive(s,pc,mem);}
     std::array<uint8_t,65536> bytes;sockaddr_in sender{};
     for(int attempt=0;haveGuestPeer && attempt<8;++attempt) {
         socklen_t size=sizeof(sender);

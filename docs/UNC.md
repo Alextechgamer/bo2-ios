@@ -69,8 +69,13 @@ local map fastfile; local files alone never establish ownership.
 NAT punching has been exercised against an Android host. A Switch host reached an active
 world in an earlier build, but a playable Switch-hosted spawn has not been retested with
 the final setup fixes. Relay routes, Zombies, lobbies and round-to-lobby transitions still
-need implementation or live verification. Restart the app before switching from UNC to
-Steam; the current runtime installs one transport for the process lifetime.
+need implementation or live verification. The Multiplayer disconnect hook now closes the
+UNC socket and clears peer, pending-map and checksum state after retail disconnect cleanup.
+It preserves only the initial console-connect reset before the first packet; later connects
+require a fresh route. Guest exit also releases the route. Socket tests cover delayed old-host
+packets, route reuse and fallback to the original transport after cleanup.
+Restart the app to choose another UNC server or switch to Steam: the launcher still starts
+one game runtime per process, and in-game provider switching is not implemented.
 
 ## Validation
 
