@@ -200,8 +200,16 @@ Installing over an existing copy keeps its game data and saves. Deleting the app
 If the app was built without `GAME_ZIP`, it has no game files yet.
 
 1. Sign in to Steam (above).
-2. Tap **Game Files > Download from Steam**. The app asks Steam for the Campaign, Multiplayer and Zombies files your account owns and downloads them from Steam's content servers into its own storage: the base game in English, without DLC. Allow well over 10 GB; the size has not been measured. The line under the cards shows the mode, the percentage and the speed.
+2. Tap **Game Files > Download from Steam**. The app asks Steam for the Campaign, Multiplayer and Zombies files your account owns, including owned DLC such as Nuketown 2025, and downloads the English content from Steam's content servers into its own storage. Allow well over 10 GB, plus owned DLC. The line under the cards shows the mode, the percentage and the speed.
 3. Keep the app open and the phone on Wi-Fi and power. Tapping **Game Files** again pauses; so does leaving the app. Tap it once more and choose **Download from Steam** to carry on: finished parts are kept and checked, not downloaded again.
+
+If you previously downloaded the base game, choose **Download from Steam > Check and Repair**
+to add missing owned DLC. Files that already match Steam's copy are kept. DLC ownership
+comes from the current account's Steam licenses; a DLC download refused by Steam reports
+an error instead of silently completing. Downloading DLC does not establish that every
+DLC map works in the experimental runtime.
+
+The owned-DLC regression checks run on a Mac with `python3 ios/tests/run_steam_dlc_tests.py`.
 4. When it says **Game files installed**, pick a mode.
 
 Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs.

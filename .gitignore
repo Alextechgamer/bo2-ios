@@ -95,3 +95,5 @@
 
 !ios/UNCPunch.h
 !ios/tests/UNCPunchTests.cpp
+!ios/tests/SteamDLCTests.swift
+!ios/tests/run_steam_dlc_tests.py

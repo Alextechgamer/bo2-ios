@@ -669,7 +669,7 @@ static void EndRunLog(void) {
                                               appropriateForURL:nil create:NO error:nil];
     if(![[support URLByAppendingPathComponent:@"BO2GameFiles"] checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
     UIAlertController *ask=[UIAlertController alertControllerWithTitle:@"Check game files with Steam?"
-        message:@"Game files are already installed. Any file that differs from Steam's copy will be downloaded again and replaced."
+        message:@"Download missing DLC owned by your signed-in Steam account and check existing game files. Files that already match are kept; files that differ from Steam's copy are replaced."
         preferredStyle:UIAlertControllerStyleAlert];
     [ask addAction:[UIAlertAction actionWithTitle:@"Check and Repair" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self beginSteamDownload]; }]];
     [ask addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];

@@ -80,12 +80,15 @@ final class DepotDownloader {
     /// `journalRoot/<appid>`. Throws CancellationError when the calling task
     /// is cancelled; completed chunks stay journaled.
     func install(_ app: SteamAppInfo, into installURL: URL, journals journalRoot: URL,
+                 ownedDLC: Set<UInt32> = [],
                  ownedDepots: @escaping () async -> Set<UInt32>? = { nil },
                  progress report: @escaping (SteamDownloadProgress) -> Void) async throws {
-        let depots = app.installDepots()
+        let depots = app.installDepots(ownedDLC: ownedDLC)
         guard !depots.isEmpty else { throw SteamError.depotNotFound(app.appID) }
         // Before the key requests, so a refused depot still has its selection logged.
-        SteamLog.event("[steam-depot] selection app=\(app.appID) build=\(app.buildID) \(app.depotSelectionSummary())")
+        SteamLog.event("[steam-depot] selection app=\(app.appID) build=\(app.buildID) \(app.depotSelectionSummary(ownedDLC: ownedDLC))")
+        let selectedDLC = Set(depots.compactMap(\.dlcAppID)).sorted()
+        SteamLog.event("[steam-depot] owned DLC selected app=\(app.appID) dlc=\(selectedDLC.map(String.init).joined(separator: ","))")
 
         let journalDir = journalRoot.appendingPathComponent("\(app.appID)", isDirectory: true)
         try FileManager.default.createDirectory(at: installURL, withIntermediateDirectories: true)
@@ -114,7 +117,7 @@ final class DepotDownloader {
                 // include is content this account does not own (another
                 // edition, extra content): it is left out. Any other refusal
                 // still fails.
-                if let owned = await ownedDepots(), !owned.isEmpty, !owned.contains(refused) {
+                if depot.dlcAppID == nil, let owned = await ownedDepots(), !owned.isEmpty, !owned.contains(refused) {
                     licenseSkipped.append(refused)
                     continue
                 }

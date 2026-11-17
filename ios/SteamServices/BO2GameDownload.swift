@@ -40,7 +40,7 @@ final class BO2GameDownload: NSObject {
             let message: String
             do {
                 try await run { status($0, false) }
-                message = "Game files installed. Choose a mode to play."
+                message = "Game files and owned DLC installed. Choose a mode to play."
             } catch is CancellationError {
                 message = "Download paused. Tap Game Files to continue."
             } catch {
@@ -71,37 +71,39 @@ final class BO2GameDownload: NSObject {
         status("Connecting to Steam…")
         let session = BO2SteamServices.shared.session
         try await session.ensureConnected()
+        let account = session.steamID, revision = SteamSignIn.revision
         let fetcher = SteamLibraryFetcher(session: session)
         let downloader = DepotDownloader(session: session)
+        status("Checking owned games and DLC with Steam…")
+        let owned = try await fetcher.fetchOwnedAppIDs()
         var done = 0
-        var refused: Error?
         for (index, app) in apps.enumerated() {
             try Task.checkCancellation()
+            guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
+            guard owned.contains(app.id) else { continue }
             let label = "\(app.name) (\(index + 1) of \(apps.count))"
             status("Reading \(label) from Steam…")
-            guard let info = try await fetcher.fetchInstallInfo(appID: app.id) else { continue }
-            do {
-                try await downloader.install(info, into: target, journals: journals,
-                    ownedDepots: { try? await fetcher.ownedDepotIDs() },
-                    progress: { progress in
-                        switch progress.phase {
-                        case .preparing: status("Checking \(label)…")
-                        case .finishing: status("Finishing \(label)…")
-                        case .downloading:
-                            status(String(format: "Downloading %@ · %.0f%% of %.1f GB · %.1f MB/s", label,
-                                          progress.fraction * 100, Double(progress.totalBytes) / 1e9,
-                                          progress.bytesPerSecond / 1e6))
-                        }
-                    })
-                done += 1
-            } catch SteamError.depotKeyNotFound(let depot) {
-                // A mode this account does not own is left out.
-                refused = SteamError.depotKeyNotFound(depot)
-            } catch SteamError.depotNotFound(let id) {
-                refused = SteamError.depotNotFound(id)
+            guard let info = try await fetcher.fetchInstallInfo(appID: app.id, ownedDLC: owned) else {
+                throw SteamError.depotNotFound(app.id)
             }
+            guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
+            try await downloader.install(info, into: target, journals: journals,
+                ownedDLC: owned,
+                ownedDepots: { try? await fetcher.ownedDepotIDs() },
+                progress: { progress in
+                    switch progress.phase {
+                    case .preparing: status("Checking \(label)…")
+                    case .finishing: status("Finishing \(label)…")
+                    case .downloading:
+                        status(String(format: "Downloading %@ · %.0f%% of %.1f GB · %.1f MB/s", label,
+                                      progress.fraction * 100, Double(progress.totalBytes) / 1e9,
+                                      progress.bytesPerSecond / 1e6))
+                    }
+                })
+            done += 1
         }
-        guard done > 0 else { throw refused ?? SteamError.depotNotFound(apps[0].id) }
+        guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
+        guard done > 0 else { throw SteamError.depotNotFound(apps[0].id) }
         if !existing { try files.moveItem(at: partial, to: installed) }
         try? files.removeItem(at: journals)
     }
