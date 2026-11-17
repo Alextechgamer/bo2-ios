@@ -513,8 +513,11 @@ static void EndRunLog(void) {
 - (void)uncConnectionFailed:(NSString *)message {
     // The saved run log is the only record on a phone, so the reason goes there too.
     fprintf(stderr,"[unc-session] connection did not start: %s\n",message.UTF8String?:"");
-    [[self.view viewWithTag:0xB02C] removeFromSuperview];
-    if(_gameEnded)return;
+    if(_gameEnded){[[self.view viewWithTag:0xB02C] removeFromSuperview];return;}
+    // Keep the reason on screen as well: an alert over the running game can go unseen.
+    UILabel *notice=[self.view viewWithTag:0xB02C];
+    if([notice isKindOfClass:UILabel.class])
+        notice.text=[NSString stringWithFormat:@"UNC join failed: %@ Close and reopen the app to pick another server.",message];
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"UNC Connection"
         message:[message stringByAppendingString:@" Reopen the app to select another server or play with Steam."]
         preferredStyle:UIAlertControllerStyleAlert];
