@@ -92,3 +92,6 @@
 !/ios/GameFileImport.m
 !/ios/tests/GameFileImportTests.m
 !/ios/tests/GameAssetLinksTests.swift
+
+!ios/UNCPunch.h
+!ios/tests/UNCPunchTests.cpp

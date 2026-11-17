@@ -24,7 +24,8 @@ The web directory contains neither those routes nor the full compatibility metad
 
 The experimental native resolver obtains its own per-install identity, exchanges the
 indexer's cookie, rechecks server metadata and requests a direct or relay route. It
-retains the same UDP socket for the game transport. It does not reuse a Steam session.
+performs a bounded, nonce-checked NAT punch exchange for direct routes and retains
+the same UDP socket for the game transport. It does not reuse a Steam session.
 The protocol parser checks bounds, sender, selected server ID and route metadata.
 For playlist-backed matches, it fetches the advertised playlist revision and checks the
 profile, map and game type before joining. Lobby and mod requirements remain unsupported.
@@ -57,7 +58,11 @@ the resolved map before handoff. This checks presence, not file integrity. For M
 Nuketown installed status requires both existing Steam ownership of DLC 219091 and its
 local map fastfile; local files alone never establish ownership.
 
-iOS still needs complete NAT/relay integration and game protocol compatibility. A playable spawn with advancing
+An Android host completed the connection and stats exchange after NAT punching. A Switch
+host reached the active state and rendered Raid, but then froze in client-script error
+recovery; that is not a playable spawn.
+
+iOS still needs relay and game protocol compatibility verification. A playable spawn with advancing
 snapshots is the crossplay acceptance test. No platform pair has passed that test on iOS.
 
 ## Validation
@@ -78,6 +83,10 @@ clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
 clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
   ios/UNCTransport.cpp ios/tests/UNCTransportTests.cpp -o /tmp/bo2-unc-transport-tests
 /tmp/bo2-unc-transport-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
+  ios/tests/UNCPunchTests.cpp -o /tmp/bo2-unc-punch-tests
+/tmp/bo2-unc-punch-tests
 
 clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -Iios \
   ios/UNCSession.mm ios/UNCProtocol.cpp ios/tests/UNCSessionTimeoutTests.mm \

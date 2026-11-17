@@ -86,7 +86,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(src/"SteamInstaller.h",stage/"SteamInstaller.h")
         for name in ("TouchOverlay.h","TouchOverlay.m"): shutil.copyfile(src/name,stage/name)
         for name in ("UNCDirectory.h","UNCDirectory.m","UNCServerBrowser.h","UNCServerBrowser.m"): shutil.copyfile(src/name,stage/name)
-        for name in ("UNCSession.h","UNCSession.mm","UNCProtocol.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
+        for name in ("UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
         for name in ("GameFileImport.h","GameFileImport.m"): shutil.copyfile(src/name,stage/name)
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")
         shutil.copyfile(src/"SteamRuntimeProvider.h",stage/"SteamRuntimeProvider.h")

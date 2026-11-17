@@ -1,5 +1,6 @@
 #import "UNCSession.h"
 #include "UNCProtocol.h"
+#include "UNCPunch.h"
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
@@ -113,6 +114,13 @@
                 }
                 if(route->info["mm"]!=selected->info["mm"] || route->info["mmrev"]!=selected->info["mmrev"]) {
                     failure=@"The UNC server's playlist changed during the request. Refresh and retry.";return;
+                }
+                if(!route->relay) {
+                    sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(route->port);
+                    if(inet_pton(AF_INET,route->ip.c_str(),&peer.sin_addr)!=1)return;
+                    bool acknowledged=bo2unc::punch(socket.fd,peer,deadline,[&]{return bool(self.cancelled);});
+                    NSLog(@"[unc-session] NAT punch %@",acknowledged?@"acknowledged":@"sent without acknowledgement");
+                    if(self.cancelled || Clock::now()>=deadline)return;
                 }
                 NSMutableDictionary *metadata=[NSMutableDictionary new];
                 for(const auto &item:selected->info) {
