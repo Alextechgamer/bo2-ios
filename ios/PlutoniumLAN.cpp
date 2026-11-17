@@ -371,6 +371,13 @@ extern "C" void *bo2_pluto_allocate(State *s,uint32_t pc,void *mem){
     return pluto_original_allocate(s,pc,mem);
 }
 
+// The client scrambles each usercmd with clc.checksumFeed (connection+0x130), the last server
+// message sequence and the last acknowledged server command. A direct join loads the map after
+// the gamestate was parsed; these record the feed the server sent so a later wipe is visible.
+static uint32_t directFeed=0;
+static bool directFeedKnown=false,directFeedRestored=false;
+static uint32_t directKeyLogged=0,directKeyTime=0;
+
 extern "C" void *bo2_pluto_server_id(State *s,uint32_t pc,void *mem){
     constexpr uint32_t mapInitCaller=BO2_PLUTONIUM_ZOMBIES?0x4d95df:0x4d7f2f;
     constexpr uint32_t state=BO2_PLUTONIUM_ZOMBIES?0x10e7e18:0x10e9d88;
@@ -419,6 +426,29 @@ extern "C" void *bo2_pluto_packet_event(State *s,uint32_t pc,void *mem){
     uint32_t conn=win32_mem_read32(connection);
     uint32_t sequence=conn?win32_mem_read32(conn+0x4340):0;
     void *result=pluto_original_packet_event(s,pc,mem);
+    if(bo2_unc_active() && directFeedKnown && conn && conn==win32_mem_read32(connection)){
+        uint32_t feed=win32_mem_read32(conn+0x130);
+        if(feed!=directFeed){
+            // The host keeps the feed it sent. A different value here makes it decode
+            // every usercmd as garbage, which shows as button presses nobody made.
+            win32_mem_write32(conn+0x130,directFeed);
+            if(!directFeedRestored)
+                fprintf(stderr,"[direct join] restored the gamestate checksum feed (it had been %s)\n",feed?"changed":"cleared");
+            directFeedRestored=true;
+        }
+        uint32_t now=win32_mem_read32(realtime);
+        if(directKeyLogged<20 && (directKeyLogged==0 || now-directKeyTime>=3000)){
+            // A few samples of the other two key inputs: the stored command must not be empty
+            // once the server has sent one.
+            uint32_t commandSequence=win32_mem_read32(conn+0x4344);
+            uint32_t text=conn+0x434c+((commandSequence&0x7f)<<10),length=0;
+            while(length<1024 && win32_mem_read8(text+length))++length;
+            fprintf(stderr,"[direct join] usercmd key inputs: message %u command %u stored command length %u state %u\n",
+                    win32_mem_read32(conn+0x4340),commandSequence,length,
+                    win32_mem_read32(BO2_PLUTONIUM_ZOMBIES?0x10e7e18:0x10e9d88));
+            ++directKeyLogged;directKeyTime=now;
+        }
+    }
     // In the map-init checksum fallback the retail dispatcher stops updating
     // lastPacketTime. Refresh it only when the original netchan accepts and
     // parses a new server message. Lost or rejected packets still time out.
@@ -441,6 +471,12 @@ extern "C" void *bo2_pluto_gamestate_long(State *s,uint32_t pc,void *mem){
     uint32_t caller=win32_mem_read32(s->gpr.rsp.dword);
     constexpr uint32_t clientNumber=BO2_PLUTONIUM_ZOMBIES?0x559a24:0x558a54;
     constexpr uint32_t checksum=BO2_PLUTONIUM_ZOMBIES?0x559a41:0x558a71;
+    if(bo2_unc_active() && caller==checksum){
+        void *read=pluto_original_gamestate_long(s,pc,mem);
+        directFeed=s->gpr.rax.dword;directFeedKnown=true;directFeedRestored=false;directKeyLogged=0;
+        fprintf(stderr,"[direct join] gamestate checksum feed recorded\n");
+        return read;
+    }
     if(!configured || phase!=Phase::Playing || (caller!=clientNumber && caller!=checksum))
         return pluto_original_gamestate_long(s,pc,mem);
     uint32_t msg=win32_arg(*s,0);
