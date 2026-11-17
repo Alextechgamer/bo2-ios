@@ -42,6 +42,20 @@ int main(void) { @autoreleasepool {
     assert([NSFileManager.defaultManager moveItemAtURL:nuketown toURL:[localized URLByAppendingPathComponent:nuketown.lastPathComponent] error:nil]);
     assert(BO2UNCHasMapFiles(assets,@"mp_nuketown_2020") && BO2NuketownMPInstalled(assets.path,YES));
     assert(!BO2NuketownMPInstalled(assets.path,NO));
+    // The app runs from a folder of links to the installed folders, and at launch from links to those links.
+    NSURL *linked=[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSURL *relinked=[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    for(NSURL *folder in @[linked,relinked])
+        assert([NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([NSFileManager.defaultManager createSymbolicLinkAtURL:[linked URLByAppendingPathComponent:@"zone"]
+        withDestinationURL:[assets URLByAppendingPathComponent:@"zone"] error:nil]);
+    assert([NSFileManager.defaultManager createSymbolicLinkAtURL:[relinked URLByAppendingPathComponent:@"zone"]
+        withDestinationURL:[linked URLByAppendingPathComponent:@"zone"] error:nil]);
+    for(NSURL *folder in @[linked,relinked]) {
+        assert(BO2UNCHasMapFiles(folder,@"mp_hijacked") && BO2NuketownMPInstalled(folder.path,YES));
+        assert(!BO2UNCHasMapFiles(folder,@"mp_skate"));
+    }
+    for(NSURL *folder in @[relinked,linked])assert([NSFileManager.defaultManager removeItemAtURL:folder error:nil]);
     assert([NSFileManager.defaultManager removeItemAtURL:assets error:nil]);
     NSMutableDictionary *wire=[row mutableCopy];wire[@"players"]=@"2";wire[@"max"]=@"8";wire[@"lock"]=@"0";
     assert(BO2UNCDecodeDirectory(JSON(@[wire]),nil).count==1);

@@ -6,7 +6,9 @@ static inline BOOL BO2MPMapFilePresent(NSString *root, NSString *mapName) {
     if(!root.length || ![mapName hasPrefix:@"mp_"] || mapName.length>63 ||
        [mapName rangeOfCharacterFromSet:allowed.invertedSet].location!=NSNotFound)return NO;
     NSFileManager *files=NSFileManager.defaultManager;
-    NSURL *zone=[[NSURL fileURLWithPath:root isDirectory:YES] URLByAppendingPathComponent:@"zone" isDirectory:YES];
+    // The game folder the app runs from holds links to the installed folders. Listing a link fails, so follow it first.
+    NSURL *zone=[[[NSURL fileURLWithPath:root isDirectory:YES] URLByAppendingPathComponent:@"zone" isDirectory:YES]
+        URLByResolvingSymlinksInPath];
     NSMutableArray<NSURL *> *folders=[NSMutableArray arrayWithObject:zone];
     NSArray<NSURL *> *children=[files contentsOfDirectoryAtURL:zone includingPropertiesForKeys:@[NSURLIsDirectoryKey]
         options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
