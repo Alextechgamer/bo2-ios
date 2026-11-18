@@ -426,6 +426,23 @@ extern "C" void *bo2_pluto_packet_event(State *s,uint32_t pc,void *mem){
     uint32_t conn=win32_mem_read32(connection);
     uint32_t sequence=conn?win32_mem_read32(conn+0x4340):0;
     void *result=pluto_original_packet_event(s,pc,mem);
+    if(!BO2_PLUTONIUM_ZOMBIES && conn){
+        // Samples of what the client is about to send: the newest usercmd and the game-state word
+        // whose bit 18 selects the usercmd wire layout in CL_WritePacket. Logged for every kind of
+        // join so a private join can be compared with a UNC one.
+        static uint32_t cmdLogged=0,cmdTime=0;
+        uint32_t now=win32_mem_read32(realtime),client=win32_mem_read32(0x10ea2b4);
+        if(client && cmdLogged<40 && (cmdLogged==0 || now-cmdTime>=1500)){
+            uint32_t number=win32_mem_read32(client+0x44aa8);
+            uint32_t cmd=client+0x42ca8+(number&0x7f)*60;
+            uint32_t game=win32_mem_read32(0x10616cc);
+            fprintf(stderr,"[usercmd] number %u words %08x %08x %08x %08x %08x %08x layout word %08x state %u unc %d\n",
+                    number,win32_mem_read32(cmd),win32_mem_read32(cmd+4),win32_mem_read32(cmd+8),
+                    win32_mem_read32(cmd+12),win32_mem_read32(cmd+16),win32_mem_read32(cmd+20),
+                    game?win32_mem_read32(game+0x481a8):0xffffffff,win32_mem_read32(0x10e9d88),int(bo2_unc_active()));
+            ++cmdLogged;cmdTime=now;
+        }
+    }
     if(bo2_unc_active() && directFeedKnown && conn && conn==win32_mem_read32(connection)){
         uint32_t feed=win32_mem_read32(conn+0x130);
         if(feed!=directFeed){
