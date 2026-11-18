@@ -36,6 +36,8 @@ extern "C" void *sub_9664a0(State*, uint32_t, void*);
 #else
 extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
 extern "C" void *pluto_original_disconnect(State*, uint32_t, void*);
+extern "C" void *pluto_original_usercmd_byte(State*, uint32_t, void*);
+extern "C" void *sub_6cf850(State*, uint32_t, void*);
 extern "C" void bo2_unc_disconnected(uint32_t,bool);
 extern "C" void *sub_969120(State*, uint32_t, void*);
 extern "C" uint32_t win32_shim_alloc(uint32_t, uint32_t);
@@ -547,6 +549,26 @@ extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
 }
 
 #if !BO2_PLUTONIUM_ZOMBIES
+
+// UNC hosts read five one-byte movement fields in each usercmd where the retail client writes
+// four: theirs has one more at usercmd+0x26, between the two this client writes at +0x25 and
+// +0x27. Without it the host reads every later bit of the packet one place early and sees button
+// presses nobody made. After retail writes +0x25, add the "unchanged" bit the host expects.
+extern "C" void *bo2_pluto_usercmd_byte(State *s,uint32_t pc,void *mem){
+    uint32_t caller=win32_mem_read32(s->gpr.rsp.dword),msg=win32_arg(*s,0);
+    void *result=pluto_original_usercmd_byte(s,pc,mem);
+    // The two calls in MSG_WriteDeltaUsercmdKey that write usercmd+0x25.
+    if(bo2_unc_active() && (caller==0x6d1875 || caller==0x6d1961)){
+        State saved=*s;
+        uint32_t sp=(s->gpr.rsp.dword&~15u)-64;
+        win32_mem_write32(sp,0xdead0004);
+        win32_mem_write32(sp+4,msg);
+        s->gpr.rsp.dword=sp;
+        sub_6cf850(s,0x6cf850,mem);  // MSG_WriteBit0
+        *s=saved;
+    }
+    return result;
+}
 
 extern "C" void *bo2_pluto_disconnect(State *s,uint32_t pc,void *mem){
     uint32_t localClient=win32_arg(*s,0);
