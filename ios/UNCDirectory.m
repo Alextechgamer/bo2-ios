@@ -32,7 +32,10 @@ NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
     if(!Text(identifier,7) || [identifier rangeOfCharacterFromSet:allowed.invertedSet].location!=NSNotFound)
         return @"This server identifier is not supported.";
     if(![server[@"mode"] isEqual:@"mp"])return @"Zombies joining is not supported yet.";
-    if(![server[@"state"] isEqual:@"match"])return @"This server is in a lobby. Wait for its match to start, then refresh.";
+    if(![server[@"state"] isEqual:@"match"] && ![server[@"state"] isEqual:@"lobby"])return @"This server is in a state this app cannot join yet.";
+    // Project Kennel (k9) needs content this app does not have. The session also checks the host's playlist.
+    if([[server[@"gametype"] description] caseInsensitiveCompare:@"k9"]==NSOrderedSame)
+        return @"This server is playing Project Kennel (k9), which needs game content this app does not have yet.";
     if([server[@"locked"] boolValue])return @"Password-protected matches are not supported yet.";
     if([server[@"players"] integerValue]>=[server[@"max"] integerValue])return @"This server is full. Refresh to check for a free slot.";
     return nil;

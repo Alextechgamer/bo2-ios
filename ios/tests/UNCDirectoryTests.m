@@ -16,7 +16,16 @@ int main(void) { @autoreleasepool {
     assert(decoded.count==1 && !error);
     assert([decoded[0][@"hostname"] isEqual:@"Test lobby"]);
     assert(!BO2UNCJoinUnavailableReason(decoded[0]));
-    for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"lobby"},@{@"locked":@YES},@{@"players":@8},@{@"id":@"too-long-id"}]) {
+    // A lobby can be joined; a state the app does not know, Project Kennel and a full lobby cannot.
+    NSMutableDictionary *inLobby=[decoded[0] mutableCopy];inLobby[@"state"]=@"lobby";
+    assert(!BO2UNCJoinUnavailableReason(inLobby));
+    for(NSString *kennel in @[@"k9",@"K9"]) {
+        NSMutableDictionary *candidate=[inLobby mutableCopy];candidate[@"gametype"]=kennel;
+        assert(BO2UNCJoinUnavailableReason(candidate));
+        candidate[@"state"]=@"match";assert(BO2UNCJoinUnavailableReason(candidate));
+    }
+    NSMutableDictionary *notKennel=[inLobby mutableCopy];notKennel[@"gametype"]=@"k99";assert(!BO2UNCJoinUnavailableReason(notKennel));
+    for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"loading"},@{@"locked":@YES},@{@"players":@8},@{@"id":@"too-long-id"}]) {
         NSMutableDictionary *candidate=[decoded[0] mutableCopy];[candidate addEntriesFromDictionary:change];
         assert(BO2UNCJoinUnavailableReason(candidate));
     }

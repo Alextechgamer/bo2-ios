@@ -502,6 +502,10 @@ static void EndRunLog(void) {
             typeof(self) self=weakSelf;if(!self || self->_started || self->_checking)return;
             NSError *failure=nil;NSURL *assets=GameDirectory(&failure);
             if(!assets){self->_status.text=failure.localizedDescription;return;}
+            if([server[@"state"] isEqual:@"lobby"] &&
+               ![[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCLobbyJoiningEnabled"] boolValue]) {
+                self->_status.text=@"This build cannot join a UNC lobby yet. Choose a server that is in a match.";return;
+            }
             if(!BO2UNCHasMapFiles(assets,server[@"mapname"])) {
                 self->_status.text=@"This map is not installed. Import its game files or choose another server.";return;
             }
@@ -828,6 +832,7 @@ static void EndRunLog(void) {
         bool (*uncStart)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_start");
         bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
         bool (*map)(const char*,const char*)=dlsym(handle,"bo2_unc_set_map");
+        bool (*joinLobby)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_join_lobby");
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
         if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
@@ -857,6 +862,18 @@ static void EndRunLog(void) {
                     [self uncConnectionFailed:@"The server's current map is not installed."];return;
                 }
                 NSString *checksum=route.serverInfo[@"netfieldchk"];
+                if(route.lobby) {
+                    // The host is in its lobby: join its party (the guest runs the prober), no map notification.
+                    if(!joinLobby){[self uncConnectionFailed:@"This runtime cannot join a UNC lobby yet."];return;}
+                    if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
+                       !compat(checksum.intValue) || !joinLobby(route.socketFD,route.host.UTF8String,route.port)) {
+                        [self uncConnectionFailed:@"This server's connection format is not supported."];return;
+                    }
+                    fprintf(stderr,"[unc-session] lobby join requested
+");
+                    [[self.view viewWithTag:0xB02C] removeFromSuperview];
+                    return;
+                }
                 if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
                    !compat(checksum.intValue) || !map([route.serverInfo[@"mapname"] UTF8String],[route.serverInfo[@"gametype"] UTF8String]) ||
                    !uncStart(route.socketFD,route.host.UTF8String,route.port)) {

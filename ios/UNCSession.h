@@ -5,6 +5,8 @@
 @property(nonatomic,readonly) NSString *host;
 @property(nonatomic,readonly) uint16_t port;
 @property(nonatomic,readonly) BOOL relay;
+// YES when the host is in its lobby: join the party, not a running match.
+@property(nonatomic,readonly) BOOL lobby;
 @property(nonatomic,readonly) NSDictionary<NSString *,NSString *> *serverInfo;
 @end
 

@@ -38,6 +38,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
     # A mode joins private servers when its link left the converted memory sections next to the framework.
     private = {mode: mode != "sps" and (bool(lan_root) or (mode_dirs[mode]/"pluto_pe_sections.bin").is_file()) for mode in MODES}
     unc_joining = False
+    unc_lobby_joining = False
     for mode, mode_dir in mode_dirs.items():
         binary = mode_dir/(mode+".framework")/mode
         sections = root/"conversion/boot_cache"/mode/"pe_sections.bin"
@@ -47,6 +48,9 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         if mode == "mps":
             unc_joining = {"_bo2_unc_start", "_bo2_unc_set_netfield_checksum", "_bo2_unc_set_map",
                            "_bo2_cmd_queue", "_ios_game_event"} <= set(exports)
+            # Lobby joins need the guest-side party hooks as well; the export is only present in a runtime
+            # linked with them (link_plutonium.py targets convert, conn_status, dw_register, session_mode, session_bit2).
+            unc_lobby_joining = unc_joining and "_bo2_unc_join_lobby" in exports
         if not {"_bo2_ios_start","_bo2_ios_create_surface"} <= set(exports):
             raise ValueError(f"Incomplete {mode} runtime")
         if private[mode]:
@@ -114,6 +118,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         info=plistlib.loads(info_path.read_bytes())
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
         info["BO2UNCJoiningEnabled"] = unc_joining
+        info["BO2UNCLobbyJoiningEnabled"] = unc_lobby_joining
         # Without this an iPhone shows at most 60 frames a second, whatever the game's own limit is.
         info["CADisableMinimumFrameDurationOnPhone"] = True
         info["UIFileSharingEnabled"] = True

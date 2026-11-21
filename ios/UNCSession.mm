@@ -16,6 +16,7 @@
 @property(nonatomic,readwrite,copy) NSString *host;
 @property(nonatomic,readwrite) uint16_t port;
 @property(nonatomic,readwrite) BOOL relay;
+@property(nonatomic,readwrite) BOOL lobby;
 @property(nonatomic,readwrite,copy) NSDictionary<NSString *,NSString *> *serverInfo;
 @end
 @implementation BO2UNCRoute
@@ -62,7 +63,7 @@
             using Clock=std::chrono::steady_clock;
             auto deadline=requestDeadline,next=Clock::now();
             std::string cookie="-";std::optional<bo2unc::Server> selected;std::set<unsigned> pages;unsigned total=0,sends=0,challenges=0;
-            bool playlistVerified=false;
+            bool playlistVerified=false;std::optional<bo2unc::Playlist> verifiedPlaylist;
             std::string nonce=[[[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] substringToIndex:23] UTF8String];
             while(!self.cancelled && Clock::now()<deadline) {
                 if(Clock::now()>=next && sends<8) {
@@ -89,10 +90,13 @@
                     for(const auto &server:page->servers)if(server.id==idValue)selected=server;
                     if(selected) {
                         auto &info=selected->info;
-                        if(info["mode"]!=modeValue || info["protocol"]!="2091" || info["state"]!="match" ||
+                        if(info["mode"]!=modeValue || info["protocol"]!="2091" ||
+                           (info["state"]!="match" && info["state"]!="lobby") ||
                            !info["mod"].empty() || info["modded"]=="1") {
-                            failure=@"This UNC server needs lobby, mod or protocol support that is not available yet.";return;
+                            failure=@"This UNC server needs mod or protocol support that is not available yet.";return;
                         }
+                        // Content this app lacks (Project Kennel) is refused before any route is requested.
+                        if(auto kennel=bo2unc::kennelRefusal(info)){failure=[NSString stringWithUTF8String:kennel->c_str()];return;}
                         // Listing retries must not consume the subsequent join budget.
                         sends=0;next=Clock::now();UNCLog(@"[unc-session] selected server metadata received");
                         playlistVerified=info["mm"].empty();
@@ -103,19 +107,26 @@
                     auto &info=selected->info;
                     auto profile=bo2unc::playlist(*packet,nonce,info["mmrev"]);
                     if(!profile || profile->id!=info["mm"])continue;
-                    if(std::find(profile->maps.begin(),profile->maps.end(),info["mapname"])==profile->maps.end() ||
-                       std::find(profile->modes.begin(),profile->modes.end(),info["gametype"])==profile->modes.end()) {
+                    // A playlist that lists k9 is refused whole: a client cannot decline one mode of it.
+                    if(auto kennel=bo2unc::kennelRefusal(info,&*profile)){failure=[NSString stringWithUTF8String:kennel->c_str()];return;}
+                    // A lobby's map and game type are whatever its host last picked; only a running match must match its playlist.
+                    if(info["state"]=="match" &&
+                       (std::find(profile->maps.begin(),profile->maps.end(),info["mapname"])==profile->maps.end() ||
+                        std::find(profile->modes.begin(),profile->modes.end(),info["gametype"])==profile->modes.end())) {
                         failure=@"The server's map or game type does not match its UNC playlist. Refresh and retry.";return;
                     }
-                    playlistVerified=true;sends=0;next=Clock::now();
+                    verifiedPlaylist=*profile;playlistVerified=true;sends=0;next=Clock::now();
                     UNCLog(@"[unc-session] match playlist revision verified");continue;
                 }
                 auto route=bo2unc::route(*packet,idValue,indexerText);if(!route)continue;
-                if(route->lobby || route->info["mods"]=="1") {
-                    failure=@"This UNC route needs lobby or mod support that is not available yet.";return;
+                if(route->info["mods"]=="1") {
+                    failure=@"This UNC route needs mod support that is not available yet.";return;
                 }
                 if(route->info["mm"]!=selected->info["mm"] || route->info["mmrev"]!=selected->info["mmrev"]) {
                     failure=@"The UNC server's playlist changed during the request. Refresh and retry.";return;
+                }
+                if(auto kennel=bo2unc::kennelRefusal(route->info,verifiedPlaylist?&*verifiedPlaylist:nullptr)){
+                    failure=[NSString stringWithUTF8String:kennel->c_str()];return;
                 }
                 if(!route->relay) {
                     sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(route->port);
@@ -130,7 +141,7 @@
                     NSString *value=[[NSString alloc] initWithBytes:item.second.data() length:item.second.size() encoding:NSUTF8StringEncoding];
                     if(key && value)metadata[key]=value;
                 }
-                result=[BO2UNCRoute new];result.host=[NSString stringWithUTF8String:route->ip.c_str()];result.port=route->port;result.relay=route->relay;
+                result=[BO2UNCRoute new];result.host=[NSString stringWithUTF8String:route->ip.c_str()];result.port=route->port;result.relay=route->relay;result.lobby=route->lobby;
                 result.serverInfo=metadata;result.socketFD=socket.fd;socket.fd=-1;
                 UNCLog(@"[unc-session] %@ route ready",result.relay?@"relay":@"direct");return;
             }
