@@ -3,12 +3,14 @@
 // so the indexer route and game packets retain the same NAT mapping.
 #include "win32_shim.h"
 #include "UNCJoin.h"
+#include "UNCLobby.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
@@ -24,20 +26,36 @@ std::array<uint8_t,20> guestPeer{};
 bool haveGuestPeer=false;
 std::mutex mutex;
 // A lobby join runs the retail party prober instead of a connect command. The prober addresses the host
-// with the port the retail code forces (0x1370); lobbyPending asks the guest to start the join once.
-std::atomic<bool> lobbyMode{false},lobbyPending{false};
+// with the port the retail code forces (0x1370). The join has a defined life (UNCLobby.h): it is requested
+// with the route, the guest starts it once, and it ends on every outcome, which closes the route. Only while
+// it is in progress do the lobby-only behaviours below and the guest hooks apply. lobbyLive mirrors
+// lobby.active() so bo2_unc_active can skip the lock when no lobby join exists.
+bo2unc::LobbyJoin lobby;
+std::atomic<bool> lobbyLive{false};
 uint32_t expectedNetFields=1437611153;
 std::string mapNotification;
 bool pendingMap=false;
 uint8_t mapRoute=4;
+int64_t nowMs(){
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 void stopLocked() {
     int fd=channel.exchange(-1);
     if(fd>=0)close(fd);
     endpoint={};guestPeer.fill(0);haveGuestPeer=false;
-    lobbyMode=false;lobbyPending=false;
+    if(lobby.cancel())fprintf(stderr,"[unc-game] lobby join cancelled\n");
+    lobbyLive=false;
     mapNotification.clear();pendingMap=false;mapRoute=4;
     expectedNetFields=1437611153;
     if(fd>=0)fprintf(stderr,"[unc-game] disconnected: closed UDP route and cleared peer/map state\n");
+}
+// The lobby join ended (the machine already recorded how): close the route so UNC is no longer active.
+void lobbyEndedLocked(const char *why) {
+    fprintf(stderr,"[unc-game] lobby join ended: %s\n",why);
+    stopLocked();
+}
+void tickLocked() {
+    if(lobby.tick(nowMs()))lobbyEndedLocked("deadline passed");
 }
 void result(State &s,uint32_t value){s.gpr.rax.dword=value;win32_cdecl_ret(s);}
 // Retail Sys_Checksum: big-endian pairs, but an odd final byte is unshifted.
@@ -55,18 +73,36 @@ void logPacket(const char *direction,const uint8_t *data,size_t size) {
     fprintf(stderr,"[unc-game] %s %s bytes=%zu\n",direction,command,size);
 }
 }
-extern "C" bool bo2_unc_active(){return channel.load()>=0;}
+extern "C" bool bo2_unc_active() {
+    if(lobbyLive.load()) {
+        std::lock_guard<std::mutex> guard(mutex);
+        tickLocked();
+    }
+    return channel.load()>=0;
+}
 extern "C" void bo2_unc_stop() {
     std::lock_guard<std::mutex> guard(mutex);
     stopLocked();
 }
-extern "C" void bo2_unc_disconnected(uint32_t localClient,bool connectReset) {
+// CL_Disconnect for a local client. caller is the guest return address (logged when a lobby join ends).
+extern "C" void bo2_unc_disconnected(uint32_t localClient,bool connectReset,uint32_t caller) {
     if(localClient!=0)return;
     std::lock_guard<std::mutex> guard(mutex);
+    tickLocked();
+    if(channel.load()<0)return;
+    if(lobby.active()) {
+        // The one disconnect a lobby join must ignore: the frontend's own, issued before the join request is
+        // out (while the route waits for the guest, and inside the guest's start calls). Any later disconnect
+        // is the user leaving the lobby (or the game giving up on it) and ends the join.
+        if(lobby.disconnect()){
+            fprintf(stderr,"[unc-game] frontend disconnect from 0x%x\n",unsigned(caller));
+            lobbyEndedLocked("the frontend disconnected");
+        } else fprintf(stderr,"[unc-game] lobby join: ignored the frontend's start-up disconnect (0x%x)\n",unsigned(caller));
+        return;
+    }
     // CL_Connect_f calls CL_Disconnect before its first packet. Preserve only
     // that initial reset; a later connect must obtain a fresh directory route.
-    // A lobby join keeps its route through the frontend's own disconnects; only bo2_unc_stop ends it.
-    if(channel.load()<0 || lobbyMode.load() || (connectReset && !haveGuestPeer))return;
+    if(connectReset && !haveGuestPeer)return;
     stopLocked();
 }
 extern "C" bool bo2_unc_set_map(const char *map,const char *type) {
@@ -108,7 +144,7 @@ bool startLocked(int socketFD,const char *ip,uint16_t port) {
     if(getsockopt(socketFD,SOL_SOCKET,SO_TYPE,&type,&size) || type!=SOCK_DGRAM)return false;
     int fd=dup(socketFD);if(fd<0)return false;
     if(fcntl(fd,F_SETFL,fcntl(fd,F_GETFL,0)|O_NONBLOCK)<0){close(fd);return false;}
-    endpoint=address;haveGuestPeer=false;pendingMap=false;lobbyMode=false;lobbyPending=false;channel.store(fd);
+    endpoint=address;haveGuestPeer=false;pendingMap=false;channel.store(fd);
     fprintf(stderr,"[unc-game] UDP route installed\n");return true;
 }
 }
@@ -120,13 +156,55 @@ extern "C" bool bo2_unc_start(int socketFD,const char *ip,uint16_t port) {
 extern "C" bool bo2_unc_join_lobby(int socketFD,const char *ip,uint16_t port) {
     std::lock_guard<std::mutex> guard(mutex);
     if(!startLocked(socketFD,ip,port))return false;
-    lobbyMode=true;lobbyPending=true;
+    lobby.request(nowMs());lobbyLive=true;
     fprintf(stderr,"[unc-game] lobby join requested\n");return true;
 }
-extern "C" bool bo2_unc_lobby_active(){return channel.load()>=0 && lobbyMode.load();}
-// The party join has not been started in the guest yet (read and cleared on the guest UI thread).
-extern "C" bool bo2_unc_lobby_start_pending(){return channel.load()>=0 && lobbyMode.load() && lobbyPending.load();}
-extern "C" void bo2_unc_lobby_start_done(){lobbyPending=false;}
+// The party hooks apply: the guest is starting the join, joining, or in the party. False once it has ended.
+extern "C" bool bo2_unc_lobby_active() {
+    std::lock_guard<std::mutex> guard(mutex);
+    tickLocked();
+    return channel.load()>=0 && lobby.joining();
+}
+// The party join has not been started in the guest yet (guest UI thread).
+extern "C" bool bo2_unc_lobby_start_pending() {
+    std::lock_guard<std::mutex> guard(mutex);
+    tickLocked();
+    return channel.load()>=0 && lobby.phase()==bo2unc::LobbyPhase::Pending;
+}
+// Claims the start, once, before the guest makes its start calls; false if there is nothing to start.
+extern "C" bool bo2_unc_lobby_start_begin() {
+    std::lock_guard<std::mutex> guard(mutex);
+    tickLocked();
+    return channel.load()>=0 && lobby.begin();
+}
+// The guest's start calls are done: the join request is out and its wait begins.
+extern "C" void bo2_unc_lobby_start_done() {
+    std::lock_guard<std::mutex> guard(mutex);
+    lobby.started(nowMs());
+}
+// The app's view of the join: 0 none, 1 starting or joining, 2 established, 3 ended with a reason (copied to
+// reason, consumed), 4 ended without a failure (left or cancelled; consumed).
+extern "C" int bo2_unc_lobby_poll(char *reason,size_t size) {
+    std::lock_guard<std::mutex> guard(mutex);
+    tickLocked();
+    if(reason && size)reason[0]=0;
+    if(lobby.active())return lobby.phase()==bo2unc::LobbyPhase::Established?2:1;
+    std::string why;
+    switch(lobby.take(why)) {
+    case bo2unc::LobbyOutcome::Failed:
+        if(reason && size)snprintf(reason,size,"%s",why.c_str());
+        return 3;
+    case bo2unc::LobbyOutcome::None:return 0;
+    default:return 4;
+    }
+}
+// Test hook: shorter deadlines (milliseconds, 0 keeps a value) so tests need not wait seconds.
+extern "C" void bo2_unc_lobby_set_deadlines(int64_t pending,int64_t join,int64_t silence) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(pending)lobby.pendingMs=pending;
+    if(join)lobby.joinMs=join;
+    if(silence)lobby.silenceMs=silence;
+}
 // The route's endpoint: ip as the guest holds it (network order bytes), port in host order.
 extern "C" bool bo2_unc_peer(uint32_t *ip,uint16_t *port) {
     std::lock_guard<std::mutex> guard(mutex);
@@ -135,13 +213,24 @@ extern "C" bool bo2_unc_peer(uint32_t *ip,uint16_t *port) {
 }
 extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
     std::unique_lock<std::mutex> guard(mutex);
+    tickLocked();
     uint32_t address=s->gpr.rsp.dword+16;
     // The retail prober forces port 0x1370 on a party host's address; in a lobby join that is the same host.
     const uint32_t hostPort=win32_mem_read32(address+4)&65535;
-    const bool lobby=lobbyMode.load();
-    if(channel.load()<0 || win32_mem_read32(address)!=endpoint.sin_addr.s_addr ||
-       (hostPort!=ntohs(endpoint.sin_port) && !(lobby && hostPort==bo2unc::kPartyDirectPort)) ||
-       win32_mem_read32(address+8)!=4) {
+    const bool inLobby=lobby.joining();
+    const bool internet=win32_mem_read32(address+8)==4;
+    const bool peer=channel.load()>=0 && win32_mem_read32(address)==endpoint.sin_addr.s_addr &&
+        (hostPort==ntohs(endpoint.sin_port) || (inLobby && hostPort==bo2unc::kPartyDirectPort));
+    if(channel.load()<0 || !internet || !peer) {
+        // The host of a lobby tells its members about other addresses. Game traffic goes to the route's peer
+        // only: any other internet destination is dropped here and not handed to the original sender. The
+        // guest is told the send failed (not "sent"), so it does not believe the member heard it.
+        if(inLobby && internet) {
+            static unsigned dropped=0;
+            if(dropped++<8 || !(dropped&63))
+                fprintf(stderr,"[unc-game] lobby join: dropped a send to a non-peer address (%u so far)\n",dropped);
+            result(*s,0);return mem;
+        }
         guard.unlock();
         return pluto_original_send(s,pc,mem);
     }
@@ -150,7 +239,7 @@ extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
     // direct-connect command leaves localNetID=0 until the first response.
     uint32_t source=win32_arg(*s,0),target=4;
     // A party message from a controller without a local client carries net id 5 (NS_PACKET).
-    if(!count || count>1264 || source>(lobby?5u:4u) || uint64_t(pointer)+count>UINT32_MAX){result(*s,0);return mem;}
+    if(!count || count>1264 || source>(inLobby?5u:4u) || uint64_t(pointer)+count>UINT32_MAX){result(*s,0);return mem;}
     std::array<uint8_t,65536> bytes;
     for(size_t i=0;i<guestPeer.size();++i)guestPeer[i]=win32_mem_read8(address+i);
     haveGuestPeer=true;
@@ -187,9 +276,10 @@ extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
             fprintf(stderr,"[unc-game] using verified first-call CRC compatibility\n");
         }
     }
-    // Party join request: bytes ff ff ff ff, then "<digit>joinParty" (digit 0 to 2).
-    if(lobby && count>=15 && !memcmp(bytes.data()+3,"\xff\xff\xff\xff",4) && bytes[7]>='0' && bytes[7]<='2' &&
-       !memcmp(bytes.data()+8,"joinParty",9)) {
+    // Party join request: bytes ff ff ff ff, then "<digit>joinParty" and its terminating NUL (digit 0 to 2).
+    // Anything else that merely starts with "joinParty" is not this command and goes out unchanged.
+    if(inLobby && count>=15 && !memcmp(bytes.data()+3,"\xff\xff\xff\xff",4) && bytes[7]>='0' && bytes[7]<='2' &&
+       !memcmp(bytes.data()+8,"joinParty",10)) {
         // Hosts compare the netfield checksum and the client changelist of a join request.
         if(!bo2unc::rewriteJoinParty(bytes.data()+3,count,expectedNetFields)) {
             fprintf(stderr,"[unc-game] unsupported joinParty layout\n");result(*s,0);return mem;
@@ -202,6 +292,7 @@ extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
 }
 extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
     std::unique_lock<std::mutex> guard(mutex);
+    tickLocked();
     if(channel.load()<0){guard.unlock();return pluto_original_receive(s,pc,mem);}
     std::array<uint8_t,65536> bytes;sockaddr_in sender{};
     for(int attempt=0;haveGuestPeer && attempt<8;++attempt) {
@@ -225,7 +316,8 @@ extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
             memcpy(bytes.data(),"T6PACK!\2",8);
             sendto(channel.load(),bytes.data(),12,0,(sockaddr*)&endpoint,sizeof(endpoint));continue;
         }
-        const unsigned netIds=lobbyMode.load()?5u:4u;
+        const bool inLobby=lobby.joining();
+        const unsigned netIds=inLobby?5u:4u;
         if(count<6 || bytes[0]!=0x57 || bytes[1]!=4 || unsigned(bytes[2]&15)>netIds || unsigned(bytes[2]>>4)>netIds)continue;
         size_t payload=size_t(count)-5;
         uint16_t check=checksum(bytes.data()+3,payload);
@@ -233,7 +325,13 @@ extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
         uint32_t from=win32_arg(*s,0),message=win32_arg(*s,1),dest=win32_mem_read32(message+8);
         if(payload>win32_mem_read32(message+16) || uint64_t(dest)+payload>UINT32_MAX){result(*s,0);return mem;}
         for(size_t i=0;i<payload;++i)win32_mem_write8(dest+i,bytes[i+3]);
-        for(size_t i=0;i<guestPeer.size();++i)win32_mem_write8(from+i,guestPeer[i]);
+        if(inLobby) {
+            // The prober's host slot and the party's host address both hold the retail form (the route's ip, port
+            // 0x1370), whatever form the last send used: stamp that, so the host compares equal on every reply.
+            uint8_t host[bo2unc::kNetadrSize],raw[4];
+            memcpy(raw,&endpoint.sin_addr.s_addr,4);bo2unc::buildNetadr(host,raw,bo2unc::kPartyDirectPort);
+            for(size_t i=0;i<sizeof host;++i)win32_mem_write8(from+i,host[i]);
+        } else for(size_t i=0;i<guestPeer.size();++i)win32_mem_write8(from+i,guestPeer[i]);
         win32_mem_write32(from+12,bytes[2]&15);
         win32_mem_write8(from+16,0x57);win32_mem_write8(from+17,4);
         win32_mem_write32(message+20,uint32_t(payload));win32_mem_write32(message+28,0);win32_mem_write32(message+44,bytes[2]>>4);
@@ -241,7 +339,10 @@ extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
         else if(!mapNotification.empty() && payload>=16 &&
            !memcmp(bytes.data()+3,"\xff\xff\xff\xff" "statresponse",16) &&
            (payload==16 || bytes[19]<=32)) {pendingMap=true;mapRoute=bytes[2];}
-        logPacket("receive",bytes.data()+3,payload);result(*s,1);return mem;
+        logPacket("receive",bytes.data()+3,payload);
+        // The host is talking: accepts, refusals and silence decide how the lobby join ends.
+        if(inLobby && lobby.hostMessage(bo2unc::classifyHostMessage(bytes.data()+3,payload),nowMs()))lobbyEndedLocked("the host refused the join");
+        result(*s,1);return mem;
     }
     guard.unlock();return pluto_original_receive(s,pc,mem);
 }

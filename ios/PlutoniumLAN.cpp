@@ -24,6 +24,7 @@ extern "C" void *bo2_unc_receive(State*,uint32_t,void*);
 // A UNC lobby join (see UNCTransport.cpp): the route is the host's endpoint, the guest runs the party prober.
 extern "C" bool bo2_unc_lobby_active();
 extern "C" bool bo2_unc_lobby_start_pending();
+extern "C" bool bo2_unc_lobby_start_begin();
 extern "C" void bo2_unc_lobby_start_done();
 extern "C" bool bo2_unc_peer(uint32_t*,uint16_t*);
 
@@ -44,7 +45,7 @@ extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
 extern "C" void *pluto_original_disconnect(State*, uint32_t, void*);
 extern "C" void *pluto_original_usercmd_byte(State*, uint32_t, void*);
 extern "C" void *sub_6cf850(State*, uint32_t, void*);
-extern "C" void bo2_unc_disconnected(uint32_t,bool);
+extern "C" void bo2_unc_disconnected(uint32_t,bool,uint32_t);
 extern "C" void *sub_969120(State*, uint32_t, void*);
 // Party join hooks (retail t6mp addresses in the comments at each hook) and the retail functions the join start calls.
 extern "C" void *pluto_original_convert(State*, uint32_t, void*);
@@ -587,11 +588,12 @@ extern "C" void *bo2_pluto_usercmd_byte(State *s,uint32_t pc,void *mem){
 
 extern "C" void *bo2_pluto_disconnect(State *s,uint32_t pc,void *mem){
     uint32_t localClient=win32_arg(*s,0);
-    bool connectReset=win32_mem_read32(s->gpr.rsp.dword)==0x55508e;
+    uint32_t caller=win32_mem_read32(s->gpr.rsp.dword);
+    bool connectReset=caller==0x55508e;
     // Let retail send its final disconnect packets and finish guest cleanup.
     // The initial CL_Connect_f reset is distinguished inside the transport.
     void *result=pluto_original_disconnect(s,pc,mem);
-    bo2_unc_disconnected(localClient,connectReset);
+    bo2_unc_disconnected(localClient,connectReset,caller);
     return result;
 }
 
@@ -661,18 +663,27 @@ void writeNetadr(uint32_t out,uint32_t ip,uint16_t port) {
 // Starts the party join once: the same calls as the UNC client's join command (retail addresses from the
 // translated t6mp): session mode system link (0x6bf6b0 bit 2 off, bit 1 on), game mode private match
 // (0x6bddf0), then PartyProber_StartInvite (0x578e60: prober, controller, session info, max players, 1, 0).
+// The session and game mode words the start flips (bits 1 and 2 of the session word, bit 1 of the game mode
+// word), as they were before the start; restored when the join has ended. Guest UI thread only.
+struct LobbyFlips {bool applied=false;uint32_t session=0,gameMode=0;} lobbyFlips;
+constexpr uint32_t kSessionModeWord=0x24848c4,kGameModeWord=0x2482690,kSessionLock=0x24848c0,kGameModeLock=0x248268c;
+bool lobbyRestoreOwed(){return lobbyFlips.applied;}
 bool lobbyStart(State *s,void *mem) {
     uint32_t ip=0;uint16_t port=0;
     if(!bo2_unc_lobby_start_pending() || !bo2_unc_peer(&ip,&port))return false;
     uint32_t prober=win32_mem_read32(0xc888e4);
     // The session-mode setters (0x6bf6b0 locks on byte 0x24848c0) and the game-mode setter (0x6bddf0 locks on
     // byte 0x248268c) raise an engine error while locked; wait for the frontend instead.
-    if(!prober || win32_mem_read8(0x24848c0) || win32_mem_read8(0x248268c))return false;
+    if(!prober || win32_mem_read8(kSessionLock) || win32_mem_read8(kGameModeLock))return false;
     static uint32_t info=0;
     if(!info && !(info=win32_shim_alloc(0x40,4)))return false;
     uint8_t raw[4],bytes[bo2unc::kSessionInfoSize];
     memcpy(raw,&ip,4);bo2unc::buildSessionInfo(bytes,raw,port);
     for(size_t i=0;i<sizeof bytes;++i)win32_mem_write8(info+i,bytes[i]);
+    // Claim the start before any guest call: an event dispatched while they run must not start the join again.
+    if(!bo2_unc_lobby_start_begin())return false;
+    // (A restore still owed from an earlier join keeps its saved values: the words now are not the original ones.)
+    if(!lobbyFlips.applied)lobbyFlips={true,win32_mem_read32(kSessionModeWord),win32_mem_read32(kGameModeWord)};
     guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{2,0});
     guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{1,1});
     guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,1});
@@ -682,6 +693,22 @@ bool lobbyStart(State *s,void *mem) {
     win32_mem_write32(prober+0x1f5c,8);
     bo2_unc_lobby_start_done();
     fprintf(stderr,"[unc-lobby] party join started\n");
+    return true;
+}
+// The join has ended: put back the session and game mode bits the start flipped, to what they were before it.
+// The bits are set through the same retail setters (never written directly); while the engine holds their lock
+// the restore waits for a later frame. Returns true once nothing is owed.
+bool lobbyRestore(State *s,void *mem) {
+    if(!lobbyFlips.applied)return true;
+    if(win32_mem_read8(kSessionLock) || win32_mem_read8(kGameModeLock))return false;
+    for(uint32_t bit:{1u,2u}) {
+        uint32_t before=(lobbyFlips.session>>bit)&1;
+        if(((win32_mem_read32(kSessionModeWord)>>bit)&1)!=before)guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{bit,before});
+    }
+    uint32_t before=(lobbyFlips.gameMode>>1)&1;
+    if(((win32_mem_read32(kGameModeWord)>>1)&1)!=before)guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,before});
+    lobbyFlips.applied=false;
+    fprintf(stderr,"[unc-lobby] session and game mode restored after the join ended\n");
     return true;
 }
 }
@@ -740,7 +767,15 @@ extern "C" void *bo2_pluto_session_bit2(State *s,uint32_t pc,void *mem){
 #endif
 
 extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
-    if((configured && phase!=Phase::Idle) || bo2_unc_active()){
+    const bool wanted=(configured && phase!=Phase::Idle) || bo2_unc_active();
+    // After a lobby join has ended its route is closed and UNC is no longer active, but the mode flips the
+    // start made are still to be put back.
+#if !BO2_PLUTONIUM_ZOMBIES
+    const bool restoreOwed=lobbyRestoreOwed();
+#else
+    const bool restoreOwed=false;
+#endif
+    if(wanted || restoreOwed){
         const char *event=(const char*)win32_guest_ptr(win32_arg(*s,1));
         const char *root=(const char*)win32_guest_ptr(win32_arg(*s,0));
         uint32_t vm=win32_arg(*s,2);
@@ -754,8 +789,10 @@ extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
 #if !BO2_PLUTONIUM_ZOMBIES
             // A UNC lobby join starts here, on the guest UI thread, once the frontend's root exists.
             if(target.inspected && target.tag && bo2_unc_lobby_start_pending()) lobbyStart(s,mem);
+            // A join that has ended (failed, refused, timed out, left, cancelled): restore the flips from the start.
+            if(restoreOwed && target.inspected && target.tag && !bo2_unc_lobby_active()) lobbyRestore(s,mem);
 #endif
-            if(target.inspected && !target.tag){returns(*s,0);return mem;}
+            if(wanted && target.inspected && !target.tag){returns(*s,0);return mem;}
         }
     }
     return pluto_original_ui_dispatch(s,pc,mem);

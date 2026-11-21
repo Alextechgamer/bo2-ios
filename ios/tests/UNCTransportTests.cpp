@@ -14,7 +14,7 @@ extern "C" void *pluto_original_receive(State*,uint32_t,void*p){++originalReceiv
 extern "C" bool bo2_unc_start(int,const char*,uint16_t);
 extern "C" bool bo2_unc_active();
 extern "C" void bo2_unc_stop();
-extern "C" void bo2_unc_disconnected(uint32_t,bool);
+extern "C" void bo2_unc_disconnected(uint32_t,bool,uint32_t);
 extern "C" bool bo2_unc_set_netfield_checksum(uint32_t);
 extern "C" bool bo2_unc_set_map(const char*,const char*);
 extern "C" bool bo2_unc_is_peer_text(const char*);
@@ -40,7 +40,7 @@ int main(){
     assert(bo2_unc_set_netfield_checksum(71093125));
     assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
     // Console connect first resets the old guest connection before sending.
-    bo2_unc_disconnected(0,true);
+    bo2_unc_disconnected(0,true,0);
     assert(bo2_unc_active());
     assert(bo2_unc_is_peer_address(address.sin_addr.s_addr,ntohs(address.sin_port)));
     assert(!bo2_unc_is_peer_address(address.sin_addr.s_addr,0));
@@ -119,8 +119,8 @@ int main(){
     bo2_unc_receive(&state,0,nullptr);assert(originalReceives==2);
     // Queue an old host reply, then disconnect. It must never reach the guest.
     assert(sendto(server,reply,sizeof(reply),0,(sockaddr*)&sender,sizeof(sender))==sizeof(reply));
-    bo2_unc_disconnected(1,false);assert(bo2_unc_active()); // other local slot
-    bo2_unc_disconnected(0,false);
+    bo2_unc_disconnected(1,false,0);assert(bo2_unc_active()); // other local slot
+    bo2_unc_disconnected(0,false,0);
     assert(!bo2_unc_active() && !bo2_unc_is_peer_text(peerText));
     assert(!bo2_unc_is_peer_address(address.sin_addr.s_addr,ntohs(address.sin_port)));
     state.gpr.rsp.dword=100;win32_mem_write32(520,123);
@@ -137,7 +137,7 @@ int main(){
     memset(joined,0,sizeof(joined));assert(recvfrom(server,joined,sizeof(joined)-1,0,(sockaddr*)&sender,&size)>0);
     assert(strstr(joined+7,"\\netfieldchk\\1437611153\"")); // reset to retail
     // A second connect's reset closes an already-used route, even to this host.
-    bo2_unc_disconnected(0,true);assert(!bo2_unc_active());
+    bo2_unc_disconnected(0,true,0);assert(!bo2_unc_active());
     client=socket(AF_INET,SOCK_DGRAM,0);
     assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
     observer=dup(client);close(client);
