@@ -290,6 +290,7 @@ static void EndRunLog(void) {
     BOOL _wired;
     NSString *_uncServerID;
     NSString *_uncPlayerName;
+    BOOL _uncLobby;   // the chosen row is a lobby: the notice says so (the route decides the join path)
     BO2UNCSession *_uncSession;
     BOOL _gameEnded;
 }
@@ -510,6 +511,7 @@ static void EndRunLog(void) {
                 self->_status.text=@"This map is not installed. Import its game files or choose another server.";return;
             }
             self->_uncServerID=server[@"id"];self->_uncPlayerName=name;
+            self->_uncLobby=[server[@"state"] isEqual:@"lobby"];
             self->_server=nil;self->_onlineRequested=NO;
             [self startLocal:@"mps"];
         };
@@ -529,6 +531,19 @@ static void EndRunLog(void) {
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+// A lobby join has no single moment of success: it ends when the host accepts (the notice goes), or fails, times out
+// or is left. Poll its outcome (the transport keeps the deadlines) and say why when it did not work.
+- (void)watchUNCLobby:(int (*)(char *,size_t))poll {
+    if(_gameEnded)return;
+    char reason[200]="";
+    int state=poll(reason,sizeof reason);
+    if(state==3){[self uncConnectionFailed:[NSString stringWithFormat:@"The lobby join ended: %s",reason]];return;}
+    if(state==0 || state==2 || state==4){[[self.view viewWithTag:0xB02C] removeFromSuperview];return;}
+    UILabel *notice=[self.view viewWithTag:0xB02C];
+    if([notice isKindOfClass:UILabel.class])notice.text=@"Joining UNC lobby...";
+    __weak typeof(self) weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[weakSelf watchUNCLobby:poll];});
 }
 - (void)pickServer {
     if (_checking || _started || _installer) return;
@@ -558,7 +573,7 @@ static void EndRunLog(void) {
 }
 - (void)join:(NSString *)mode address:(NSString *)input {
     if (_checking || _started || _installer) return;
-    _uncServerID=nil;_uncPlayerName=nil;
+    _uncServerID=nil;_uncPlayerName=nil;_uncLobby=NO;
     NSArray<NSString *> *parts = [[input stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsSeparatedByString:@":"];
     struct in_addr ip;
@@ -626,7 +641,7 @@ static void EndRunLog(void) {
 }
 - (void)choose:(UIButton *)sender {
     if (_checking) return;
-    _uncServerID=nil;_uncPlayerName=nil;
+    _uncServerID=nil;_uncPlayerName=nil;_uncLobby=NO;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
     if ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]) {
@@ -733,7 +748,7 @@ static void EndRunLog(void) {
 }
 - (void)startSteam:(NSString *)mode {
     if (_installer || _started || _checking || !Modes()[mode]) return;
-    _uncServerID=nil;_uncPlayerName=nil;
+    _uncServerID=nil;_uncPlayerName=nil;_uncLobby=NO;
     [self startSteam:mode online:NO];
 }
 - (void)startSteam:(NSString *)mode online:(BOOL)online {
@@ -833,6 +848,7 @@ static void EndRunLog(void) {
         bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
         bool (*map)(const char*,const char*)=dlsym(handle,"bo2_unc_set_map");
         bool (*joinLobby)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_join_lobby");
+        int (*lobbyPoll)(char*,size_t)=dlsym(handle,"bo2_unc_lobby_poll");
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
         if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
@@ -864,13 +880,15 @@ static void EndRunLog(void) {
                 NSString *checksum=route.serverInfo[@"netfieldchk"];
                 if(route.lobby) {
                     // The host is in its lobby: join its party (the guest runs the prober), no map notification.
-                    if(!joinLobby){[self uncConnectionFailed:@"This runtime cannot join a UNC lobby yet."];return;}
+                    if(!joinLobby || !lobbyPoll){[self uncConnectionFailed:@"This runtime cannot join a UNC lobby yet."];return;}
+                    // Lobby joins through a relay have not been tried: refuse them for now.
+                    if(route.relay){[self uncConnectionFailed:@"Joining a UNC lobby through a relay is not supported yet."];return;}
                     if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
                        !compat(checksum.intValue) || !joinLobby(route.socketFD,route.host.UTF8String,route.port)) {
                         [self uncConnectionFailed:@"This server's connection format is not supported."];return;
                     }
                     fprintf(stderr,"[unc-session] lobby join requested\n");
-                    [[self.view viewWithTag:0xB02C] removeFromSuperview];
+                    [self watchUNCLobby:lobbyPoll];
                     return;
                 }
                 if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
@@ -925,7 +943,7 @@ static void EndRunLog(void) {
         // The game has to reach its menu before it can connect, and nothing else on screen says so.
         UILabel *notice=[UILabel new];
         notice.tag=0xB02C;
-        notice.text=[NSString stringWithFormat:@"Joining UNC match. The game loads first, then connects in about %.0f seconds. Wait at the menu.",UNCConnectDelay()];
+        notice.text=[NSString stringWithFormat:@"Joining UNC %@. The game loads first, then connects in about %.0f seconds. Wait at the menu.",_uncLobby?@"lobby":@"match",UNCConnectDelay()];
         notice.numberOfLines=0;notice.textAlignment=NSTextAlignmentCenter;
         notice.textColor=UIColor.whiteColor;
         notice.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.75];

@@ -34,11 +34,30 @@ profile, map and game type before joining. Mod requirements remain unsupported.
 **Lobby joins (written, not yet built or tried on a phone).** A host in its lobby is joined through the
 translated client's own party join (joinParty, partyaccept, memberJoin, party state), not a connect
 command. The runtime needs the Multiplayer hooks listed in the commit "Join a UNC lobby through the retail
-party prober"; the packager only enables it when `bo2_unc_join_lobby` is exported. Starting the match from
-the lobby is not handled yet. Project Kennel (gametype k9) is refused: a lobby whose current game type is k9,
-whose playlist lists k9, or that advertises the legacy party playlist cannot be joined, because the k9 game
-content is not installed and a client cannot decline a single mode of a playlist.
+party prober"; the packager only enables it when `bo2_unc_join_lobby` and `bo2_unc_lobby_poll` are exported.
+Starting the match from the lobby is not handled yet. Project Kennel (gametype k9) is refused: a server whose
+current game type is k9, whose playlist lists k9, that advertises the legacy party playlist without a
+revision, or that names neither a playlist nor a game type cannot be joined, because the k9 game content is
+not installed and a client cannot decline a single mode of a playlist. Every check fails closed: a server with
+a playlist is refused unless that playlist was fetched and verified. This applies to match joins as well:
+**a match on a playlist that lists k9 is also refused, until Kennel is integrated (that is intended).**
+A directory row whose state (lobby or match) disagrees with the state the route reports is refused with
+"The server changed state"; a match join always repeats the playlist map and game type check; lobby
+joins through a relay are refused for now.
 Live directory, playlist and route resolution have passed; this does not establish game compatibility.
+
+A lobby join has a defined end (`ios/UNCLobby.h`): requested, started once by the guest, joining, established
+once the host answers `partyaccept`, and ended on every outcome. A host that answers `partyJoinFailed`, a join
+the guest never starts (30 s), a host that does not accept (30 s) and an established lobby whose host goes quiet
+(30 s) end it with a reason the launcher shows; so does the user leaving. Ending closes the route, so UNC stops
+being active (the UNC-gated hooks and the lobby-only hooks stop applying), and the session and game mode bits
+the start flipped are put back on the guest UI thread. The only frontend disconnect the join ignores is the one
+issued before the join request is out (while the route waits for the guest, and inside the guest's own start
+calls): the frontend tears down what it had there. Any later disconnect is the user leaving the lobby and ends
+the join. While a lobby join is in progress, game traffic goes only to the route's host (in its real port and in
+the retail form with port 0x1370); datagrams to other internet addresses, such as members the host names, are
+dropped and logged, and the host's replies are always stamped with the retail form of its address. The 30 s
+limits and the rule about which disconnect to ignore have not been tried on a device.
 
 The transport reproduces the retail three-byte routing header and two-byte checksum.
 Socket tests cover ownership, framing, checksum rejection and fallback to the original
@@ -102,6 +121,14 @@ clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
 clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
   ios/UNCTransport.cpp ios/tests/UNCTransportTests.cpp -o /tmp/bo2-unc-transport-tests
 /tmp/bo2-unc-transport-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
+  ios/UNCTransport.cpp ios/tests/UNCTransportLobbyTests.cpp -o /tmp/bo2-unc-transport-lobby-tests
+/tmp/bo2-unc-transport-lobby-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
+  ios/tests/UNCLobbyTests.cpp -o /tmp/bo2-unc-lobby-tests
+/tmp/bo2-unc-lobby-tests
 
 clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
   ios/tests/UNCPunchTests.cpp -o /tmp/bo2-unc-punch-tests

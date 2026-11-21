@@ -50,7 +50,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                            "_bo2_cmd_queue", "_ios_game_event"} <= set(exports)
             # Lobby joins need the guest-side party hooks as well; the export is only present in a runtime
             # linked with them (link_plutonium.py targets convert, conn_status, dw_register, session_mode, session_bit2).
-            unc_lobby_joining = unc_joining and "_bo2_unc_join_lobby" in exports
+            unc_lobby_joining = unc_joining and {"_bo2_unc_join_lobby", "_bo2_unc_lobby_poll"} <= set(exports)
         if not {"_bo2_ios_start","_bo2_ios_create_surface"} <= set(exports):
             raise ValueError(f"Incomplete {mode} runtime")
         if private[mode]:
