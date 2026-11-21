@@ -665,10 +665,11 @@ bool lobbyStart(State *s,void *mem) {
     uint32_t ip=0;uint16_t port=0;
     if(!bo2_unc_lobby_start_pending() || !bo2_unc_peer(&ip,&port))return false;
     uint32_t prober=win32_mem_read32(0xc888e4);
-    // 0x6bf6b0 and 0x6bf810 raise an error while the session mode is locked; wait for the frontend instead.
-    if(!prober || win32_mem_read8(0x24848c0))return false;
+    // The session-mode setters (0x6bf6b0 locks on byte 0x24848c0) and the game-mode setter (0x6bddf0 locks on
+    // byte 0x248268c) raise an engine error while locked; wait for the frontend instead.
+    if(!prober || win32_mem_read8(0x24848c0) || win32_mem_read8(0x248268c))return false;
     static uint32_t info=0;
-    if(!info && !(info=win32_shim_alloc(0x40,16)))return false;
+    if(!info && !(info=win32_shim_alloc(0x40,4)))return false;
     uint8_t raw[4],bytes[bo2unc::kSessionInfoSize];
     memcpy(raw,&ip,4);bo2unc::buildSessionInfo(bytes,raw,port);
     for(size_t i=0;i<sizeof bytes;++i)win32_mem_write8(info+i,bytes[i]);

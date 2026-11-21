@@ -42,6 +42,9 @@ HOOKS = {
     "client_memory": (0x554df0,0x556dd0), "server_id": (0x558320,0x5592f0), "packet_event": (0x553800,0x5557a0),
     "lua_init": (0x938090,0x935060), "lua_read": (0x9386b0,None),
     "disconnect": (0x554450,None),
+    # UNC lobby join (Multiplayer only): retail party code against a plain UDP host. See PlutoniumLAN.cpp.
+    "convert": (0x77fa10,None), "conn_status": (0x59fe40,None), "dw_register": (0x5a0ac0,None),
+    "session_mode": (0x6bf6b0,None), "session_bit2": (0x6bf810,None),
 }
 
 

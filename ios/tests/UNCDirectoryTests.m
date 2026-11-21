@@ -25,6 +25,7 @@ int main(void) { @autoreleasepool {
         candidate[@"state"]=@"match";assert(BO2UNCJoinUnavailableReason(candidate));
     }
     NSMutableDictionary *notKennel=[inLobby mutableCopy];notKennel[@"gametype"]=@"k99";assert(!BO2UNCJoinUnavailableReason(notKennel));
+    [notKennel removeObjectForKey:@"gametype"];assert(!BO2UNCJoinUnavailableReason(notKennel));
     for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"loading"},@{@"locked":@YES},@{@"players":@8},@{@"id":@"too-long-id"}]) {
         NSMutableDictionary *candidate=[decoded[0] mutableCopy];[candidate addEntriesFromDictionary:change];
         assert(BO2UNCJoinUnavailableReason(candidate));
