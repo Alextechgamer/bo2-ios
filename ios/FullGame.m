@@ -290,6 +290,7 @@ static void EndRunLog(void) {
     BOOL _wired;
     NSString *_uncServerID;
     NSString *_uncPlayerName;
+    NSString *_uncPin;   // a private server's PIN: memory only, for the join in progress; never stored or logged
     BOOL _uncLobby;   // the chosen row is a lobby: the notice says so (the route decides the join path)
     BO2UNCSession *_uncSession;
     BOOL _gameEnded;
@@ -499,7 +500,7 @@ static void EndRunLog(void) {
     BO2UNCServerBrowser *browser=[[BO2UNCServerBrowser alloc] initWithStyle:UITableViewStyleInsetGrouped];
     if([[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue]) {
         __weak typeof(self) weakSelf=self;
-        browser.joinServer=^(NSDictionary *server,NSString *name){
+        browser.joinServer=^(NSDictionary *server,NSString *name,NSString *pin){
             typeof(self) self=weakSelf;if(!self || self->_started || self->_checking)return;
             NSError *failure=nil;NSURL *assets=GameDirectory(&failure);
             if(!assets){self->_status.text=failure.localizedDescription;return;}
@@ -510,7 +511,7 @@ static void EndRunLog(void) {
             if(!BO2UNCHasMapFiles(assets,server[@"mapname"])) {
                 self->_status.text=@"This map is not installed. Import its game files or choose another server.";return;
             }
-            self->_uncServerID=server[@"id"];self->_uncPlayerName=name;
+            self->_uncServerID=server[@"id"];self->_uncPlayerName=name;self->_uncPin=BO2UNCPinValid(pin)?[pin copy]:nil;
             self->_uncLobby=[server[@"state"] isEqual:@"lobby"];
             self->_server=nil;self->_onlineRequested=NO;
             [self startLocal:@"mps"];
@@ -530,6 +531,25 @@ static void EndRunLog(void) {
         message:[message stringByAppendingString:@" Reopen the app to select another server or play with Steam."]
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+// Asks for a private UNC server's PIN over the running game. The PIN goes only to submit: it is not stored, logged or
+// shown in the alert text, and the field is cleared when read. Malformed input asks again without sending anything.
+- (void)askUNCPin:(NSString *)message submit:(void (^)(NSString *pin))submit cancel:(void (^)(void))cancel {
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Private UNC Server" message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field){
+        field.placeholder=@"4-digit PIN";field.secureTextEntry=YES;field.keyboardType=UIKeyboardTypeNumberPad;
+        field.autocorrectionType=UITextAutocorrectionTypeNo;field.autocapitalizationType=UITextAutocapitalizationTypeNone;
+        field.spellCheckingType=UITextSpellCheckingTypeNo;field.accessibilityIdentifier=@"unc-pin";
+    }];
+    __weak UIAlertController *weakAlert=alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){cancel();}]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Join" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        UITextField *field=weakAlert.textFields.firstObject;
+        NSString *pin=[field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];field.text=nil;
+        if(!BO2UNCPinValid(pin)){[self askUNCPin:@"A PIN is exactly 4 digits. Enter it again." submit:submit cancel:cancel];return;}
+        submit(pin);
+    }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 // A lobby join has no single moment of success: the notice goes when the host accepts, and the join can still end later
@@ -577,7 +597,7 @@ static void EndRunLog(void) {
 }
 - (void)join:(NSString *)mode address:(NSString *)input {
     if (_checking || _started || _installer) return;
-    _uncServerID=nil;_uncPlayerName=nil;_uncLobby=NO;
+    _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     NSArray<NSString *> *parts = [[input stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsSeparatedByString:@":"];
     struct in_addr ip;
@@ -645,7 +665,7 @@ static void EndRunLog(void) {
 }
 - (void)choose:(UIButton *)sender {
     if (_checking) return;
-    _uncServerID=nil;_uncPlayerName=nil;_uncLobby=NO;
+    _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
     if ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]) {
@@ -752,7 +772,7 @@ static void EndRunLog(void) {
 }
 - (void)startSteam:(NSString *)mode {
     if (_installer || _started || _checking || !Modes()[mode]) return;
-    _uncServerID=nil;_uncPlayerName=nil;_uncLobby=NO;
+    _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     [self startSteam:mode online:NO];
 }
 - (void)startSteam:(NSString *)mode online:(BOOL)online {
@@ -856,7 +876,7 @@ static void EndRunLog(void) {
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
         if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
-            _status.text=@"This runtime does not support UNC Multiplayer joining.";return;
+            _uncPin=nil;_status.text=@"This runtime does not support UNC Multiplayer joining.";return;
         }
         // On the test phone the title screen is up about 3 seconds after launch and the menu
         // takes about 11 seconds to load after the key press. A public match can end while this
@@ -868,14 +888,33 @@ static void EndRunLog(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{post(0x101,13,0xc0000001);});
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            if(!self->_started || self->_gameEnded)return;
+            if(!self->_started || self->_gameEnded){self->_uncPin=nil;return;}
             fprintf(stderr,"[unc-session] game loaded, finding a route to the server\n");
-            // Resolve after startup, so the route's NAT socket stays fresh.
+            // The PIN chosen in the list is used for the first request only; a refused PIN is asked for again below.
+            NSString *firstPin=self->_uncPin;self->_uncPin=nil;
+            // Resolve after startup, so the route's NAT socket stays fresh. Nothing reaches the game until a route is
+            // ready, so a refused PIN can ask again over the running game and start a new request.
+            __block void (^attempt)(NSString *)=nil;
+            attempt=^(NSString *pin){
+            if(self->_gameEnded){attempt=nil;return;}
+            const BOOL sentPIN=pin.length>0;   // not the PIN itself: the completion below must not keep it
             self->_uncSession=[BO2UNCSession new];
-            [self->_uncSession resolveServer:self->_uncServerID mode:@"mp" pin:nil relay:NO
+            [self->_uncSession resolveServer:self->_uncServerID mode:@"mp" pin:pin relay:NO
                 completion:^(BO2UNCRoute *route,NSError *failure){
-                self->_uncSession=nil;if(self->_gameEnded)return;
-                if(!route){[self uncConnectionFailed:failure.localizedDescription?:@"No route to the server was found."];return;}
+                self->_uncSession=nil;if(self->_gameEnded){attempt=nil;return;}
+                if(!route) {
+                    // A wrong PIN, or a server that turned out to be private, may be asked again; the player decides.
+                    // A PIN lock-out, or a PIN refused as missing after one was sent, is final.
+                    const BOOL ask=failure.code==BO2UNCErrorPINWrong || (failure.code==BO2UNCErrorPINRequired && !sentPIN);
+                    if(ask) {
+                        [self askUNCPin:failure.localizedDescription submit:^(NSString *entered){if(attempt)attempt(entered);}
+                            cancel:^{attempt=nil;[self uncConnectionFailed:@"PIN entry was cancelled, so the join was not made."];}];
+                        return;
+                    }
+                    attempt=nil;
+                    [self uncConnectionFailed:failure.localizedDescription?:@"No route to the server was found."];return;
+                }
+                attempt=nil;   // a route is ready: no further PIN attempts
                 fprintf(stderr,"[unc-session] %s route ready, map %s, format %s\n",route.relay?"relay":"direct",
                     [route.serverInfo[@"mapname"] description].UTF8String?:"",[route.serverInfo[@"netfieldchk"] description].UTF8String?:"");
                 if(!BO2UNCHasMapFiles(game,route.serverInfo[@"mapname"])) {
@@ -905,6 +944,8 @@ static void EndRunLog(void) {
                 fprintf(stderr,"[unc-session] connect queued\n");
                 [[self.view viewWithTag:0xB02C] removeFromSuperview];
             }];
+            };
+            attempt(firstPin);
         });
     }
     _started = YES;
@@ -968,7 +1009,7 @@ static void EndRunLog(void) {
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_gameEnded=YES;[self->_uncSession cancel];self->_uncSession=nil;
+            self->_gameEnded=YES;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
             [self finishSteamLaunch];
             [touch removeFromSuperview];
             [surface removeFromSuperview];
