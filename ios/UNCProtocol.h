@@ -29,5 +29,16 @@ std::optional<std::string> playlistMembershipRefusal(const Info &info,const Play
 std::optional<std::string> routeRefusal(const std::string &rowState,const Route &route);
 std::optional<std::string> playlistRequest(const std::string &cookie,const std::string &nonce);
 std::optional<std::string> listRequest(const std::string &cookie,const std::string &mode,const std::string &uid);
+// pin is "" (none) or a valid PIN (see pinValid); anything else is rejected, so a malformed PIN is never sent.
 std::optional<std::string> joinRequest(const std::string &cookie,const std::string &id,bool relay,const std::string &uid,const std::string &pin="");
+// A private server's PIN is exactly four ASCII digits (the indexer's own rule; nothing else is accepted on the wire).
+bool pinValid(const std::string &pin);
+// The indexer's refusal "T6IX1 err <code> <text>". decode() caps a packet at 8 header words, and the text is free
+// words, so a refusal is parsed from the raw bytes: only the code and the first line of text are kept (printable
+// ASCII, at most 96 characters). Returns nothing when the bytes are not a refusal.
+enum class PinRefusal {None,Required,Wrong,Locked};   // locked / badpin / pinlock
+struct Refusal {std::string code,text;PinRefusal pin;};
+std::optional<Refusal> refusal(const std::string &bytes);
+// What to tell the player. Never contains the PIN: any occurrence of the PIN that was sent is masked in the server's text.
+std::string refusalMessage(const Refusal &refusal,const std::string &sentPin="");
 }

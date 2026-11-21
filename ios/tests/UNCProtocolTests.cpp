@@ -11,6 +11,44 @@ int main(){
     assert(joinRequest("cookie","ABC123",false,"own-id")=="T6IX1 join cookie ABC123 direct own-id");
     assert(joinRequest("cookie","ABC123",true,"own-id","1234")=="T6IX1 join cookie ABC123 relay own-id 1234");
     assert(!joinRequest("cookie","too-long-id",false,"own-id"));
+    // PINs: exactly four ASCII digits, in the request after the uid, or no PIN word at all.
+    assert(pinValid("0000") && pinValid("1234") && pinValid("9876"));
+    for(const char *bad:{"","1","123","12345","12a4","abcd"," 123","123 ","12 4","-123","+123","1.23","12\n4","١٢"})assert(!pinValid(bad));
+    assert(joinRequest("cookie","ABC123",false,"own-id","0042")=="T6IX1 join cookie ABC123 direct own-id 0042");
+    assert(joinRequest("cookie","ABC123",false,"own-id","")=="T6IX1 join cookie ABC123 direct own-id");
+    for(const char *bad:{"1","12345","abcd","12 4","12\n4","123x"})assert(!joinRequest("cookie","ABC123",false,"own-id",bad));
+    // Refusals: the code and text survive however many words the text has (decode() would drop this packet).
+    {
+        auto wordy=std::string("T6IX1 err badpin Wrong PIN you have two more tries before this server locks you out for a while");
+        assert(!decode(wordy));
+        auto r=refusal(wordy);assert(r && r->code=="badpin" && r->pin==PinRefusal::Wrong);
+        assert(r->text=="Wrong PIN you have two more tries before this server locks you out for a while");
+        auto m=refusalMessage(*r,"1234");assert(m.find("Enter it again")!=m.npos && m.find("two more tries")!=m.npos);
+        auto l=refusal("T6IX1 err locked This server needs a PIN");assert(l && l->code=="locked" && l->pin==PinRefusal::Required);
+        assert(refusalMessage(*l).find("4-digit PIN")!=std::string::npos);
+        auto k=refusal("T6IX1 err pinlock Too many wrong PINs, try again in 5 minutes");assert(k && k->code=="pinlock" && k->pin==PinRefusal::Locked);
+        assert(refusalMessage(*k).find("Too many wrong PIN attempts")!=std::string::npos && refusalMessage(*k).find("5 minutes")!=std::string::npos);
+        auto bare=refusal("T6IX1 err locked");assert(bare && bare->pin==PinRefusal::Required && bare->text.empty());
+        for(const char *other:{"noserver","rate","norelay","full"}){
+            auto o=refusal(std::string("T6IX1 err ")+other+" some text");assert(o && o->pin==PinRefusal::None && !refusalMessage(*o).empty());
+        }
+        // Text is capped, only its first line is kept, and a PIN that was sent never appears in the message.
+        auto longText=refusal("T6IX1 err badpin "+std::string(300,'x'));assert(longText && longText->text.size()==96);
+        auto lines=refusal("T6IX1 err rate slow down\nsecond line");assert(lines && lines->text=="slow down");
+        auto echo=refusal("T6IX1 err badpin 4821 is wrong, not 4821");assert(echo);
+        assert(refusalMessage(*echo,"4821").find("4821")==std::string::npos && refusalMessage(*echo,"4821").find("**** is wrong")!=std::string::npos);
+        // Not refusals.
+        assert(!refusal("") && !refusal("T6IX1 err") && !refusal("T6IX1 err ") && !refusal("T6IX1 joinok ABC123 1.2.3.4 5 match direct"));
+        assert(!refusal("T6IX1 err bad!code x") && !refusal("T6IX1 err badpin badtext") && !refusal("T6IX1 errbadpin x"));
+        // Codes are matched exactly: another spelling is just an unknown refusal, never a PIN prompt.
+        assert(refusal("T6IX1 err Locked x"));
+        assert(refusal("T6IX1 err Locked x")->pin==PinRefusal::None);
+    }
+    // A locked listing row carries no address ("-") and lock=1 in its info; it must still decode as a row.
+    {
+        auto pg=page(*decode("T6IX1 servers 1 1 1\nABC123 - \\lock\\1\\mode\\mp\\state\\lobby\\gametype\\tdm"));
+        assert(pg && pg->servers.size()==1 && pg->servers[0].address=="-" && pg->servers[0].info.at("lock")=="1");
+    }
     assert(!decode("T6IX1 "));assert(!decode(std::string(1401,'a')));
     assert(!decode(std::string("T6IX1 cookie a\0b",16)));
     assert(!decode("T6IX1 joinok  ABC123 0 1234 match direct"));

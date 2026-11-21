@@ -145,8 +145,38 @@ std::optional<std::string> listRequest(const std::string &cookie,const std::stri
     return "T6IX1 list "+cookie+" * * "+mode+" "+uid+" ios";
 }
 std::optional<std::string> joinRequest(const std::string &cookie,const std::string &id,bool relay,const std::string &uid,const std::string &pin) {
-    if(!word(cookie,23) || !word(id,7) || !word(uid,35) || (!pin.empty() && !word(pin,7)))return {};
+    if(!word(cookie,23) || !word(id,7) || !word(uid,35) || (!pin.empty() && !pinValid(pin)))return {};
     std::string request="T6IX1 join "+cookie+" "+id+(relay?" relay ":" direct ")+uid+(pin.empty()?"":" "+pin);
     if(request.size()>94)return {};return request;
+}
+bool pinValid(const std::string &pin) {
+    return pin.size()==4 && std::all_of(pin.begin(),pin.end(),[](unsigned char c){return c>='0' && c<='9';});
+}
+std::optional<Refusal> refusal(const std::string &bytes) {
+    static const std::string prefix="T6IX1 err ";
+    if(bytes.size()<=prefix.size() || bytes.size()>1400 || bytes.compare(0,prefix.size(),prefix))return {};
+    auto end=bytes.find('\n');std::string line=bytes.substr(prefix.size(),end==bytes.npos?bytes.npos:end-prefix.size());
+    if(std::any_of(line.begin(),line.end(),[](unsigned char c){return c<32 || c>126;}))return {};
+    auto space=line.find(' ');
+    Refusal result{line.substr(0,space),space==line.npos?std::string():line.substr(space+1),PinRefusal::None};
+    if(!word(result.code,12))return {};
+    while(!result.text.empty() && result.text.front()==' ')result.text.erase(0,1);
+    while(!result.text.empty() && result.text.back()==' ')result.text.pop_back();
+    if(result.text.size()>96)result.text.resize(96);
+    result.pin=result.code=="locked"?PinRefusal::Required:result.code=="badpin"?PinRefusal::Wrong:
+        result.code=="pinlock"?PinRefusal::Locked:PinRefusal::None;
+    return result;
+}
+std::string refusalMessage(const Refusal &refusal,const std::string &sentPin) {
+    std::string text=refusal.text;
+    if(pinValid(sentPin))for(size_t at=text.find(sentPin);at!=text.npos;at=text.find(sentPin,at+4))text.replace(at,4,"****");
+    const std::string detail=text.empty()?std::string():" The server says: "+text;
+    if(refusal.code=="locked")return "This server is private. Enter its 4-digit PIN.";
+    if(refusal.code=="badpin")return "That PIN was not accepted. Enter it again."+detail;
+    if(refusal.code=="pinlock")return "Too many wrong PIN attempts for this server, so it is not accepting joins from you for now. Wait, then try again with the right PIN."+detail;
+    if(refusal.code=="noserver")return "That server is no longer listed. Refresh the list and pick another.";
+    if(refusal.code=="rate")return "UNC is limiting join requests. Wait a few seconds, then try again.";
+    if(refusal.code=="norelay")return "No UNC relay slot is free right now. Try again later.";
+    return "UNC refused the route request. The server may be full, unavailable or require a different client."+detail;
 }
 }
