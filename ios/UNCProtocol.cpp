@@ -58,6 +58,17 @@ std::optional<Playlist> playlist(const Packet &p,const std::string &nonce,const 
     if(!modes || !maps)return {};
     return Playlist{lines[0],std::move(*modes),std::move(*maps)};
 }
+std::optional<std::string> kennelRefusal(const Info &info,const Playlist *verified) {
+    static const char reason[]="This lobby can run Project Kennel (k9), which needs game content this app does not have yet.";
+    auto value=[&](const char *key)->std::string {auto it=info.find(key);return it==info.end()?std::string():it->second;};
+    auto isK9=[](const std::string &text) {
+        return text.size()==2 && (text[0]=='k' || text[0]=='K') && text[1]=='9';
+    };
+    if(isK9(value("gametype")))return std::string(reason);
+    if(value("mm")=="party" && value("mmrev").empty())return std::string(reason);
+    if(verified && std::any_of(verified->modes.begin(),verified->modes.end(),isK9))return std::string(reason);
+    return {};
+}
 std::optional<Packet> decode(const std::string &bytes) {
     if(bytes.size()<7 || bytes.size()>1400 || bytes.compare(0,6,"T6IX1 ") ||
        std::any_of(bytes.begin(),bytes.end(),[](unsigned char c){return c<32 && c!='\n';}))return {};

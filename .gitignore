@@ -45,6 +45,7 @@
 !/ios/UNCServerBrowser.h
 !/ios/UNCServerBrowser.m
 !/ios/UNCProtocol.h
+!/ios/UNCJoin.h
 !/ios/UNCProtocol.cpp
 !/ios/UNCSession.h
 !/ios/UNCSession.mm
