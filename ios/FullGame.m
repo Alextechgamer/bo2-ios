@@ -869,8 +869,7 @@ static void EndRunLog(void) {
                        !compat(checksum.intValue) || !joinLobby(route.socketFD,route.host.UTF8String,route.port)) {
                         [self uncConnectionFailed:@"This server's connection format is not supported."];return;
                     }
-                    fprintf(stderr,"[unc-session] lobby join requested
-");
+                    fprintf(stderr,"[unc-session] lobby join requested\n");
                     [[self.view viewWithTag:0xB02C] removeFromSuperview];
                     return;
                 }
