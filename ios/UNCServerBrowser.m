@@ -22,7 +22,7 @@
     _status=[UILabel new];_status.numberOfLines=0;_status.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     _status.text=@"Loading server list…";_status.accessibilityIdentifier=@"unc-status";
     UILabel *notice=[UILabel new];notice.numberOfLines=0;notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    notice.text=self.joinServer?@"Experimental Multiplayer joining. Select an unlocked match to try connecting. Crossplay is still being tested. Steam play remains available from the launcher.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
+    notice.text=self.joinServer?@"Experimental Multiplayer joining. Select a server to try connecting; a private server (lock) asks for its PIN. Crossplay is still being tested. Steam play remains available from the launcher.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
     UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_filter,notice,_status]];
     header.axis=UILayoutConstraintAxisVertical;header.spacing=8;header.layoutMargins=UIEdgeInsetsMake(12,16,12,16);header.layoutMarginsRelativeArrangement=YES;
     self.tableView.tableHeaderView=header;
@@ -102,8 +102,11 @@
     if(!self.joinServer || indexPath.row>=_rows.count)return;
     NSDictionary *server=[_rows[indexPath.row] copy];
     NSString *reason=BO2UNCJoinUnavailableReason(server);
-    UIAlertController *prompt=[UIAlertController alertControllerWithTitle:reason?@"Cannot Join":@"Join UNC Match"
-        message:reason?:@"Choose a player name. This experimental connection may fail; reopen the app to retry."
+    // Refusals come first: a private server that could not be joined anyway never asks for its PIN.
+    BOOL needsPIN=!reason && BO2UNCServerNeedsPIN(server);
+    UIAlertController *prompt=[UIAlertController alertControllerWithTitle:reason?@"Cannot Join":needsPIN?@"Join Private UNC Server":@"Join UNC Match"
+        message:reason?:(needsPIN?@"This server is private. Choose a player name and enter its 4-digit PIN. The PIN is only used for this join and is not saved."
+            :@"Choose a player name. This experimental connection may fail; reopen the app to retry.")
         preferredStyle:UIAlertControllerStyleAlert];
     if(reason){[prompt addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];}
     else {
@@ -111,15 +114,29 @@
             field.placeholder=@"Player name";field.text=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
             field.autocorrectionType=UITextAutocorrectionTypeNo;field.autocapitalizationType=UITextAutocapitalizationTypeNone;
         }];
+        if(needsPIN) {
+            [prompt addTextFieldWithConfigurationHandler:^(UITextField *field){
+                // Native secure entry, digits only: nothing here is stored, suggested or autofilled.
+                field.placeholder=@"4-digit PIN";field.secureTextEntry=YES;field.keyboardType=UIKeyboardTypeNumberPad;
+                field.autocorrectionType=UITextAutocorrectionTypeNo;field.autocapitalizationType=UITextAutocapitalizationTypeNone;
+                field.spellCheckingType=UITextSpellCheckingTypeNo;field.accessibilityIdentifier=@"unc-pin";
+            }];
+        }
         [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
         [prompt addAction:[UIAlertAction actionWithTitle:@"Join" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
             NSString *name=[prompt.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if(!BO2UNCPlayerNameValid(name)) {
                 self->_status.text=@"Use 3–16 letters, numbers, spaces, underscores, periods or hyphens. Choose a name other than Player.";return;
             }
+            NSString *pin=nil;
+            if(needsPIN) {
+                UITextField *pinField=prompt.textFields.lastObject;
+                pin=[pinField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];pinField.text=nil;
+                if(!BO2UNCPinValid(pin)) {self->_status.text=@"A private server's PIN is exactly 4 digits. Select the server again to retry.";return;}
+            }
             [NSUserDefaults.standardUserDefaults setObject:name forKey:@"BO2UNCPlayerName"];
-            void (^join)(NSDictionary *,NSString *)=self.joinServer;
-            [self dismissViewControllerAnimated:YES completion:^{if(join)join(server,name);}];
+            void (^join)(NSDictionary *,NSString *,NSString *)=self.joinServer;
+            [self dismissViewControllerAnimated:YES completion:^{if(join)join(server,name,pin);}];
         }]];
     }
     [self presentViewController:prompt animated:YES completion:nil];
