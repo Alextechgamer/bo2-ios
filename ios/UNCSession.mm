@@ -48,6 +48,7 @@
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         @autoreleasepool {
         BO2UNCRoute *result=nil;NSString *failure=@"UNC did not return a route. Try refreshing the server list.";
+        NSInteger failureCode=2;
         struct Socket {int fd=-1;~Socket(){if(fd>=0)close(fd);}} socket;
         auto run=[&] {
             if(!bo2unc::listRequest("-",modeValue,uid) || !bo2unc::joinRequest("-",idValue,relay,uid,pinValue)) {failure=@"Invalid UNC server selection.";return;}
@@ -64,25 +65,39 @@
             auto deadline=requestDeadline,next=Clock::now();
             std::string cookie="-";std::optional<bo2unc::Server> selected;std::set<unsigned> pages;unsigned total=0,sends=0,challenges=0;
             bool playlistVerified=false;std::optional<bo2unc::Playlist> verifiedPlaylist;
+            // The PIN goes out only with the join, and only to a server whose listing says it is locked.
+            std::string joinPin;
             std::string nonce=[[[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] substringToIndex:23] UTF8String];
             while(!self.cancelled && Clock::now()<deadline) {
                 if(Clock::now()>=next && sends<8) {
                     auto request=!selected?bo2unc::listRequest(cookie,modeValue,uid):
-                        !playlistVerified?bo2unc::playlistRequest(cookie,nonce):bo2unc::joinRequest(cookie,idValue,relay,uid,pinValue);
+                        !playlistVerified?bo2unc::playlistRequest(cookie,nonce):bo2unc::joinRequest(cookie,idValue,relay,uid,joinPin);
                     if(!request)return;
                     if(sendto(socket.fd,request->data(),request->size(),0,(sockaddr*)&indexer,sizeof(indexer))!=ssize_t(request->size())){failure=@"Could not send the UNC request.";return;}
-                    ++sends;next=Clock::now()+std::chrono::milliseconds(900);
+                    // Every PIN sent counts as an attempt at the indexer: only resend a lost packet after a longer wait.
+                    ++sends;next=Clock::now()+std::chrono::milliseconds(!joinPin.empty() && playlistVerified?2000:900);
                 }
                 pollfd pending{socket.fd,POLLIN,0};if(poll(&pending,1,100)<=0)continue;
                 char bytes[1401];sockaddr_in sender{};socklen_t length=sizeof(sender);
                 ssize_t n=recvfrom(socket.fd,bytes,sizeof(bytes),0,(sockaddr*)&sender,&length);
                 if(n<=0 || sender.sin_family!=AF_INET || sender.sin_addr.s_addr!=indexer.sin_addr.s_addr || sender.sin_port!=indexer.sin_port)continue;
+                // A refusal is parsed from the raw bytes: its text can be longer than decode() accepts.
+                if(auto refused=bo2unc::refusal(std::string(bytes,size_t(n)))) {
+                    failure=[NSString stringWithUTF8String:bo2unc::refusalMessage(*refused,joinPin).c_str()];
+                    failureCode=refused->pin==bo2unc::PinRefusal::Required?NSInteger(BO2UNCErrorPINRequired):
+                        refused->pin==bo2unc::PinRefusal::Wrong?NSInteger(BO2UNCErrorPINWrong):
+                        refused->pin==bo2unc::PinRefusal::Locked?NSInteger(BO2UNCErrorPINLocked):NSInteger(2);
+                    // Only the code goes to the log, never a PIN. Nothing is resent after a refusal.
+                    static const std::set<std::string> known{"locked","badpin","pinlock","noserver","rate","norelay"};
+                    UNCLog(@"[unc-session] indexer refused the request: %s",known.count(refused->code)?refused->code.c_str():"other");
+                    return;
+                }
                 auto packet=bo2unc::decode(std::string(bytes,size_t(n)));if(!packet)continue;
                 const auto &fields=packet->fields;
                 if(fields[0]=="cookie" && fields.size()==2 && ++challenges<=3 && bo2unc::listRequest(fields[1],modeValue,uid)) {
                     cookie=fields[1];next=Clock::now();UNCLog(@"[unc-session] directory cookie received");continue;
                 }
-                if(fields[0]=="err") {failure=@"UNC refused the route request. The server may be full, locked, unavailable or require a different client.";return;}
+                if(fields[0]=="err")continue;   // a malformed refusal (refusal() took the well-formed ones above)
                 if(!selected) {
                     auto page=bo2unc::page(*packet);if(!page)continue;
                     if(total && total!=page->total){failure=@"UNC directory changed during the request. Refresh and retry.";return;}
@@ -97,6 +112,15 @@
                         }
                         // Content this app lacks (Project Kennel) is refused before any route is requested.
                         if(auto kennel=bo2unc::kennelListingRefusal(info)){failure=[NSString stringWithUTF8String:kennel->c_str()];return;}
+                        // A private server: the join needs its PIN. Every refusal above ran first, so a server that
+                        // cannot be joined anyway never asks for one.
+                        const bool locked=info["lock"]=="1";
+                        if(locked && pinValue.empty()) {
+                            bo2unc::Refusal need{"locked","",bo2unc::PinRefusal::Required};
+                            failure=[NSString stringWithUTF8String:bo2unc::refusalMessage(need).c_str()];failureCode=BO2UNCErrorPINRequired;
+                            UNCLog(@"[unc-session] the server is private and no PIN was given");return;
+                        }
+                        joinPin=locked?pinValue:std::string();
                         // Listing retries must not consume the subsequent join budget.
                         sends=0;next=Clock::now();UNCLog(@"[unc-session] selected server metadata received");
                         playlistVerified=info["mm"].empty();
@@ -152,7 +176,7 @@
             }
         };
         run();
-        NSError *error=result?nil:[NSError errorWithDomain:@"BO2UNC" code:2 userInfo:@{NSLocalizedDescriptionKey:failure}];
+        NSError *error=result?nil:[NSError errorWithDomain:@"BO2UNC" code:failureCode userInfo:@{NSLocalizedDescriptionKey:failure}];
         dispatch_async(dispatch_get_main_queue(),^{if(!self.cancelled && !self.finished){self.finished=YES;completion(result,error);}});
         }
     });
