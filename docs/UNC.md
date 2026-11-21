@@ -8,9 +8,51 @@ the app cancels its request. Failed refreshes retain the previous list with a st
 **Browsing is implemented; native Multiplayer joining is experimental.** A Mac iOS
 simulator has spawned and moved in a public Android-hosted UNC match. This does not
 establish phone performance, every host platform, lobby transitions or relay support. Builds whose
-Multiplayer runtime exports the UNC entry points offer experimental joining for unlocked,
-non-full Multiplayer matches. Other builds remain browse-only. Zombies, passwords and modded matches are not supported yet. Steam and the existing private-server option remain separate launcher paths.
+Multiplayer runtime exports the UNC entry points offer experimental joining for non-full
+Multiplayer matches, including private (PIN-protected) servers. Other builds remain browse-only. Zombies and modded matches are not supported yet. Steam and the existing private-server option remain separate launcher paths.
 The browser does not use Steam credentials or tickets.
+
+## Private (PIN) servers
+
+A host can make its UNC server private by setting a 4-digit PIN. The directory then lists the server
+with a lock (a lock mark in the list) and withholds its address; the directory only hands out the route
+after it has checked the PIN. The PIN is checked only by the UNC directory, in its `join` request. The
+game's own join does not check it again, so there is nothing PIN-related to do after the route is ready.
+
+To join one: tap the locked row in the UNC list, choose a player name and enter the PIN in the secure
+number field, then tap Join. Cancel returns to the list without sending anything. The same prompt and
+join code serve a server that is in a match and one that is in its lobby (lobby joining is still
+unproven on a device and stays behind its own build switch).
+
+What the app does with a PIN, following the reference client:
+
+- A PIN is exactly four digits (0-9). Anything else is rejected before it is sent.
+- The directory's `join` carries the PIN as its last word, only for a server whose listing is locked.
+  An unlocked server is never sent a PIN.
+- `badpin` (wrong PIN): the app asks again, over the running game, and starts a new request when you
+  enter another PIN. It never retries a PIN by itself. A lost packet is re-sent no sooner than two
+  seconds later, because the directory counts every PIN it receives.
+- `pinlock` (too many wrong PINs): the join stops with the directory's message. Wait, then select the
+  server again. The lock-out time is the directory's decision; the app does not know or enforce it.
+- `locked` (a PIN is needed and none was sent, for example the server became private after the list was
+  loaded): the app asks once for the PIN. A `locked` answer to a request that did carry a PIN stops the join.
+- Cancelling the prompt that appears after a refusal ends the join; the game is already running at
+  that point, so reopen the app to choose another server (as for any failed UNC join).
+- All the other refusals still apply to a private server first: Zombies, mods, protocol mismatch, Project
+  Kennel (k9), full servers, a row that no longer matches the server's state, and relay lobbies.
+
+The wrong-PIN prompt appears after the game has loaded, because the route request runs once the game is
+up (nothing is sent to the game until a route is ready, so asking again is safe).
+
+The PIN is never stored. It lives in memory only for the join in progress: not in files, user defaults or
+the Keychain, and it is cleared once the request is sent, when the join ends, and when the game exits.
+It is not written to the run log or the system log: the log lines on the join path name only the
+step reached and, for a refusal, the directory's short code. Any text the directory sends back with a
+refusal is shown to you with the PIN masked.
+
+Not done compared with the reference client: it remembers a PIN per server for the rest of the session
+and re-sends it when rejoining a lobby after a match; this app asks again each time. The directory also
+accepts a PIN on its `mod` request, which this app does not use because mod servers are refused.
 
 ## How the other ports connect
 
