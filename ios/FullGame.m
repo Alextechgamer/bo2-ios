@@ -532,16 +532,20 @@ static void EndRunLog(void) {
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-// A lobby join has no single moment of success: it ends when the host accepts (the notice goes), or fails, times out
-// or is left. Poll its outcome (the transport keeps the deadlines) and say why when it did not work.
+// A lobby join has no single moment of success: the notice goes when the host accepts, and the join can still end later
+// (failed, timed out, host lost, left). Poll its outcome (the transport keeps the deadlines) and say why when it did not work.
 - (void)watchUNCLobby:(int (*)(char *,size_t))poll {
     if(_gameEnded)return;
     char reason[200]="";
     int state=poll(reason,sizeof reason);
     if(state==3){[self uncConnectionFailed:[NSString stringWithFormat:@"The lobby join ended: %s",reason]];return;}
-    if(state==0 || state==2 || state==4){[[self.view viewWithTag:0xB02C] removeFromSuperview];return;}
-    UILabel *notice=[self.view viewWithTag:0xB02C];
-    if([notice isKindOfClass:UILabel.class])notice.text=@"Joining UNC lobby...";
+    if(state==0 || state==4){[[self.view viewWithTag:0xB02C] removeFromSuperview];return;}
+    // Accepted: the notice goes, but keep watching, so a host that is lost later is reported too.
+    if(state==2)[[self.view viewWithTag:0xB02C] removeFromSuperview];
+    else {
+        UILabel *notice=[self.view viewWithTag:0xB02C];
+        if([notice isKindOfClass:UILabel.class])notice.text=@"Joining UNC lobby...";
+    }
     __weak typeof(self) weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[weakSelf watchUNCLobby:poll];});
 }

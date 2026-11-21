@@ -42,7 +42,7 @@ not installed and a client cannot decline a single mode of a playlist. Every che
 a playlist is refused unless that playlist was fetched and verified. This applies to match joins as well:
 **a match on a playlist that lists k9 is also refused, until Kennel is integrated (that is intended).**
 A directory row whose state (lobby or match) disagrees with the state the route reports is refused with
-"The server changed state"; a match join always repeats the playlist map and game type check; lobby
+"The server changed state"; a match join on a playlist always repeats the playlist map and game type check (a match without a playlist has none to check); lobby
 joins through a relay are refused for now.
 Live directory, playlist and route resolution have passed; this does not establish game compatibility.
 
