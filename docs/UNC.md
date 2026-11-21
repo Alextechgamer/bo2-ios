@@ -9,8 +9,7 @@ the app cancels its request. Failed refreshes retain the previous list with a st
 simulator has spawned and moved in a public Android-hosted UNC match. This does not
 establish phone performance, every host platform, lobby transitions or relay support. Builds whose
 Multiplayer runtime exports the UNC entry points offer experimental joining for unlocked,
-non-full Multiplayer matches. Other builds remain browse-only. Zombies, lobby joins,
-passwords and modded matches are not supported yet. Steam and the existing private-server option remain separate launcher paths.
+non-full Multiplayer matches. Other builds remain browse-only. Zombies, passwords and modded matches are not supported yet. Steam and the existing private-server option remain separate launcher paths.
 The browser does not use Steam credentials or tickets.
 
 ## How the other ports connect
@@ -30,7 +29,15 @@ performs a bounded, nonce-checked NAT punch exchange for direct routes and retai
 the same UDP socket for the game transport. It does not reuse a Steam session.
 The protocol parser checks bounds, sender, selected server ID and route metadata.
 For playlist-backed matches, it fetches the advertised playlist revision and checks the
-profile, map and game type before joining. Lobby and mod requirements remain unsupported.
+profile, map and game type before joining. Mod requirements remain unsupported.
+
+**Lobby joins (written, not yet built or tried on a phone).** A host in its lobby is joined through the
+translated client's own party join (joinParty, partyaccept, memberJoin, party state), not a connect
+command. The runtime needs the Multiplayer hooks listed in the commit "Join a UNC lobby through the retail
+party prober"; the packager only enables it when `bo2_unc_join_lobby` is exported. Starting the match from
+the lobby is not handled yet. Project Kennel (gametype k9) is refused: a lobby whose current game type is k9,
+whose playlist lists k9, or that advertises the legacy party playlist cannot be joined, because the k9 game
+content is not installed and a client cannot decline a single mode of a playlist.
 Live directory, playlist and route resolution have passed; this does not establish game compatibility.
 
 The transport reproduces the retail three-byte routing header and two-byte checksum.
