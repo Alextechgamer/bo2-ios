@@ -96,7 +96,7 @@
                             failure=@"This UNC server needs mod or protocol support that is not available yet.";return;
                         }
                         // Content this app lacks (Project Kennel) is refused before any route is requested.
-                        if(auto kennel=bo2unc::kennelRefusal(info)){failure=[NSString stringWithUTF8String:kennel->c_str()];return;}
+                        if(auto kennel=bo2unc::kennelListingRefusal(info)){failure=[NSString stringWithUTF8String:kennel->c_str()];return;}
                         // Listing retries must not consume the subsequent join budget.
                         sends=0;next=Clock::now();UNCLog(@"[unc-session] selected server metadata received");
                         playlistVerified=info["mm"].empty();
@@ -110,11 +110,8 @@
                     // A playlist that lists k9 is refused whole: a client cannot decline one mode of it.
                     if(auto kennel=bo2unc::kennelRefusal(info,&*profile)){failure=[NSString stringWithUTF8String:kennel->c_str()];return;}
                     // A lobby's map and game type are whatever its host last picked; only a running match must match its playlist.
-                    if(info["state"]=="match" &&
-                       (std::find(profile->maps.begin(),profile->maps.end(),info["mapname"])==profile->maps.end() ||
-                        std::find(profile->modes.begin(),profile->modes.end(),info["gametype"])==profile->modes.end())) {
-                        failure=@"The server's map or game type does not match its UNC playlist. Refresh and retry.";return;
-                    }
+                    if(info["state"]=="match")
+                        if(auto membership=bo2unc::playlistMembershipRefusal(info,*profile)){failure=[NSString stringWithUTF8String:membership->c_str()];return;}
                     verifiedPlaylist=*profile;playlistVerified=true;sends=0;next=Clock::now();
                     UNCLog(@"[unc-session] match playlist revision verified");continue;
                 }
@@ -125,7 +122,15 @@
                 if(route->info["mm"]!=selected->info["mm"] || route->info["mmrev"]!=selected->info["mmrev"]) {
                     failure=@"The UNC server's playlist changed during the request. Refresh and retry.";return;
                 }
-                if(auto kennel=bo2unc::kennelRefusal(route->info,verifiedPlaylist?&*verifiedPlaylist:nullptr)){
+                // The row's state chose the playlist check above and the joinok's flag chooses the join path: they must agree.
+                if(auto stale=bo2unc::routeRefusal(selected->info["state"],*route)){failure=[NSString stringWithUTF8String:stale->c_str()];return;}
+                // A match join never runs without its playlist membership check, whatever the row said.
+                if(!route->lobby && verifiedPlaylist)
+                    if(auto membership=bo2unc::playlistMembershipRefusal(selected->info,*verifiedPlaylist)){failure=[NSString stringWithUTF8String:membership->c_str()];return;}
+                // The joinok carries the authoritative playlist; the game type only comes with the row.
+                bo2unc::Info decided=selected->info;
+                for(const auto &item:route->info)if(!item.second.empty())decided[item.first]=item.second;
+                if(auto kennel=bo2unc::kennelRefusal(decided,verifiedPlaylist?&*verifiedPlaylist:nullptr)){
                     failure=[NSString stringWithUTF8String:kennel->c_str()];return;
                 }
                 if(!route->relay) {

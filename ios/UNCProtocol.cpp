@@ -58,15 +58,42 @@ std::optional<Playlist> playlist(const Packet &p,const std::string &nonce,const 
     if(!modes || !maps)return {};
     return Playlist{lines[0],std::move(*modes),std::move(*maps)};
 }
+namespace {
+const char kennelReason[]="This lobby can run Project Kennel (k9), which needs game content this app does not have yet.";
+std::string field(const Info &info,const char *key){auto it=info.find(key);return it==info.end()?std::string():it->second;}
+bool isK9(const std::string &text){return text.size()==2 && (text[0]=='k' || text[0]=='K') && text[1]=='9';}
+// Refusals every stage shares. The directory row is checked before a playlist is fetched, the joinok after.
+std::optional<std::string> commonKennelRefusal(const Info &info) {
+    const std::string mm=field(info,"mm"),gametype=field(info,"gametype");
+    if(isK9(gametype))return std::string(kennelReason);
+    // The built-in "party" playlist includes k9; only a revision names the playlist the host really runs.
+    if(mm=="party" && field(info,"mmrev").empty())return std::string(kennelReason);
+    // Without a playlist the game type is all there is to go on.
+    if(mm.empty() && gametype.empty())
+        return std::string("This server did not report its game type, so the app cannot tell whether it needs Project Kennel content.");
+    return {};
+}
+}
+std::optional<std::string> kennelListingRefusal(const Info &row) {return commonKennelRefusal(row);}
 std::optional<std::string> kennelRefusal(const Info &info,const Playlist *verified) {
-    static const char reason[]="This lobby can run Project Kennel (k9), which needs game content this app does not have yet.";
-    auto value=[&](const char *key)->std::string {auto it=info.find(key);return it==info.end()?std::string():it->second;};
-    auto isK9=[](const std::string &text) {
-        return text.size()==2 && (text[0]=='k' || text[0]=='K') && text[1]=='9';
-    };
-    if(isK9(value("gametype")))return std::string(reason);
-    if(value("mm")=="party" && value("mmrev").empty())return std::string(reason);
-    if(verified && std::any_of(verified->modes.begin(),verified->modes.end(),isK9))return std::string(reason);
+    if(auto refusal=commonKennelRefusal(info))return refusal;
+    const std::string mm=field(info,"mm");
+    if(mm.empty())return {};
+    // A playlist that was not verified cannot be trusted to leave k9 out.
+    if(!verified || verified->id!=mm || std::any_of(verified->modes.begin(),verified->modes.end(),isK9))
+        return std::string(kennelReason);
+    return {};
+}
+std::optional<std::string> playlistMembershipRefusal(const Info &info,const Playlist &playlist) {
+    if(std::find(playlist.maps.begin(),playlist.maps.end(),field(info,"mapname"))==playlist.maps.end() ||
+       std::find(playlist.modes.begin(),playlist.modes.end(),field(info,"gametype"))==playlist.modes.end())
+        return std::string("The server's map or game type does not match its UNC playlist. Refresh and retry.");
+    return {};
+}
+std::optional<std::string> routeRefusal(const std::string &rowState,const Route &route) {
+    if((rowState=="lobby")!=route.lobby || (rowState!="lobby" && rowState!="match"))
+        return std::string("The server changed state. Refresh the list and retry.");
+    if(route.lobby && route.relay)return std::string("Joining a lobby through a relay is not supported yet.");
     return {};
 }
 std::optional<Packet> decode(const std::string &bytes) {

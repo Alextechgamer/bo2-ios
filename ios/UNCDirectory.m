@@ -34,8 +34,11 @@ NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
     if(![server[@"mode"] isEqual:@"mp"])return @"Zombies joining is not supported yet.";
     if(![server[@"state"] isEqual:@"match"] && ![server[@"state"] isEqual:@"lobby"])return @"This server is in a state this app cannot join yet.";
     // Project Kennel (k9) needs content this app does not have. The session also checks the host's playlist.
+    // A row carries no playlist id, so a missing game type cannot be vouched for by one: refuse it.
     id gametype=server[@"gametype"];
-    if([gametype isKindOfClass:NSString.class] && [(NSString *)gametype caseInsensitiveCompare:@"k9"]==NSOrderedSame)
+    if(![gametype isKindOfClass:NSString.class] || ![(NSString *)gametype length])
+        return @"This server did not report its game type, so this app cannot tell whether it needs game content it does not have.";
+    if([(NSString *)gametype caseInsensitiveCompare:@"k9"]==NSOrderedSame)
         return @"This server is playing Project Kennel (k9), which needs game content this app does not have yet.";
     if([server[@"locked"] boolValue])return @"Password-protected matches are not supported yet.";
     if([server[@"players"] integerValue]>=[server[@"max"] integerValue])return @"This server is full. Refresh to check for a free slot.";

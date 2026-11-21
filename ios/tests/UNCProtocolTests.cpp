@@ -40,34 +40,62 @@ int main(){
         auto invalid=*profile;invalid.body=body;assert(!playlist(invalid,"nonce","f7ca7aef944f6a18"));
     }
     // A lobby route is a plain route; the caller decides whether it is accepted.
-    auto lobbyReply=decode("T6IX1 joinok ABC123 0 4976 lobby direct\n\\mm\\party\\mmrev\\f7ca7aef944f6a18");
+    auto lobbyReply=decode("T6IX1 joinok ABC123 0 28960 lobby direct\n\\mm\\party\\mmrev\\f7ca7aef944f6a18");
     assert(lobbyReply);
     auto lobby=route(*lobbyReply,"ABC123","192.0.2.1");
-    assert(lobby && lobby->lobby && lobby->port==4976 && lobby->info.at("mm")=="party");
-    // Project Kennel gate: current k9, a verified playlist that lists k9, or a legacy party playlist.
-    assert(!kennelRefusal({{"gametype","tdm"}}));
-    assert(kennelRefusal({{"gametype","k9"}}) && kennelRefusal({{"gametype","K9"}}));
-    assert(!kennelRefusal({{"gametype","k99"}}) && !kennelRefusal({{"gametype","k"}}));
-    assert(kennelRefusal({{"mm","party"},{"gametype","gun"}}));
-    assert(!kennelRefusal({{"mm","party"},{"mmrev","f7ca7aef944f6a18"},{"gametype","gun"}}));
+    assert(lobby && lobby->lobby && lobby->port==28960 && lobby->info.at("mm")=="party");
+    // Row state against route flag: both directions refuse, and a lobby never joins through a relay.
+    auto matchRoute=route(*decode("T6IX1 joinok ABC123 0 28960 match direct"),"ABC123","192.0.2.1");
+    auto relayLobby=route(*decode("T6IX1 joinok ABC123 0 28960 lobby relay"),"ABC123","192.0.2.1");
+    assert(matchRoute && relayLobby);
+    assert(!routeRefusal("lobby",*lobby) && !routeRefusal("match",*matchRoute));
+    assert(routeRefusal("match",*lobby) && routeRefusal("lobby",*matchRoute) && routeRefusal("loading",*matchRoute));
+    assert(routeRefusal("lobby",*relayLobby)->find("relay")!=std::string::npos);
+    assert(routeRefusal("match",*lobby)->find("changed state")!=std::string::npos);
+    // Match joins check the playlist's maps and modes, whatever state the row claimed.
+    Playlist ffa{"ffa",{"dm"},{"mp_la"}};
+    assert(!playlistMembershipRefusal({{"mapname","mp_la"},{"gametype","dm"}},ffa));
+    assert(playlistMembershipRefusal({{"mapname","mp_socotra"},{"gametype","dm"}},ffa));
+    assert(playlistMembershipRefusal({{"mapname","mp_la"},{"gametype","tdm"}},ffa));
+    assert(playlistMembershipRefusal({{"mapname","mp_la"}},ffa) && playlistMembershipRefusal({},ffa));
+    // Project Kennel gate, listing stage (before any playlist is fetched): current k9, legacy party playlist,
+    // and a row that says nothing about either a playlist or a game type.
+    assert(!kennelListingRefusal({{"gametype","tdm"}}));
+    assert(kennelListingRefusal({{"gametype","k9"}}) && kennelListingRefusal({{"gametype","K9"}}));
+    assert(!kennelListingRefusal({{"gametype","k99"}}) && !kennelListingRefusal({{"gametype","k"}}));
+    assert(kennelListingRefusal({{"mm","party"},{"gametype","gun"}}));
+    assert(kennelListingRefusal({{"mm","party"},{"mmrev",""},{"gametype","gun"}}));
+    assert(!kennelListingRefusal({{"mm","party"},{"mmrev","f7ca7aef944f6a18"},{"gametype","gun"}}));
+    assert(kennelListingRefusal({}) && kennelListingRefusal({{"gametype",""}}) && kennelListingRefusal({{"mm",""},{"mmrev",""}}));
+    assert(!kennelListingRefusal({{"mm","ffa"},{"mmrev","f7ca7aef944f6a18"}})); // the playlist decides
+    // Final decision: a server with a playlist is refused unless its verified playlist is given and lists no k9.
     Playlist partyModes{"party",{"gun","oic","sas","k9"},{"mp_la"}},soloModes{"ffa",{"dm"},{"mp_la"}};
-    assert(kennelRefusal({{"mm","party"},{"mmrev","f7ca7aef944f6a18"},{"gametype","gun"}},&partyModes));
-    assert(!kennelRefusal({{"mm","ffa"},{"mmrev","f7ca7aef944f6a18"},{"gametype","dm"}},&soloModes));
+    const Info partyInfo{{"mm","party"},{"mmrev","f7ca7aef944f6a18"},{"gametype","gun"}};
+    const Info soloInfo{{"mm","ffa"},{"mmrev","f7ca7aef944f6a18"},{"gametype","dm"}};
+    assert(kennelRefusal(partyInfo,nullptr) && kennelRefusal(soloInfo,nullptr));
+    assert(kennelRefusal(partyInfo,&partyModes));
+    assert(!kennelRefusal(soloInfo,&soloModes));
+    assert(kennelRefusal(soloInfo,&partyModes));                 // not the playlist the server named
     assert(kennelRefusal({{"mm","ffa"},{"mmrev","f7ca7aef944f6a18"},{"gametype","k9"}},&soloModes));
-    // NDIR record, session info and guest netadr for 192.0.2.7:4976 (0x1370, little endian).
+    assert(kennelRefusal({{"mm","party"},{"gametype","gun"}},&soloModes)); // party without a revision
+    assert(!kennelRefusal({{"gametype","tdm"}},nullptr) && kennelRefusal({{"gametype","k9"}},nullptr));
+    assert(!kennelRefusal({{"mm",""},{"gametype","tdm"}},nullptr));
+    assert(kennelRefusal({},nullptr) && kennelRefusal({{"mm",""},{"mmrev",""},{"gametype",""}},nullptr));
+    assert(kennelRefusal({},&soloModes));
+    // NDIR record, session info and guest netadr for 192.0.2.7:28960 (the party prober forces port 0x1370 = 4976 on a host).
     const uint8_t ip[4]={192,0,2,7};
-    const uint8_t ndirExpected[11]={'N','D','I','R',1,192,0,2,7,0x70,0x13};
-    uint8_t ndir[kNdirSize];buildNdir(ndir,ip,4976);
+    const uint8_t ndirExpected[11]={'N','D','I','R',1,192,0,2,7,0x20,0x71};
+    uint8_t ndir[kNdirSize];buildNdir(ndir,ip,28960);
     assert(!memcmp(ndir,ndirExpected,sizeof ndirExpected) && !ndir[11] && !ndir[36]);
     uint8_t parsedIp[4]={};uint16_t parsedPort=0;
-    assert(parseNdir(ndir,parsedIp,parsedPort) && !memcmp(parsedIp,ip,4) && parsedPort==4976);
+    assert(parseNdir(ndir,parsedIp,parsedPort) && !memcmp(parsedIp,ip,4) && parsedPort==28960);
     uint8_t bad[kNdirSize];
     memcpy(bad,ndir,sizeof bad);bad[4]=2;assert(!parseNdir(bad,parsedIp,parsedPort));
     memcpy(bad,ndir,sizeof bad);bad[9]=bad[10]=0;assert(!parseNdir(bad,parsedIp,parsedPort));
     memcpy(bad,ndir,sizeof bad);memset(bad+5,0,4);assert(!parseNdir(bad,parsedIp,parsedPort));
     uint8_t zero[kNdirSize]={};assert(!parseNdir(zero,parsedIp,parsedPort));
-    const uint8_t infoExpected[8]={192,0,2,7,0x70,0x13,'T','6'};
-    uint8_t info[kSessionInfoSize];buildSessionInfo(info,ip,4976);
+    const uint8_t infoExpected[8]={192,0,2,7,0x20,0x71,'T','6'};
+    uint8_t info[kSessionInfoSize];buildSessionInfo(info,ip,28960);
     assert(!memcmp(info,infoExpected,sizeof infoExpected) && !memcmp(info+8,ndir,kNdirSize) && !info[0x2d] && !info[0x3c]);
     const uint8_t adrExpected[6]={192,0,2,7,0x70,0x13};
     uint8_t adr[kNetadrSize];buildNetadr(adr,ip,kPartyDirectPort);
