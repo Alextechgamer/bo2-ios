@@ -1,5 +1,6 @@
 // Private T6 r5369 LAN transport for the translated Multiplayer and Zombies clients.
 #include "win32_shim.h"
+#include "UNCJoin.h"
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -20,6 +21,11 @@ extern "C" bool bo2_unc_is_peer_text(const char*);
 extern "C" bool bo2_unc_is_peer_address(uint32_t,uint16_t);
 extern "C" void *bo2_unc_send(State*,uint32_t,void*);
 extern "C" void *bo2_unc_receive(State*,uint32_t,void*);
+// A UNC lobby join (see UNCTransport.cpp): the route is the host's endpoint, the guest runs the party prober.
+extern "C" bool bo2_unc_lobby_active();
+extern "C" bool bo2_unc_lobby_start_pending();
+extern "C" void bo2_unc_lobby_start_done();
+extern "C" bool bo2_unc_peer(uint32_t*,uint16_t*);
 
 extern "C" void *pluto_original_send(State*, uint32_t, void*);
 extern "C" void *pluto_original_receive(State*, uint32_t, void*);
@@ -40,6 +46,15 @@ extern "C" void *pluto_original_usercmd_byte(State*, uint32_t, void*);
 extern "C" void *sub_6cf850(State*, uint32_t, void*);
 extern "C" void bo2_unc_disconnected(uint32_t,bool);
 extern "C" void *sub_969120(State*, uint32_t, void*);
+// Party join hooks (retail t6mp addresses in the comments at each hook) and the retail functions the join start calls.
+extern "C" void *pluto_original_convert(State*, uint32_t, void*);
+extern "C" void *pluto_original_conn_status(State*, uint32_t, void*);
+extern "C" void *pluto_original_dw_register(State*, uint32_t, void*);
+extern "C" void *pluto_original_session_mode(State*, uint32_t, void*);
+extern "C" void *pluto_original_session_bit2(State*, uint32_t, void*);
+extern "C" void *sub_6bf6b0(State*, uint32_t, void*);
+extern "C" void *sub_6bddf0(State*, uint32_t, void*);
+extern "C" void *sub_578e60(State*, uint32_t, void*);
 extern "C" uint32_t win32_shim_alloc(uint32_t, uint32_t);
 extern "C" const uint8_t bo2_mp_lua_bytes[];
 #endif
@@ -618,6 +633,109 @@ extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
     }
     return pluto_original_lua_read(s,pc,mem);
 }
+
+// ---- UNC lobby join (Multiplayer only) ----------------------------------------------------------
+// The retail client joins a party through its prober: StartInvite, then "joinParty", the host's
+// "partyaccept", "memberJoin" and the party state. Retail resolves the host through Demonware; a UNC host
+// is a plain UDP endpoint with an NDIR address. The hooks below make the same party code run against it,
+// as the UNC PC client does. Every hook acts only while bo2_unc_lobby_active().
+namespace {
+// Calls a retail cdecl function on a scratch frame below the stack, as activateLocalSlot does. Returns eax.
+template<size_t N>
+uint32_t guestCall(State *s,void *mem,void *(*function)(State*,uint32_t,void*),uint32_t address,const uint32_t (&args)[N]) {
+    State saved=*s;
+    uint32_t sp=((s->gpr.rsp.dword-64-4*(N+1))&~15u)-4;   // sp+4 is 16-byte aligned, as at a call
+    win32_mem_write32(sp,0xdead0005);
+    for(size_t i=0;i<N;++i)win32_mem_write32(sp+4+4*i,args[i]);
+    s->gpr.rsp.dword=sp;
+    function(s,address,mem);
+    uint32_t result=s->gpr.rax.dword;
+    *s=saved;
+    return result;
+}
+void writeNetadr(uint32_t out,uint32_t ip,uint16_t port) {
+    uint8_t raw[4],adr[bo2unc::kNetadrSize];
+    memcpy(raw,&ip,4);bo2unc::buildNetadr(adr,raw,port);
+    for(size_t i=0;i<sizeof adr;++i)win32_mem_write8(out+i,adr[i]);
+}
+// Starts the party join once: the same calls as the UNC client's join command (retail addresses from the
+// translated t6mp): session mode system link (0x6bf6b0 bit 2 off, bit 1 on), game mode private match
+// (0x6bddf0), then PartyProber_StartInvite (0x578e60: prober, controller, session info, max players, 1, 0).
+bool lobbyStart(State *s,void *mem) {
+    uint32_t ip=0;uint16_t port=0;
+    if(!bo2_unc_lobby_start_pending() || !bo2_unc_peer(&ip,&port))return false;
+    uint32_t prober=win32_mem_read32(0xc888e4);
+    // 0x6bf6b0 and 0x6bf810 raise an error while the session mode is locked; wait for the frontend instead.
+    if(!prober || win32_mem_read8(0x24848c0))return false;
+    static uint32_t info=0;
+    if(!info && !(info=win32_shim_alloc(0x40,16)))return false;
+    uint8_t raw[4],bytes[bo2unc::kSessionInfoSize];
+    memcpy(raw,&ip,4);bo2unc::buildSessionInfo(bytes,raw,port);
+    for(size_t i=0;i<sizeof bytes;++i)win32_mem_write8(info+i,bytes[i]);
+    guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{2,0});
+    guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{1,1});
+    guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,1});
+    guestCall(s,mem,sub_578e60,0x578e60,{prober,0,info,18,1,0});
+    // The retry budget of the prober's JoinFrame state 6 (one more second of joinParty each): 8 as the UNC
+    // client uses for a join found through the directory.
+    win32_mem_write32(prober+0x1f5c,8);
+    bo2_unc_lobby_start_done();
+    fprintf(stderr,"[unc-lobby] party join started\n");
+    return true;
+}
+}
+
+// Retail 0x77fa10 (cdecl: XSESSION_INFO*, netadr* out; al = success): the host or member address of a
+// session info. Retail registers the security key and converts through Demonware; here the NDIR record
+// carries the endpoint. The party state header names the host: the UNC host is the route's endpoint, in the
+// form the prober's host slot has after the retail clobber (port 0x1370), which the transport answers for.
+extern "C" void *bo2_pluto_convert(State *s,uint32_t pc,void *mem){
+    uint32_t ip=0;uint16_t port=0;
+    if(!bo2_unc_lobby_active() || !bo2_unc_peer(&ip,&port))return pluto_original_convert(s,pc,mem);
+    uint32_t caller=win32_mem_read32(s->gpr.rsp.dword),info=win32_arg(*s,0),out=win32_arg(*s,1);
+    if(!info || !out){returns(*s,0);return mem;}
+    // 0x56649e: ParsePartyStateHeaderData; 0x5694a9: DoneParsingPartyState's resend.
+    if(caller==0x56649e || caller==0x5694a9){writeNetadr(out,ip,bo2unc::kPartyDirectPort);returns(*s,1);return mem;}
+    uint8_t record[bo2unc::kNdirSize],address[4];
+    for(size_t i=0;i<sizeof record;++i)record[i]=win32_mem_read8(info+8+i);
+    uint16_t memberPort=0;
+    if(!bo2unc::parseNdir(record,address,memberPort)){returns(*s,0);return mem;}
+    uint32_t memberIp=0;memcpy(&memberIp,address,4);
+    writeNetadr(out,memberIp,memberPort);
+    returns(*s,1);return mem;
+}
+
+// Retail 0x59fe40 (cdecl: netadr*; returns the Demonware connection state, 2 = connected, 3 = none). A
+// UNC host has no Demonware connection: its packets go out over the game socket at once.
+extern "C" void *bo2_pluto_conn_status(State *s,uint32_t pc,void *mem){
+    uint32_t ip=0;uint16_t port=0;
+    if(bo2_unc_lobby_active() && bo2_unc_peer(&ip,&port)) {
+        uint32_t adr=win32_arg(*s,0);
+        if(adr && win32_mem_read32(adr)==ip){returns(*s,2);return mem;}
+    }
+    return pluto_original_conn_status(s,pc,mem);
+}
+
+// Retail 0x5a0ac0 (cdecl: XSESSION_INFO*, key*; al = registered): registers a security ID and key with
+// Demonware. Without a Demonware service it reports failure, which the session code on the party path
+// tests. There is nothing to register for a UNC host.
+extern "C" void *bo2_pluto_dw_register(State *s,uint32_t pc,void *mem){
+    if(bo2_unc_lobby_active()){returns(*s,1);return mem;}
+    return pluto_original_dw_register(s,pc,mem);
+}
+
+// Retail PartyClient_JoinPotentialHost (0x569830) switches the session to ONLINE for an invited host
+// (SessionModeSetMode 0 off at 0x569872, 1 off at 0x56987b, then 0x6bf810 on at 0x569882). A direct host
+// keeps the system-link session the join start set up, as in the UNC client.
+extern "C" void *bo2_pluto_session_mode(State *s,uint32_t pc,void *mem){
+    uint32_t caller=win32_mem_read32(s->gpr.rsp.dword);
+    if((caller==0x569877 || caller==0x569880) && bo2_unc_lobby_active()){returns(*s,0);return mem;}
+    return pluto_original_session_mode(s,pc,mem);
+}
+extern "C" void *bo2_pluto_session_bit2(State *s,uint32_t pc,void *mem){
+    if(win32_mem_read32(s->gpr.rsp.dword)==0x569887 && bo2_unc_lobby_active()){returns(*s,0);return mem;}
+    return pluto_original_session_bit2(s,pc,mem);
+}
 #endif
 
 extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
@@ -632,6 +750,10 @@ extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
             Member target=roots.tag==5?tableValue(roots.value,root):Member{roots.inspected && !roots.tag,0,0};
             static unsigned observations=0;
             if(observations++<4) fprintf(stderr,"[Plutonium LAN] UI dispatch %s, tags %u/%u/%u (resolved %d)\n",root,lui.tag,roots.tag,target.tag,target.inspected);
+#if !BO2_PLUTONIUM_ZOMBIES
+            // A UNC lobby join starts here, on the guest UI thread, once the frontend's root exists.
+            if(target.inspected && target.tag && bo2_unc_lobby_start_pending()) lobbyStart(s,mem);
+#endif
             if(target.inspected && !target.tag){returns(*s,0);return mem;}
         }
     }
