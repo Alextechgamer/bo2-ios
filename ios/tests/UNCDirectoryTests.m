@@ -29,10 +29,24 @@ int main(void) { @autoreleasepool {
     [notKennel removeObjectForKey:@"gametype"];assert(BO2UNCJoinUnavailableReason(notKennel));
     notKennel[@"gametype"]=@"";assert(BO2UNCJoinUnavailableReason(notKennel));
     notKennel[@"gametype"]=@3;assert(BO2UNCJoinUnavailableReason(notKennel));
-    for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"loading"},@{@"locked":@YES},@{@"players":@8},@{@"id":@"too-long-id"}]) {
+    for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"loading"},@{@"players":@8},@{@"id":@"too-long-id"}]) {
         NSMutableDictionary *candidate=[decoded[0] mutableCopy];[candidate addEntriesFromDictionary:change];
         assert(BO2UNCJoinUnavailableReason(candidate));
     }
+    // A locked row is joinable with a PIN, and every other refusal still applies to it.
+    NSMutableDictionary *locked=[decoded[0] mutableCopy];locked[@"locked"]=@YES;
+    assert(BO2UNCServerNeedsPIN(locked) && !BO2UNCServerNeedsPIN(decoded[0]) && !BO2UNCJoinUnavailableReason(locked));
+    locked[@"state"]=@"lobby";assert(!BO2UNCJoinUnavailableReason(locked));
+    for(NSDictionary *change in @[@{@"mode":@"zm"},@{@"state":@"loading"},@{@"players":@8},@{@"gametype":@"k9"},@{@"gametype":@"K9"},@{@"gametype":@""},@{@"id":@"too-long-id"}]) {
+        NSMutableDictionary *candidate=[locked mutableCopy];[candidate addEntriesFromDictionary:change];
+        assert(BO2UNCJoinUnavailableReason(candidate));
+    }
+    NSMutableDictionary *wireLocked=[row mutableCopy];wireLocked[@"lock"]=@"1";
+    NSArray *lockedRows=BO2UNCDecodeDirectory(JSON(@[wireLocked]),nil);
+    assert(lockedRows.count==1 && BO2UNCServerNeedsPIN(lockedRows[0]) && !BO2UNCJoinUnavailableReason(lockedRows[0]));
+    for(NSString *pin in @[@"0000",@"1234",@"9876"])assert(BO2UNCPinValid(pin));
+    for(id pin in @[@"",@"1",@"123",@"12345",@"12a4",@"abcd",@" 123",@"123 ",@"12 4",@"-123",@"12\n4",@"\u0661\u0662\u0663\u0664",@"\uff11\uff12\uff13\uff14",@1234,NSNull.null])assert(!BO2UNCPinValid(pin));
+    assert(!BO2UNCPinValid(nil));
     for(NSString *name in @[@"Alex-iOS",@"Good Name",@"a_b.1",@"1234567890123456"])assert(BO2UNCPlayerNameValid(name));
     for(NSString *name in @[@"",@"ab",@"Player",@"PLAYER",@"12345678901234567",@"a\"b",@"a\\b",@"a\nb",@"   "])assert(!BO2UNCPlayerNameValid(name));
     NSURL *assets=[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];

@@ -26,6 +26,13 @@ BOOL BO2UNCPlayerNameValid(NSString *name) {
         ![name.lowercaseString isEqual:@"player"] &&
         [name rangeOfCharacterFromSet:allowed.invertedSet].location==NSNotFound;
 }
+BOOL BO2UNCPinValid(NSString *pin) {
+    // Exactly four ASCII digits, as the indexer takes them. decimalDigitCharacterSet would also admit other scripts' digits.
+    if(![pin isKindOfClass:NSString.class] || pin.length!=4)return NO;
+    for(NSUInteger i=0;i<4;i++){unichar c=[pin characterAtIndex:i];if(c<'0' || c>'9')return NO;}
+    return YES;
+}
+BOOL BO2UNCServerNeedsPIN(NSDictionary *server) {return [server[@"locked"] boolValue];}
 NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
     NSString *identifier=server[@"id"];
     NSCharacterSet *allowed=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"];
@@ -40,7 +47,7 @@ NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
         return @"This server did not report its game type, so this app cannot tell whether it needs game content it does not have.";
     if([(NSString *)gametype caseInsensitiveCompare:@"k9"]==NSOrderedSame)
         return @"This server is playing Project Kennel (k9), which needs game content this app does not have yet.";
-    if([server[@"locked"] boolValue])return @"Password-protected matches are not supported yet.";
+    // A private (locked) server is joinable: the player is asked for its PIN, see BO2UNCPinValid.
     if([server[@"players"] integerValue]>=[server[@"max"] integerValue])return @"This server is full. Refresh to check for a free slot.";
     return nil;
 }
