@@ -65,17 +65,19 @@
             auto deadline=requestDeadline,next=Clock::now();
             std::string cookie="-";std::optional<bo2unc::Server> selected;std::set<unsigned> pages;unsigned total=0,sends=0,challenges=0;
             bool playlistVerified=false;std::optional<bo2unc::Playlist> verifiedPlaylist;
-            // The PIN goes out only with the join, and only to a server whose listing says it is locked.
+            // The PIN goes out only with the join request, as the reference client sends it: whenever one was given.
             std::string joinPin;
             std::string nonce=[[[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] substringToIndex:23] UTF8String];
             while(!self.cancelled && Clock::now()<deadline) {
-                if(Clock::now()>=next && sends<8) {
+                const bool pinJoin=!joinPin.empty() && playlistVerified;
+                if(Clock::now()>=next && sends<(pinJoin?2u:8u)) {
                     auto request=!selected?bo2unc::listRequest(cookie,modeValue,uid):
                         !playlistVerified?bo2unc::playlistRequest(cookie,nonce):bo2unc::joinRequest(cookie,idValue,relay,uid,joinPin);
                     if(!request)return;
                     if(sendto(socket.fd,request->data(),request->size(),0,(sockaddr*)&indexer,sizeof(indexer))!=ssize_t(request->size())){failure=@"Could not send the UNC request.";return;}
-                    // Every PIN sent counts as an attempt at the indexer: only resend a lost packet after a longer wait.
-                    ++sends;next=Clock::now()+std::chrono::milliseconds(!joinPin.empty() && playlistVerified?2000:900);
+                    // Every PIN sent counts as an attempt at the indexer. A join with a PIN is sent once and re-sent at most
+                    // once, 3 s later, for a lost packet (the reference client sends up to 4 times, 1 s apart).
+                    ++sends;next=Clock::now()+std::chrono::milliseconds(pinJoin?3000:900);
                 }
                 pollfd pending{socket.fd,POLLIN,0};if(poll(&pending,1,100)<=0)continue;
                 char bytes[1401];sockaddr_in sender{};socklen_t length=sizeof(sender);
@@ -97,7 +99,6 @@
                 if(fields[0]=="cookie" && fields.size()==2 && ++challenges<=3 && bo2unc::listRequest(fields[1],modeValue,uid)) {
                     cookie=fields[1];next=Clock::now();UNCLog(@"[unc-session] directory cookie received");continue;
                 }
-                if(fields[0]=="err")continue;   // a malformed refusal (refusal() took the well-formed ones above)
                 if(!selected) {
                     auto page=bo2unc::page(*packet);if(!page)continue;
                     if(total && total!=page->total){failure=@"UNC directory changed during the request. Refresh and retry.";return;}
@@ -120,7 +121,7 @@
                             failure=[NSString stringWithUTF8String:bo2unc::refusalMessage(need).c_str()];failureCode=BO2UNCErrorPINRequired;
                             UNCLog(@"[unc-session] the server is private and no PIN was given");return;
                         }
-                        joinPin=locked?pinValue:std::string();
+                        joinPin=pinValue;
                         // Listing retries must not consume the subsequent join budget.
                         sends=0;next=Clock::now();UNCLog(@"[unc-session] selected server metadata received");
                         playlistVerified=info["mm"].empty();

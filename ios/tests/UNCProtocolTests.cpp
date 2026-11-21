@@ -13,7 +13,7 @@ int main(){
     assert(!joinRequest("cookie","too-long-id",false,"own-id"));
     // PINs: exactly four ASCII digits, in the request after the uid, or no PIN word at all.
     assert(pinValid("0000") && pinValid("1234") && pinValid("9876"));
-    for(const char *bad:{"","1","123","12345","12a4","abcd"," 123","123 ","12 4","-123","+123","1.23","12\n4","١٢"})assert(!pinValid(bad));
+    for(const char *bad:{"","1","123","12345","12a4","abcd"," 123","123 ","12 4","-123","+123","1.23","12\n4","\xd9\xa1\xd9\xa2"})assert(!pinValid(bad));
     assert(joinRequest("cookie","ABC123",false,"own-id","0042")=="T6IX1 join cookie ABC123 direct own-id 0042");
     assert(joinRequest("cookie","ABC123",false,"own-id","")=="T6IX1 join cookie ABC123 direct own-id");
     for(const char *bad:{"1","12345","abcd","12 4","12\n4","123x"})assert(!joinRequest("cookie","ABC123",false,"own-id",bad));
@@ -38,8 +38,15 @@ int main(){
         auto echo=refusal("T6IX1 err badpin 4821 is wrong, not 4821");assert(echo);
         assert(refusalMessage(*echo,"4821").find("4821")==std::string::npos && refusalMessage(*echo,"4821").find("**** is wrong")!=std::string::npos);
         // Not refusals.
-        assert(!refusal("") && !refusal("T6IX1 err") && !refusal("T6IX1 err ") && !refusal("T6IX1 joinok ABC123 1.2.3.4 5 match direct"));
-        assert(!refusal("T6IX1 err bad!code x") && !refusal("T6IX1 err badpin badtext") && !refusal("T6IX1 errbadpin x"));
+        assert(!refusal("") && !refusal("T6IX1 joinok ABC123 1.2.3.4 5 match direct") && !refusal("T6IX1 errbadpin x") && !refusal("T6IX1 er"));
+        // Every "T6IX1 err" packet ends the request, however odd: a refusal that was ignored would be followed by a resend.
+        for(const char *odd:{"T6IX1 err","T6IX1 err ","T6IX1 err bad!code x","T6IX1 err \tbadpin x","T6IX1 err badpin bad\x01text","T6IX1 err badpin Wrong PIN\r","T6IX1 err badpin Wrong \xe2\x80\x94 PIN\r\nmore"})
+            assert(refusal(odd));
+        assert(refusal("T6IX1 err")->code=="unknown" && refusal("T6IX1 err bad!code x")->code=="unknown" && refusal("T6IX1 err bad!code x")->pin==PinRefusal::None);
+        assert(refusal("T6IX1 err badpin bad\x01text")->pin==PinRefusal::Wrong && refusal("T6IX1 err badpin bad\x01text")->text=="bad?text");
+        assert(refusal("T6IX1 err badpin Wrong PIN\r")->pin==PinRefusal::Wrong && refusal("T6IX1 err badpin Wrong PIN\r")->text=="Wrong PIN");
+        assert(refusal("T6IX1 err locked\r\n")->pin==PinRefusal::Required);
+        {auto dash=refusal("T6IX1 err badpin Wrong \xe2\x80\x94 PIN");assert(dash && dash->pin==PinRefusal::Wrong && dash->text.find("\xe2")==std::string::npos && refusalMessage(*dash).find("Enter it again")!=std::string::npos);}
         // Codes are matched exactly: another spelling is just an unknown refusal, never a PIN prompt.
         assert(refusal("T6IX1 err Locked x"));
         assert(refusal("T6IX1 err Locked x")->pin==PinRefusal::None);

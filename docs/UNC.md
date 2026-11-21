@@ -27,11 +27,12 @@ unproven on a device and stays behind its own build switch).
 What the app does with a PIN, following the reference client:
 
 - A PIN is exactly four digits (0-9). Anything else is rejected before it is sent.
-- The directory's `join` carries the PIN as its last word, only for a server whose listing is locked.
-  An unlocked server is never sent a PIN.
+- The directory's `join` carries the PIN as its last word, and only the `join` carries it. The app sends
+  it at most twice for one attempt (a re-send after 3 seconds covers a lost packet; the reference client
+  sends up to four times, one second apart).
 - `badpin` (wrong PIN): the app asks again, over the running game, and starts a new request when you
-  enter another PIN. It never retries a PIN by itself. A lost packet is re-sent no sooner than two
-  seconds later, because the directory counts every PIN it receives.
+  enter another PIN. It never retries a PIN by itself. A lost packet is re-sent once, no sooner than
+  three seconds later, because the directory counts every PIN it receives.
 - `pinlock` (too many wrong PINs): the join stops with the directory's message. Wait, then select the
   server again. The lock-out time is the directory's decision; the app does not know or enforce it.
 - `locked` (a PIN is needed and none was sent, for example the server became private after the list was
@@ -48,7 +49,7 @@ The PIN is never stored. It lives in memory only for the join in progress: not i
 the Keychain, and it is cleared once the request is sent, when the join ends, and when the game exits.
 It is not written to the run log or the system log: the log lines on the join path name only the
 step reached and, for a refusal, the directory's short code. Any text the directory sends back with a
-refusal is shown to you with the PIN masked.
+refusal is shown to you with the PIN masked. Any refusal ends the request, so a refused PIN is never sent again.
 
 Not done compared with the reference client: it remembers a PIN per server for the rest of the session
 and re-sends it when rejoining a lobby after a match; this app asks again each time. The directory also

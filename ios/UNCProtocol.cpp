@@ -153,13 +153,18 @@ bool pinValid(const std::string &pin) {
     return pin.size()==4 && std::all_of(pin.begin(),pin.end(),[](unsigned char c){return c>='0' && c<='9';});
 }
 std::optional<Refusal> refusal(const std::string &bytes) {
-    static const std::string prefix="T6IX1 err ";
-    if(bytes.size()<=prefix.size() || bytes.size()>1400 || bytes.compare(0,prefix.size(),prefix))return {};
-    auto end=bytes.find('\n');std::string line=bytes.substr(prefix.size(),end==bytes.npos?bytes.npos:end-prefix.size());
-    if(std::any_of(line.begin(),line.end(),[](unsigned char c){return c<32 || c>126;}))return {};
+    // Every packet that starts "T6IX1 err" is a refusal and ends the request, however odd its text: a refusal that
+    // were ignored would leave the join (and its PIN) to be sent again. Odd bytes are replaced, an odd code is "unknown".
+    static const std::string prefix="T6IX1 err";
+    if(bytes.size()<prefix.size() || bytes.size()>1401 || bytes.compare(0,prefix.size(),prefix) ||
+       (bytes.size()>prefix.size() && bytes[prefix.size()]!=' ' && bytes[prefix.size()]!='\r' && bytes[prefix.size()]!='\n'))return {};
+    auto end=bytes.find('\n',prefix.size());
+    std::string line=bytes.substr(prefix.size(),end==bytes.npos?bytes.npos:end-prefix.size());
+    for(char &c:line)if(static_cast<unsigned char>(c)<32 || static_cast<unsigned char>(c)>126)c=c=='\r'?' ':'?';
+    while(!line.empty() && line.front()==' ')line.erase(0,1);
     auto space=line.find(' ');
     Refusal result{line.substr(0,space),space==line.npos?std::string():line.substr(space+1),PinRefusal::None};
-    if(!word(result.code,12))return {};
+    if(!word(result.code,12))result.code="unknown";
     while(!result.text.empty() && result.text.front()==' ')result.text.erase(0,1);
     while(!result.text.empty() && result.text.back()==' ')result.text.pop_back();
     if(result.text.size()>96)result.text.resize(96);
