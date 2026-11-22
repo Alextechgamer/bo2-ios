@@ -46,3 +46,66 @@ typedef NS_ENUM(NSInteger,BO2UNCErrorCode) {
                relay:(BOOL)relay reuseSocket:(int)descriptor completion:(void (^)(BO2UNCRoute *,NSError *))completion;
 - (void)cancel;
 @end
+
+// ---- Quick Join and join supervision (the logic lives in UNCQuickJoin.h and UNCFlow.h, which have unit tests) ----
+// Rows are the decoded directory rows (UNCDirectory.m). refusal returns the reason a row may not be joined at all (the
+// existing gates and the installed-map check) or nil; a refused row is never offered.
+#ifdef __cplusplus
+extern "C" {
+#endif
+// The modes to offer: dictionaries with "key" and "name". Team Deathmatch, Free-for-All and Objective first, then any
+// other plain mode present in the rows. Never Party Modes or Zombies.
+NSArray<NSDictionary<NSString *,NSString *> *> *BO2UNCFindModes(NSArray<NSDictionary *> *rows);
+// The rows to try, in order, for one mode key: a running match before a lobby, most players first, none that is
+// private, modded, full, refused, the wrong mode or a lobby when lobbies are not enabled. The caller stops after
+// BO2UNCQuickJoinAttempts() tries in all.
+NSArray<NSDictionary *> *BO2UNCQuickJoinOrder(NSArray<NSDictionary *> *rows,NSString *modeKey,BOOL allowLobbies,NSString *(^refusal)(NSDictionary *row));
+NSUInteger BO2UNCQuickJoinAttempts(void);
+NSString *BO2UNCQuickJoinNoServers(NSString *modeName);
+NSString *BO2UNCQuickJoinSearching(NSString *modeName,NSUInteger attempt);
+NSString *BO2UNCQuickJoinGaveUp(NSString *modeName,NSUInteger attempts);
+
+// The client connection state word as a phase: 0 unknown, 1 at the menu, 2 connecting or loading, 3 in the match.
+typedef NS_ENUM(NSInteger,BO2UNCPhase){BO2UNCPhaseUnknown=0,BO2UNCPhaseMenu=1,BO2UNCPhaseConnecting=2,BO2UNCPhaseActive=3};
+BO2UNCPhase BO2UNCClientPhase(uint32_t state);
+
+// YES when a session that dropped to the menu may be rejoined on its own. Every argument is a fact the launcher knows;
+// unknown facts make the answer NO. why names the deciding fact (no PIN or address in it) for the run log.
+BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSString *reasonText,uint32_t caller,
+                        NSSet<NSNumber *> *consoleLeaveCallers,BOOL hostHeard,int32_t hostQuietMs,NSString **why);
+#ifdef __cplusplus
+}
+#endif
+
+// A started join: 0 waiting, 1 joined (the client is in the match), 2 failed (reason says why).
+@interface BO2UNCJoinWatch : NSObject
+@property(nonatomic,readonly) BOOL active;
+@property(nonatomic,readonly,copy) NSString *reason;
+- (void)beginAt:(int64_t)milliseconds;
+- (void)cancel;
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds;
+@end
+// Leaving the current server first: 0 waiting, 1 back at the menu, 2 gave up waiting.
+@interface BO2UNCLeaveWatch : NSObject
+- (void)beginAt:(int64_t)milliseconds;
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds;
+@end
+// An established match: the milliseconds it lasted once the client is back at the menu, otherwise -1.
+@interface BO2UNCMatchWatch : NSObject
+@property(nonatomic,readonly) BOOL watching;
+- (void)beginAt:(int64_t)milliseconds;
+- (void)stop;
+- (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds;
+@end
+// The bounded wait for the same server after a match. The list is read from the public HTTPS directory by the caller
+// and described by the row (nil when not listed), whether lobby joining is enabled, and a hard refusal text (nil when
+// none). Steps: 0 keep waiting, 1 make the one join attempt, 2 give up (reason says why).
+@interface BO2UNCRejoinPlan : NSObject
+@property(nonatomic,readonly) BOOL over;
+@property(nonatomic,readonly,copy) NSString *reason;
+- (instancetype)initAt:(int64_t)milliseconds;
+- (void)cancel;
+- (BOOL)dueAt:(int64_t)milliseconds;
+- (NSInteger)stepForRow:(NSDictionary *)rowOrNil lobbiesAllowed:(BOOL)lobbies hardRefusal:(NSString *)refusal at:(int64_t)milliseconds;
+- (NSInteger)stepForFailedListAt:(int64_t)milliseconds;
+@end

@@ -146,7 +146,7 @@ enum class RejoinStep {Wait,Attempt,GiveUp};
 class RejoinPlan {
 public:
     int64_t minWaitMs=10000,windowMs=60000,pollMs=5000;
-    RejoinPlan(int64_t now):start_(now),nextPoll_(now+minWaitMs){}
+    explicit RejoinPlan(int64_t now=0):start_(now),nextPoll_(now+minWaitMs){}
     void cancel(){over_=true;}
     bool over() const {return over_;}
     // True when the launcher should read the list now.

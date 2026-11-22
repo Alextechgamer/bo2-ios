@@ -4,6 +4,8 @@
 #define UNCLog(...) do{NSLog(__VA_ARGS__);fprintf(stderr,"%s\n",[NSString stringWithFormat:__VA_ARGS__].UTF8String);}while(0)
 #include "UNCProtocol.h"
 #include "UNCPunch.h"
+#include "UNCQuickJoin.h"
+#include "UNCFlow.h"
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
@@ -218,4 +220,109 @@ NSString *BO2UNCInstallID(void) {
         }
     });
 }
+@end
+
+// ---- Quick Join and join supervision ----
+static bo2unc::QuickRow QuickRowFrom(NSDictionary *row,bool refused) {
+    bo2unc::QuickRow r;
+    auto text=[&](NSString *key){id v=row[key];return [v isKindOfClass:NSString.class]?std::string([(NSString *)v UTF8String]?:""):std::string();};
+    r.id=text(@"id");r.hostname=text(@"hostname");r.mode=text(@"mode");r.mapname=text(@"mapname");
+    r.gametype=text(@"gametype");r.state=text(@"state");r.mm=text(@"mm");
+    r.players=int([row[@"players"] integerValue]);r.max=int([row[@"max"] integerValue]);
+    r.locked=[row[@"locked"] boolValue];r.modded=[row[@"modded"] boolValue];r.refused=refused;
+    return r;
+}
+static std::vector<bo2unc::QuickRow> QuickRows(NSArray<NSDictionary *> *rows,NSString *(^refusal)(NSDictionary *)) {
+    std::vector<bo2unc::QuickRow> result;
+    for(NSDictionary *row in rows)result.push_back(QuickRowFrom(row,refusal && refusal(row)!=nil));
+    return result;
+}
+NSArray<NSDictionary<NSString *,NSString *> *> *BO2UNCFindModes(NSArray<NSDictionary *> *rows) {
+    NSMutableArray *result=[NSMutableArray new];
+    for(const auto &mode:bo2unc::findModes(QuickRows(rows,nil)))
+        [result addObject:@{@"key":[NSString stringWithUTF8String:mode.key.c_str()],@"name":[NSString stringWithUTF8String:mode.name.c_str()]}];
+    return result;
+}
+NSArray<NSDictionary *> *BO2UNCQuickJoinOrder(NSArray<NSDictionary *> *rows,NSString *modeKey,BOOL allowLobbies,NSString *(^refusal)(NSDictionary *row)) {
+    const auto quick=QuickRows(rows,refusal);
+    const std::string key=modeKey.UTF8String?:"";
+    for(const auto &mode:bo2unc::findModes(quick)) {
+        if(mode.key!=key)continue;
+        NSMutableArray *ordered=[NSMutableArray new];
+        for(const auto &chosen:bo2unc::quickJoinCandidates(quick,mode,allowLobbies))
+            for(NSDictionary *row in rows)
+                if([row[@"id"] isEqual:[NSString stringWithUTF8String:chosen.id.c_str()]]){[ordered addObject:row];break;}
+        return ordered;
+    }
+    return @[];
+}
+NSUInteger BO2UNCQuickJoinAttempts(void){return bo2unc::kQuickJoinAttempts;}
+static bo2unc::FindMode NamedMode(NSString *name){return bo2unc::FindMode{"",name.UTF8String?:"",{}};}
+NSString *BO2UNCQuickJoinNoServers(NSString *modeName){return [NSString stringWithUTF8String:bo2unc::noServersMessage(NamedMode(modeName)).c_str()];}
+NSString *BO2UNCQuickJoinSearching(NSString *modeName,NSUInteger attempt){
+    return [NSString stringWithUTF8String:bo2unc::searchingMessage(NamedMode(modeName),attempt,bo2unc::kQuickJoinAttempts).c_str()];
+}
+NSString *BO2UNCQuickJoinGaveUp(NSString *modeName,NSUInteger attempts){return [NSString stringWithUTF8String:bo2unc::gaveUpMessage(NamedMode(modeName),attempts).c_str()];}
+
+BO2UNCPhase BO2UNCClientPhase(uint32_t state) {
+    switch(bo2unc::clientPhase(state)) {
+    case bo2unc::ClientPhase::Menu:return BO2UNCPhaseMenu;
+    case bo2unc::ClientPhase::Connecting:return BO2UNCPhaseConnecting;
+    case bo2unc::ClientPhase::Active:return BO2UNCPhaseActive;
+    default:return BO2UNCPhaseUnknown;
+    }
+}
+static bo2unc::ClientPhase CppPhase(BO2UNCPhase p) {
+    return p==BO2UNCPhaseMenu?bo2unc::ClientPhase::Menu:p==BO2UNCPhaseConnecting?bo2unc::ClientPhase::Connecting:
+           p==BO2UNCPhaseActive?bo2unc::ClientPhase::Active:bo2unc::ClientPhase::Unknown;
+}
+BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSString *reasonText,uint32_t caller,
+                        NSSet<NSNumber *> *consoleLeaveCallers,BOOL hostHeard,int32_t hostQuietMs,NSString **why) {
+    bo2unc::CallerTable table;
+    for(NSNumber *n in consoleLeaveCallers)table.consoleLeave.insert(n.unsignedIntValue);
+    bo2unc::DropFacts facts;
+    facts.deliberate=deliberate;facts.reachedActive=reachedActive;facts.activeMs=activeMs;
+    facts.reason=bo2unc::classifyReasonText(reasonText.UTF8String?:"");
+    facts.origin=bo2unc::classifyCaller(table,caller);
+    facts.hostHeard=hostHeard;facts.hostQuietMs=hostQuietMs;
+    const bo2unc::Verdict verdict=bo2unc::rejoinVerdict(facts);
+    static const char *names[]={"match ended","deliberate leave","never joined","match too short","kicked","host lost","player left","unsure"};
+    if(why)*why=[NSString stringWithUTF8String:names[int(verdict)]];
+    return bo2unc::mayRejoin(verdict);
+}
+
+@implementation BO2UNCJoinWatch {bo2unc::JoinWatch _watch;}
+- (BOOL)active{return _watch.active();}
+- (NSString *)reason{return [NSString stringWithUTF8String:_watch.reason().c_str()];}
+- (void)beginAt:(int64_t)ms{_watch.begin(ms);}
+- (void)cancel{_watch.cancel();}
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms{return NSInteger(_watch.tick(CppPhase(phase),ms));}
+@end
+@implementation BO2UNCLeaveWatch {bo2unc::LeaveWatch _watch;}
+- (void)beginAt:(int64_t)ms{_watch.begin(ms);}
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms{return NSInteger(_watch.tick(CppPhase(phase),ms));}
+@end
+@implementation BO2UNCMatchWatch {bo2unc::MatchWatch _watch;}
+- (BOOL)watching{return _watch.watching();}
+- (void)beginAt:(int64_t)ms{_watch.begin(ms);}
+- (void)stop{_watch.stop();}
+- (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms{auto d=_watch.tick(CppPhase(phase),ms);return d?*d:-1;}
+@end
+@implementation BO2UNCRejoinPlan {bo2unc::RejoinPlan _plan;}
+- (instancetype)initAt:(int64_t)ms{if((self=[super init]))_plan=bo2unc::RejoinPlan(ms);return self;}
+- (BOOL)over{return _plan.over();}
+- (NSString *)reason{return [NSString stringWithUTF8String:_plan.reason().c_str()];}
+- (void)cancel{_plan.cancel();}
+- (BOOL)dueAt:(int64_t)ms{return _plan.due(ms);}
+- (NSInteger)stepForRow:(NSDictionary *)row lobbiesAllowed:(BOOL)lobbies hardRefusal:(NSString *)refusal at:(int64_t)ms {
+    bo2unc::ListSight sight;
+    sight.listed=row!=nil;sight.lobbiesAllowed=lobbies;
+    if(row) {
+        sight.state=std::string([row[@"state"] UTF8String]?:"");
+        sight.full=[row[@"players"] integerValue]>=[row[@"max"] integerValue];
+        sight.hardRefusal=std::string(refusal.UTF8String?:"");
+    }
+    return NSInteger(_plan.onList(sight,ms));
+}
+- (NSInteger)stepForFailedListAt:(int64_t)ms{return NSInteger(_plan.onListFailed(ms));}
 @end

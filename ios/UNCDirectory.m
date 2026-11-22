@@ -80,7 +80,14 @@ NSArray<NSDictionary *> *BO2UNCDecodeDirectory(NSData *data, NSError **error) {
         for(NSString *key in @[@"id",@"hostname",@"mode",@"mapname",@"gametype",@"plat",@"state",@"players",@"max"])
             row[key]=[r[key] copy];
         row[@"players"]=@([r[@"players"] integerValue]);row[@"max"]=@([r[@"max"] integerValue]);
-        row[@"locked"]=@(locked);[rows addObject:[row copy]];
+        row[@"locked"]=@(locked);
+        // Optional fields the list may carry. A playlist id lets Find Match leave Party Modes out; a mod marks a server this
+        // app cannot join. Anything else about them is ignored (the join's own checks decide again from the indexer's data).
+        if (Text(r[@"mm"],15)) row[@"mm"]=[r[@"mm"] copy];
+        id mod=r[@"mod"],modded=r[@"modded"];
+        BOOL isModded=(Text(mod,64) && ![mod isEqual:@"0"]) || [modded isEqual:@"1"] || [modded isEqual:@YES] || [modded isEqual:@1];
+        if (isModded) row[@"modded"]=@YES;
+        [rows addObject:[row copy]];
     }
     if ([root count] && !rows.count) {if(error)*error=Failure(@"No supported records in the server list.");return nil;}
     return [rows copy];

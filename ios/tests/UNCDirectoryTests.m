@@ -17,6 +17,14 @@ int main(void) { @autoreleasepool {
     assert([decoded[0][@"hostname"] isEqual:@"Test lobby"]);
     assert(!BO2UNCJoinUnavailableReason(decoded[0]));
     // A lobby can be joined; a state the app does not know, Project Kennel and a full lobby cannot.
+    // Optional playlist and mod fields are kept when they are valid and absent otherwise.
+    assert(!decoded[0][@"mm"] && !decoded[0][@"modded"]);
+    NSMutableDictionary *withExtras=[row mutableCopy];withExtras[@"mm"]=@"party";withExtras[@"mod"]=@"somemod";
+    NSDictionary *extras=BO2UNCDecodeDirectory(JSON(@[withExtras]),&error)[0];
+    assert([extras[@"mm"] isEqual:@"party"] && [extras[@"modded"] boolValue]);
+    withExtras[@"mm"]=@"not a playlist id!";[withExtras removeObjectForKey:@"mod"];withExtras[@"modded"]=@"1";
+    extras=BO2UNCDecodeDirectory(JSON(@[withExtras]),&error)[0];
+    assert(!extras[@"mm"] && [extras[@"modded"] boolValue]);
     NSMutableDictionary *inLobby=[decoded[0] mutableCopy];inLobby[@"state"]=@"lobby";
     assert(!BO2UNCJoinUnavailableReason(inLobby));
     for(NSString *kennel in @[@"k9",@"K9"]) {
