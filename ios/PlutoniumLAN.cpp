@@ -1,6 +1,7 @@
 // Private T6 r5369 LAN transport for the translated Multiplayer and Zombies clients.
 #include "win32_shim.h"
 #include "UNCJoin.h"
+#include "UNCLobby.h"
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -9,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -30,6 +32,9 @@ extern "C" bool bo2_unc_peer(uint32_t*,uint16_t*);
 
 extern "C" void *pluto_original_send(State*, uint32_t, void*);
 extern "C" void *pluto_original_receive(State*, uint32_t, void*);
+#if !BO2_PLUTONIUM_ZOMBIES
+namespace { void lobbyFrame(State*,void*); }   // the per-frame UNC lobby start trigger (defined with the lobby code)
+#endif
 extern "C" void *pluto_original_ui_dispatch(State*, uint32_t, void*);
 extern "C" void *pluto_original_allocate(State*, uint32_t, void*);
 extern "C" void *pluto_original_audio_fill(State*, uint32_t, void*);
@@ -341,6 +346,9 @@ extern "C" void *bo2_pluto_send(State *s,uint32_t pc,void *mem){
 }
 
 extern "C" void *bo2_pluto_receive(State *s,uint32_t pc,void *mem){
+#if !BO2_PLUTONIUM_ZOMBIES
+    lobbyFrame(s,mem);
+#endif
     if(bo2_unc_active())return bo2_unc_receive(s,pc,mem);
     if(!configured) return pluto_original_receive(s,pc,mem);
     Packet p;
@@ -667,30 +675,117 @@ void writeNetadr(uint32_t out,uint32_t ip,uint16_t port) {
 // word), as they were before the start; restored when the join has ended. Guest UI thread only.
 struct LobbyFlips {bool applied=false;uint32_t session=0,gameMode=0;} lobbyFlips;
 constexpr uint32_t kSessionModeWord=0x24848c4,kGameModeWord=0x2482690,kSessionLock=0x24848c0,kGameModeLock=0x248268c;
+// The first Sys_GetPacket call of each client frame (retail 0x55d080, the client packet loop, which the main loop
+// runs every frame whatever menu is open): the per-frame trigger that does not depend on any UI event.
+constexpr uint32_t kClientPacketLoopCaller=0x55d0a7;
 bool lobbyRestoreOwed(){return lobbyFlips.applied;}
-bool lobbyStart(State *s,void *mem) {
+
+// ---- Tracing: one throttled line per gate (at most one a second, and one when what it tests changes) ----------
+// The log names the gate and the values it tested; it holds no address, name or PIN.
+enum LobbyGate : unsigned {GateRoot,GatePeer,GateProber,GateLock,GateAlloc,GateBegin,GateBeat,GateCount};
+std::mutex traceLock;                       // guards the throttles, the pending clock and the seen list
+bo2unc::ThrottledLog gateLogs[GateCount];
+bo2unc::PendingClock pendingClock;
+int64_t lastPendingAge=0;
+std::vector<std::string> seenEvents;        // distinct (event, root) pairs of the UI dispatch while a start is pending
+std::atomic<bool> uiRootSeen{false};        // the UI dispatch has seen the frontend's root
+std::atomic<bool> pendingHint{false};       // the last answer of the per-frame trigger
+std::atomic<bool> startRan{false};          // for the current request
+std::atomic<unsigned> uiCalls{0},uiPumpCalls{0},frameCalls{0};
+std::atomic<bool> lobbyBusy{false};         // a start or restore is in its guest calls (a nested hook must not begin another)
+struct BusyRelease {~BusyRelease(){lobbyBusy=false;}};
+int64_t lobbyNowMs(){
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+bool gateAllowed(LobbyGate gate,uint64_t key){
+    std::lock_guard<std::mutex> guard(traceLock);
+    return gateLogs[gate].allow(lobbyNowMs(),key);
+}
+// Follows the pending state as the guest asks for it. Returns the pending age in ms, or -1. Logs once when a
+// pending start ends, and whether the start had run.
+int64_t trackPending(bool pending){
+    std::lock_guard<std::mutex> guard(traceLock);
+    const bool was=pendingClock.seen();
+    const int64_t age=pendingClock.observe(pending,lobbyNowMs());
+    if(pending){
+        lastPendingAge=age;
+        if(!was){startRan=false;seenEvents.clear();}
+    } else if(was)
+        fprintf(stderr,"[unc-lobby] pending ended after %lld ms (the start had %srun)\n",(long long)lastPendingAge,startRan?"":"not ");
+    pendingHint=pending;
+    return age;
+}
+// Notes an (event, root) pair of the UI dispatch while a start is pending (engine strings; at most 16 distinct).
+void noteUiEvent(const char *event,const char *root){
+    std::string names[2];
+    const char *texts[2]={event,root};
+    for(int i=0;i<2;++i){
+        size_t n=0;
+        while(n<40 && texts[i][n]>=32 && texts[i][n]<127)++n;
+        names[i].assign(texts[i],n);
+        if(n==40)names[i]+="...";
+    }
+    std::lock_guard<std::mutex> guard(traceLock);
+    if(seenEvents.size()>=16)return;
+    const std::string pair=names[0]+"|"+names[1];
+    for(const auto &known:seenEvents)if(known==pair)return;
+    seenEvents.push_back(pair);
+    fprintf(stderr,"[unc-lobby] ui event seen while pending: %s on %s\n",names[0].c_str(),names[1].c_str());
+}
+
+bool lobbyStart(State *s,void *mem,const char *source) {
     uint32_t ip=0;uint16_t port=0;
-    if(!bo2_unc_lobby_start_pending() || !bo2_unc_peer(&ip,&port))return false;
+    // Nothing pending is the normal state of every call: no line.
+    if(!bo2_unc_lobby_start_pending())return false;
+    if(!bo2_unc_peer(&ip,&port)){
+        if(gateAllowed(GatePeer,0))fprintf(stderr,"[unc-lobby] gate peer (%s): no route is installed\n",source);
+        return false;
+    }
     uint32_t prober=win32_mem_read32(0xc888e4);
+    if(!prober){
+        if(gateAllowed(GateProber,0))fprintf(stderr,"[unc-lobby] gate prober (%s): the prober pointer is null\n",source);
+        return false;
+    }
     // The session-mode setters (0x6bf6b0 locks on byte 0x24848c0) and the game-mode setter (0x6bddf0 locks on
     // byte 0x248268c) raise an engine error while locked; wait for the frontend instead.
-    if(!prober || win32_mem_read8(kSessionLock) || win32_mem_read8(kGameModeLock))return false;
+    const uint32_t sessionLock=win32_mem_read8(kSessionLock),gameModeLock=win32_mem_read8(kGameModeLock);
+    if(sessionLock || gameModeLock){
+        if(gateAllowed(GateLock,(sessionLock?1u:0u)|(gameModeLock?2u:0u)))
+            fprintf(stderr,"[unc-lobby] gate lock (%s): session mode lock %u, game mode lock %u\n",source,sessionLock,gameModeLock);
+        return false;
+    }
+    if(lobbyBusy.exchange(true))return false;
+    BusyRelease release;
     static uint32_t info=0;
-    if(!info && !(info=win32_shim_alloc(0x40,4)))return false;
+    if(!info && !(info=win32_shim_alloc(0x40,4))){
+        if(gateAllowed(GateAlloc,0))fprintf(stderr,"[unc-lobby] gate alloc (%s): the session info buffer could not be allocated\n",source);
+        return false;
+    }
     uint8_t raw[4],bytes[bo2unc::kSessionInfoSize];
     memcpy(raw,&ip,4);bo2unc::buildSessionInfo(bytes,raw,port);
     for(size_t i=0;i<sizeof bytes;++i)win32_mem_write8(info+i,bytes[i]);
     // Claim the start before any guest call: an event dispatched while they run must not start the join again.
-    if(!bo2_unc_lobby_start_begin())return false;
+    if(!bo2_unc_lobby_start_begin()){
+        if(gateAllowed(GateBegin,0))fprintf(stderr,"[unc-lobby] gate begin (%s): the start was no longer pending\n",source);
+        return false;
+    }
+    startRan=true;
+    fprintf(stderr,"[unc-lobby] start running from the %s trigger after %lld ms pending (frontend root seen %d)\n",
+        source,(long long)lastPendingAge,int(uiRootSeen.load()));
     // (A restore still owed from an earlier join keeps its saved values: the words now are not the original ones.)
     if(!lobbyFlips.applied)lobbyFlips={true,win32_mem_read32(kSessionModeWord),win32_mem_read32(kGameModeWord)};
-    guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{2,0});
-    guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{1,1});
-    guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,1});
-    guestCall(s,mem,sub_578e60,0x578e60,{prober,0,info,18,1,0});
+    uint32_t result=guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{2,0});
+    fprintf(stderr,"[unc-lobby] call session mode bit 2 off -> %u\n",result);
+    result=guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{1,1});
+    fprintf(stderr,"[unc-lobby] call session mode bit 1 on -> %u\n",result);
+    result=guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,1});
+    fprintf(stderr,"[unc-lobby] call game mode private match on -> %u\n",result);
+    result=guestCall(s,mem,sub_578e60,0x578e60,{prober,0,info,18,1,0});
+    fprintf(stderr,"[unc-lobby] call StartInvite(prober present, controller 0, info present, 18, 1, 0) -> %u\n",result);
     // The retry budget of the prober's JoinFrame state 6 (one more second of joinParty each): 8 as the UNC
     // client uses for a join found through the directory.
     win32_mem_write32(prober+0x1f5c,8);
+    fprintf(stderr,"[unc-lobby] retry budget written: %u\n",win32_mem_read32(prober+0x1f5c));
     bo2_unc_lobby_start_done();
     fprintf(stderr,"[unc-lobby] party join started\n");
     return true;
@@ -701,6 +796,9 @@ bool lobbyStart(State *s,void *mem) {
 bool lobbyRestore(State *s,void *mem) {
     if(!lobbyFlips.applied)return true;
     if(win32_mem_read8(kSessionLock) || win32_mem_read8(kGameModeLock))return false;
+    if(lobbyBusy.exchange(true))return false;
+    BusyRelease release;
+    if(!lobbyFlips.applied)return true;
     for(uint32_t bit:{1u,2u}) {
         uint32_t before=(lobbyFlips.session>>bit)&1;
         if(((win32_mem_read32(kSessionModeWord)>>bit)&1)!=before)guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{bit,before});
@@ -710,6 +808,26 @@ bool lobbyRestore(State *s,void *mem) {
     lobbyFlips.applied=false;
     fprintf(stderr,"[unc-lobby] session and game mode restored after the join ended\n");
     return true;
+}
+// The per-frame trigger, run from the client packet loop's first Sys_GetPacket call of each frame (the main loop's
+// thread, where a join command would run). It serves the pending start when the UI dispatch has seen the
+// frontend's root, or after a grace time of waiting for it, and the restore after a join has ended. While a start
+// is pending it also logs a heartbeat, so a UI dispatch that never arrives shows up as a counter that stays at zero.
+void lobbyFrame(State *s,void *mem) {
+    if(win32_mem_read32(s->gpr.rsp.dword)!=kClientPacketLoopCaller)return;
+    const bool owed=lobbyRestoreOwed();
+    if(!owed && !bo2_unc_active())return;
+    ++frameCalls;
+    const bool pending=bo2_unc_lobby_start_pending();
+    const int64_t age=trackPending(pending);
+    if(pending){
+        const bool rootSeen=uiRootSeen.load();
+        const unsigned pumps=uiPumpCalls.load(),calls=uiCalls.load();
+        if(gateAllowed(GateBeat,(calls?1u:0u)|(pumps?2u:0u)|(rootSeen?4u:0u)))
+            fprintf(stderr,"[unc-lobby] waiting to start: pending %lld ms, ui dispatch calls %u, process_events on UIRoot0 %u, frontend root seen %d, frame trigger calls %u\n",
+                (long long)age,calls,pumps,int(rootSeen),frameCalls.load());
+        if(bo2unc::lobbyStartReady(rootSeen,age))lobbyStart(s,mem,"frame");
+    } else if(owed && !bo2_unc_lobby_active())lobbyRestore(s,mem);
 }
 }
 
@@ -779,6 +897,10 @@ extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
         const char *event=(const char*)win32_guest_ptr(win32_arg(*s,1));
         const char *root=(const char*)win32_guest_ptr(win32_arg(*s,0));
         uint32_t vm=win32_arg(*s,2);
+#if !BO2_PLUTONIUM_ZOMBIES
+        ++uiCalls;
+        if(pendingHint.load() && event && root)noteUiEvent(event,root);
+#endif
         if(vm && event && root && !strcmp(event,"process_events") && !strcmp(root,"UIRoot0")){
             uint32_t env=win32_mem_read32(vm+0x3c);
             Member lui=env?tableValue(env,"LUI"):Member{false,0,0};
@@ -787,8 +909,12 @@ extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
             static unsigned observations=0;
             if(observations++<4) fprintf(stderr,"[Plutonium LAN] UI dispatch %s, tags %u/%u/%u (resolved %d)\n",root,lui.tag,roots.tag,target.tag,target.inspected);
 #if !BO2_PLUTONIUM_ZOMBIES
+            ++uiPumpCalls;
+            if(target.inspected && target.tag)uiRootSeen=true;
+            else if(pendingHint.load() && gateAllowed(GateRoot,(uint64_t(lui.tag)<<8)|(uint64_t(roots.tag)<<4)|target.tag|(target.inspected?0x1000u:0u)))
+                fprintf(stderr,"[unc-lobby] gate root (ui): LUI/roots/UIRoot0 tags %u/%u/%u, resolved %d\n",lui.tag,roots.tag,target.tag,int(target.inspected));
             // A UNC lobby join starts here, on the guest UI thread, once the frontend's root exists.
-            if(target.inspected && target.tag && bo2_unc_lobby_start_pending()) lobbyStart(s,mem);
+            if(target.inspected && target.tag && bo2_unc_lobby_start_pending()) lobbyStart(s,mem,"ui");
             // A join that has ended (failed, refused, timed out, left, cancelled): restore the flips from the start.
             if(restoreOwed && target.inspected && target.tag && !bo2_unc_lobby_active()) lobbyRestore(s,mem);
 #endif
