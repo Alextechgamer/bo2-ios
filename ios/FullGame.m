@@ -1001,6 +1001,8 @@ static void EndRunLog(void) {
                 fprintf(stderr,"[unc-session] connect queued\n");
                 [[self.view viewWithTag:0xB02C] removeFromSuperview];
                 // A direct route whose host never answers (usually one on the player's own network) falls back to the relay once.
+                if(!route.relay && !(watchDirect && relayBegin && relayReady && relayFailed))
+                    fprintf(stderr,"[unc-session] this runtime has no relay fallback: direct route only\n");
                 if(!route.relay && watchDirect && relayBegin && relayReady && relayFailed && watchDirect(route.punchAcknowledged)) {
                     self->_uncPin=relayPin;
                     [self watchUNCRelayRoute:relayBegin ready:relayReady failed:relayFailed

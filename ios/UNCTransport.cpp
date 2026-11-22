@@ -222,7 +222,9 @@ extern "C" void bo2_unc_lobby_set_deadlines(int64_t pending,int64_t join,int64_t
 extern "C" bool bo2_unc_watch_direct(bool punchAcknowledged) {
     std::lock_guard<std::mutex> guard(mutex);
     if(channel.load()<0 || lobby.active())return false;
-    return watch.arm(punchAcknowledged);
+    const bool armed=watch.arm(punchAcknowledged);
+    fprintf(stderr,"[unc-game] direct route %s\n",armed?"watched for a relay fallback":"not watched (punch acknowledged)");
+    return armed;
 }
 // Polled by the app while a direct match route is watched. >=0: the direct way failed; this is a duplicate of the
 // route's socket (the caller owns it and closes it) for the one relay request, and the transport holds all traffic
