@@ -103,7 +103,7 @@ this app does the same from the transport (`ios/UNCRelay.h`, `ios/UNCTransport.c
   restarted and no second `connect` is issued.
 - `norelay` ends the fallback with "A UNC relay slot could not be obtained for this server. Try another
   server, or ask its host to make it reachable (for example by forwarding its port)." The direct attempt keeps
-  running until the game gives up. A lobby is never joined through a relay.
+  running until the game gives up. The match fallback rejects a route that has switched to a lobby.
 - Log lines: `direct route got no reply, trying relay`, `relay route ready` (the route request),
   `relay route installed`, then `relay route answered` or `relay route got no reply either`.
 
@@ -118,8 +118,7 @@ not installed and a client cannot decline a single mode of a playlist. Every che
 a playlist is refused unless that playlist was fetched and verified. This applies to match joins as well:
 **a match on a playlist that lists k9 is also refused, until Kennel is integrated (that is intended).**
 A directory row whose state (lobby or match) disagrees with the state the route reports is refused with
-"The server changed state"; a match join on a playlist always repeats the playlist map and game type check (a match without a playlist has none to check); lobby
-joins through a relay are refused for now.
+"The server changed state"; a match join on a playlist always repeats the playlist map and game type check (a match without a playlist has none to check); a lobby can use a relay endpoint returned by the initial lookup.
 Live directory, playlist and route resolution have passed; this does not establish game compatibility.
 
 A lobby join has a defined end (`ios/UNCLobby.h`): requested, started once by the guest, joining, established
@@ -253,7 +252,7 @@ poll, timers) checks it and does nothing, so a stale step cannot act on a newer 
   `disconnect` (unverified on a device).
 - **Joined or failed.** A match join has worked when the client state reaches active; it failed when the transport's
   route (`bo2_unc_active`) closes before that (the game's own disconnect closes it), the client never started
-  connecting within 30 s, or took over 150 s to load (`JoinWatch`). The route, not the client state, is the failure
+  connecting within 30 s, or took over 150 s to load on a runtime without route status (`JoinWatch`). The route, not the client state, is the failure
   signal because the frontend may pass through states that look like the menu during a healthy join; only a runtime
   without that export falls back to "back at the menu after progress". A failed or cancelled join (including cancelling the PIN prompt and Cancel on the notice) returns to
   the server list with the reason; nothing needs an app restart. A build whose runtime has no state word falls back
@@ -291,16 +290,13 @@ waiting for its next match" notice and Cancel.
 
 - **Decision** (`rejoinVerdict` in `ios/UNCFlow.h`, unit-tested). The end of the session is the route closing. Rejoin
   only when: the client really reached the match and was in it at least 20 s; the launcher did not end it (a switch,
-  Cancel); the game's log shows no kick or timeout text; the session end came from a caller other than the game's own
-  `disconnect` command; and the transport heard the host within 4 s of the drop (`bo2_unc_last_disconnect`). Anything
-  unknown is "unsure" and does not rejoin. A kick, a leave by the player and a lost host never rejoin.
-- **Caller table (needs calibration).** Which caller address is "the game's own `disconnect`" is learned, not known:
-  the launcher records the caller of a leave it makes itself (Cancel while connecting or loading, a search retry after a
-  failed load, leaving a lobby; a normal switch from the menu issues no disconnect) and keeps it in the defaults
-  (`BO2UNCLeaveCallers`). The other side can be set without a rebuild: `BO2UNCServerDrivenCallers` in the defaults (or
-  as a launch argument) takes the addresses from the log line `[unc-game] session ended by a disconnect from 0x...` of a
-  match that really ended. Until one of the two is known every drop is "unsure", so **a first session on a fresh install
-  does not rejoin by itself**; this must be calibrated on a device.
+  Cancel); the game's log shows no kick or timeout text; the session end came from a verified match-end caller and the transport
+  heard the host within 4 s of the drop. The launcher permits up to three automatic rejoins per manual join.
+- **Caller calibration.** Set `BO2UNCServerDrivenCallers` only for addresses confirmed to identify normal match
+  ends on the current runtime. Compare the disconnect log for match end, kick and pause-menu leave before enabling
+  an address. A caller shared with another kind of disconnect cannot identify a match end. Unknown callers and
+  known leave callers suppress rejoin. A switch that observes the game's disconnect records its caller in
+  `BO2UNCLeaveCallers`. Missing session log text also suppresses rejoin.
 - **Wait.** After at least 10 s (the host needs time to return to its lobby), the public HTTPS list is read every 5 s for
   up to 60 s (never UDP joins: each PIN join counts at the indexer). The one attempt is made when the server is listed
   in a match (or a lobby, if lobby joining is enabled), not full and passing every gate. A server that vanishes, stays

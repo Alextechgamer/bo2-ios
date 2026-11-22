@@ -69,7 +69,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
                  sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","UNCSession.mm","UNCProtocol.cpp","GameFileImport.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
-                 dependencies=[{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
+                 dependencies=[{"sdk":"Security.framework"},{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"}],settings={"base":settings})})
     out.parent.mkdir(parents=True,exist_ok=True)
     work.mkdir(parents=True,exist_ok=True)

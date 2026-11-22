@@ -601,6 +601,7 @@ extern "C" void *bo2_pluto_disconnect(State *s,uint32_t pc,void *mem){
     // Let retail send its final disconnect packets and finish guest cleanup.
     // The initial CL_Connect_f reset is distinguished inside the transport.
     void *result=pluto_original_disconnect(s,pc,mem);
+    if(!localClient && !connectReset)directFeedKnown=false;
     bo2_unc_disconnected(localClient,connectReset,caller);
     return result;
 }
@@ -816,7 +817,10 @@ bool lobbyRestore(State *s,void *mem) {
 void lobbyFrame(State *s,void *mem) {
     if(win32_mem_read32(s->gpr.rsp.dword)!=kClientPacketLoopCaller)return;
     const bool owed=lobbyRestoreOwed();
-    if(!owed && !bo2_unc_active())return;
+    if(!owed && !bo2_unc_active()){
+        if(pendingHint.load())trackPending(false);
+        return;
+    }
     ++frameCalls;
     const bool pending=bo2_unc_lobby_start_pending();
     const int64_t age=trackPending(pending);

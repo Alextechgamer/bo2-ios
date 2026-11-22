@@ -21,7 +21,8 @@ int main(){
             JoinWatch healthy;healthy.begin(0);
             const ClientPhase path[]={ClientPhase::Menu,ClientPhase::Connecting,ClientPhase::Menu,ClientPhase::Connecting,ClientPhase::Menu};
             int64_t t=0;for(ClientPhase ph:path){t+=1000;assert(healthy.tick(ph,t,RouteState::Open)==JoinOutcome::Waiting);}
-            assert(healthy.tick(ClientPhase::Active,t+1000,RouteState::Open)==JoinOutcome::Established);
+            assert(healthy.tick(ClientPhase::Connecting,200000,RouteState::Open)==JoinOutcome::Waiting);
+            assert(healthy.tick(ClientPhase::Active,201000,RouteState::Open)==JoinOutcome::Established);
             JoinWatch dead;dead.begin(0);
             assert(dead.tick(ClientPhase::Connecting,500,RouteState::Open)==JoinOutcome::Waiting);
             assert(dead.tick(ClientPhase::Menu,3000,RouteState::Closed)==JoinOutcome::Failed && !dead.reason().empty());
@@ -74,12 +75,12 @@ int main(){
         auto ended=routed.tick(ClientPhase::Active,90000,RouteState::Closed);
         assert(ended && *ended==90000 && !routed.watching());
     }
-    // Caller classification: unknown until the console leave has been learned, then everything else is the game's own.
+    // Caller classification: unknown until the console leave has been learned, other callers still need explicit identification.
     {
         CallerTable t;
         assert(classifyCaller(t,0x1234)==DropOrigin::Unknown && classifyCaller(t,0)==DropOrigin::Unknown);
         t.consoleLeave.insert(0x1234);
-        assert(classifyCaller(t,0x1234)==DropOrigin::ConsoleLeave && classifyCaller(t,0x5678)==DropOrigin::Other && classifyCaller(t,0)==DropOrigin::Unknown);
+        assert(classifyCaller(t,0x1234)==DropOrigin::ConsoleLeave && classifyCaller(t,0x5678)==DropOrigin::Unknown && classifyCaller(t,0)==DropOrigin::Unknown);
         CallerTable fixed;fixed.serverDriven.insert(0x9abc);
         assert(classifyCaller(fixed,0x9abc)==DropOrigin::Other && classifyCaller(fixed,0x1)==DropOrigin::Unknown);
     }

@@ -30,6 +30,7 @@ typedef NS_ENUM(NSInteger,BO2UNCErrorCode) {
     BO2UNCErrorPINRequired=4,
     BO2UNCErrorPINWrong=5,
     BO2UNCErrorPINLocked=6,
+    BO2UNCErrorRateLimited=7,
 };
 
 // A cancelled request never calls its completion. Main-thread start/cancel API.

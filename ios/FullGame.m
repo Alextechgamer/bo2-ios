@@ -277,20 +277,18 @@ static void EndRunLog(void) {
 
 static int64_t NowMs(void) { return (int64_t)(CACurrentMediaTime()*1000.0); }
 // The run log's size, and its text from a mark on: the game prints the reason it dropped a session there, and nowhere the
-// launcher can read otherwise. Only a log that is being written now is read (a stale one belongs to an earlier run).
+// launcher can read otherwise. The caller bounds the read to the current match.
 static unsigned long long RunLogSize(void) {
     NSDictionary *attributes=[NSFileManager.defaultManager attributesOfItemAtPath:RunFile(@"last-run.log").path error:nil];
     return attributes?attributes.fileSize:0;
 }
 static NSString *RunLogSince(unsigned long long mark) {
     NSURL *log=RunFile(@"last-run.log");
-    NSDate *modified=nil;[log getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
-    if(!modified || -[modified timeIntervalSinceNow]>10)return nil;
     NSFileHandle *file=[NSFileHandle fileHandleForReadingFromURL:log error:nil];
     if(!file)return nil;
-    if(![file seekToOffset:mark error:nil]){[file closeFile];return nil;}
+    if(![file seekToOffset:mark error:nil]){[file closeAndReturnError:nil];return nil;}
     NSData *data=[file readDataUpToLength:16384 error:nil];
-    [file closeFile];
+    [file closeAndReturnError:nil];
     return data.length?[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding]:nil;
 }
 
@@ -331,6 +329,8 @@ static NSString *RunLogSince(unsigned long long mark) {
     BO2UNCLeaveWatch *_leaveWatch;
     BO2UNCMatchWatch *_matchWatch;
     uint32_t _leaveSeq,_dropSeq;      // the transport's session-end counter: before the leave, and last read
+    NSUInteger _automaticRejoins;
+    int64_t _frontendReadyAt;
     BOOL _deliberateLeave;            // the launcher ended the session itself (a leave or a cancel)
     NSMutableSet<NSNumber *> *_leaveCallers;   // caller addresses of the game's own `disconnect` (learned, see UNCFlow.h)
     // Find Match
@@ -725,7 +725,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 // Leave whatever the game is doing (a match, a load, a stale join), reach the menu, then run the join chosen above.
 - (void)beginUNCSwitch {
     const NSUInteger generation=++_joinGeneration;
-    _uncBusy=YES;
+    _uncBusy=YES;_deliberateLeave=NO;
     [_joinWatch cancel];[_matchWatch stop];[_uncSession cancel];_uncSession=nil;_joinPin=nil;
     [self showUNCNotice:[self uncJoinNotice] cancellable:YES];
     const BO2UNCPhase phase=[self uncPhase];
@@ -736,7 +736,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         // the player is sitting in is at the menu too: it is left with the same disconnect (unverified on a device).
         if(_inLobby) {
             void (*leave)(const char *)=[self gameFunction:"bo2_cmd_queue"];
-            if(leave){_deliberateLeave=YES;leave("disconnect");fprintf(stderr,"[unc-flow] leaving the lobby\n");}
+            if(leave){leave("disconnect");fprintf(stderr,"[unc-flow] leaving the lobby\n");}
             _inLobby=NO;
             [self settleThenJoin:generation after:4.0];
             return;
@@ -760,8 +760,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     if(generation!=_joinGeneration || _gameEnded)return;
     switch([_leaveWatch tickPhase:[self uncPhase] at:NowMs() routeOpen:[self uncRouteOpen]]) {
     case 1: {   // back at the menu
-        // The caller of this disconnect is the game's own `disconnect` command: remember it, so a later drop from any other
-        // caller is known not to be a leave typed or tapped by the player.
+        // Record the observed caller as a veto for subsequent automatic rejoins.
         uint32_t seq=0,caller=0;bool (*last)(uint32_t *,uint32_t *,bool *,int32_t *)=[self gameFunction:"bo2_unc_last_disconnect"];
         if(last && last(&seq,&caller,NULL,NULL) && seq!=_leaveSeq && caller)[self learnLeaveCaller:caller];
         _dropSeq=seq?seq:_dropSeq;
@@ -791,6 +790,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 }
 - (void)settleThenJoin:(NSUInteger)generation after:(NSTimeInterval)seconds {
     __weak typeof(self) weakSelf=self;
+    seconds=MAX(seconds,(_frontendReadyAt-NowMs())/1000.0);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(seconds*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
         typeof(self) self=weakSelf;
         if(!self || self->_gameEnded || generation!=self->_joinGeneration)return;
@@ -800,17 +800,19 @@ static NSString *RunLogSince(unsigned long long mark) {
 // Tears down what a join left running, without ending the game: the join's own work, then the connection (a disconnect
 // when the client is not at its menu) and the transport's route.
 - (void)teardownUNCConnection {
+    const NSUInteger generation=_joinGeneration;
+    _deliberateLeave=NO;
     [_joinWatch cancel];[_matchWatch stop];[_uncSession cancel];_uncSession=nil;_uncPin=nil;_joinPin=nil;_inLobby=NO;
     void (*queue)(const char *)=[self gameFunction:"bo2_cmd_queue"];
     if(queue && _game && ![self uncAtMenu]) {
         // The game's own disconnect ends the session and closes the route: its caller is recorded (that is how the
         // launcher learns which caller is the game's own leave) and the host gets the final packets. Closing the route
         // here as well would hide the disconnect from the transport, so the stop is only a fallback a few seconds later.
-        _deliberateLeave=YES;queue("disconnect");
+        queue("disconnect");
         __weak typeof(self) weakSelf=self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             typeof(self) self=weakSelf;
-            if(!self || self->_uncBusy || self->_matchWatch.watching)return;
+            if(!self || self->_gameEnded || generation!=self->_joinGeneration || self->_uncBusy || self->_matchWatch.watching)return;
             void (*stop)(void)=[self gameFunction:"bo2_unc_stop"];
             if(stop)stop();
         });
@@ -829,7 +831,6 @@ static NSString *RunLogSince(unsigned long long mark) {
 }
 // A join, search or rejoin is over without a match: the notice goes and the player is back at the server list with the reason.
 - (void)finishUNCAttempt:(NSString *)message {
-    ++_joinGeneration;
     _uncBusy=NO;_rejoining=NO;
     [self clearUNCNotice];
     if(_gameEnded)return;
@@ -849,6 +850,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     // The saved run log is the only record on a phone, so the reason goes there too.
     fprintf(stderr,"[unc-session] connection did not start: %s\n",message.UTF8String?:"");
     if(_gameEnded){[self clearUNCNotice];return;}
+    ++_joinGeneration;
     [self teardownUNCConnection];
     _stayPin=nil;
     if(_quickActive){[self quickJoinTryNext:message];return;}
@@ -858,6 +860,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 - (void)uncJoined {
     fprintf(stderr,"[unc-flow] joined\n");
     [self clearUNCNotice];
+    if(!_rejoining)_automaticRejoins=0;
     _uncBusy=NO;_quickActive=NO;_quickRows=nil;_rejoining=NO;_deliberateLeave=NO;
     _stayID=nil;_stayPin=nil;_inLobby=_uncLobby;
     if(!_uncLobby) {
@@ -887,7 +890,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     if(fresh)_dropSeq=seq;
     const BOOL deliberate=_deliberateLeave;
     // The game prints why it drops a session to its log; give that a moment to be written, then read the end of it.
-    const unsigned long long size=RunLogSize(),mark=size>4096?size-4096:0;
+    const unsigned long long size=RunLogSize(),mark=MAX(_logMark,size>4096?size-4096:0);
     const NSUInteger generation=_joinGeneration;__weak typeof(self) weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
         typeof(self) self=weakSelf;
@@ -900,9 +903,11 @@ static NSString *RunLogSince(unsigned long long mark) {
             const unsigned long value=[item isKindOfClass:NSString.class]?strtoul([(NSString *)item UTF8String],NULL,0):[item unsignedLongValue];
             if(value)[serverDriven addObject:@(value)];
         }
-        const BOOL again=BO2UNCShouldRejoin(deliberate,YES,activeMs,reason,fresh?caller:0,self->_leaveCallers,serverDriven,fresh&&heard,fresh?quiet:-1,&why);
+        const BOOL eligible=BO2UNCShouldRejoin(deliberate,YES,activeMs,reason,fresh?caller:0,self->_leaveCallers,serverDriven,fresh&&heard,fresh?quiet:-1,&why);
+        const BOOL again=eligible && reason.length && self->_automaticRejoins<3;
         fprintf(stderr,"[unc-flow] the match lasted %lld s and the session ended: %s, %s\n",activeMs/1000,why.UTF8String?:"",again?"rejoining":"not rejoining");
         if(!again){[self clearStay];return;}
+        ++self->_automaticRejoins;
         self->_rejoinPlan=[[BO2UNCRejoinPlan alloc] initAt:NowMs()];
         self->_stayNotice=YES;
         [self showUNCNotice:[NSString stringWithFormat:@"Rejoining %@... waiting for its next match.",stayName] cancellable:YES];
@@ -927,7 +932,9 @@ static NSString *RunLogSince(unsigned long long mark) {
             NSString *hard=nil;
             if(found){
                 NSString *files=nil;NSURL *url=[self uncGameFiles:&files];
-                hard=url?[self uncRefusalForRow:found files:url]:files;
+                if([found[@"state"] isEqual:@"lobby"] && ![self uncLobbiesEnabled])
+                    hard=BO2UNCJoinUnavailableReason(found);
+                else hard=url?[self uncRefusalForRow:found files:url]:files;
                 if([hard hasPrefix:@"This server is full"])hard=nil;   // a full server is waited for, not given up on
             }
             step=[plan stepForRow:found lobbiesAllowed:[self uncLobbiesEnabled] hardRefusal:hard at:now];
@@ -964,11 +971,6 @@ static NSString *RunLogSince(unsigned long long mark) {
     } else if(_matchWatch.watching) {
         const int64_t lasted=[_matchWatch tickPhase:phase at:now routeOpen:route];
         if(lasted>=0)[self matchDropped:lasted];
-    }
-    // A leave the launcher made itself (its own `disconnect`) teaches which caller address is the game's own leave.
-    if(_deliberateLeave) {
-        uint32_t seq=0,caller=0;bool (*last)(uint32_t *,uint32_t *,bool *,int32_t *)=[self gameFunction:"bo2_unc_last_disconnect"];
-        if(last && last(&seq,&caller,NULL,NULL) && seq!=_dropSeq){_dropSeq=seq;if(caller)[self learnLeaveCaller:caller];}
     }
     if(_rejoinPlan && !_rejoinPlan.over && [_rejoinPlan dueAt:now])[self pollRejoinList];
     [self updateServersChip];
@@ -1021,7 +1023,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 // request leaves, and is never logged. Every step belongs to its join's generation.
 - (void)watchUNCRelayRoute:(int (*)(void))begin ready:(bool (*)(const char *,uint16_t))ready failed:(void (*)(void))failed
                        map:(NSString *)map checksum:(NSString *)checksum generation:(NSUInteger)generation {
-    if(_gameEnded || generation!=_joinGeneration){_uncPin=nil;return;}
+    if(_gameEnded || generation!=_joinGeneration)return;
     int descriptor=begin();
     if(descriptor==-2){_uncPin=nil;return;}   // the host answered directly, the fallback was taken, or the join ended
     if(descriptor<0) {
@@ -1046,6 +1048,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         else if(![route.serverInfo[@"mapname"] isEqual:map] || ![route.serverInfo[@"netfieldchk"] isEqual:checksum])
             problem=@"The server changed while the relay was being requested. Refresh the list and retry.";
         if(problem){
+            if(failure.code==BO2UNCErrorRateLimited){self->_quickActive=NO;self->_quickRows=nil;}
             failed();   // the direct route carries on alone; nothing is tried again
             fprintf(stderr,"[unc-session] relay fallback did not work\n");
             [self uncConnectionFailed:[NSString stringWithFormat:@"The direct route did not answer, and the relay could not be used. %@",problem]];
@@ -1100,6 +1103,7 @@ static NSString *RunLogSince(unsigned long long mark) {
             // A wrong PIN, or a server that turned out to be private, may be asked again; the player decides. A search
             // never stops to ask (it moves on to the next server). A PIN lock-out, or a PIN refused as missing after one
             // was sent, is final.
+            if(failure.code==BO2UNCErrorRateLimited){self->_quickActive=NO;self->_quickRows=nil;}
             const BOOL ask=!self->_quickActive && (failure.code==BO2UNCErrorPINWrong || (failure.code==BO2UNCErrorPINRequired && !sentPIN));
             if(ask) {
                 [self askUNCPin:failure.localizedDescription submit:^(NSString *entered){if(attempt)attempt(entered);}
@@ -1120,9 +1124,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         NSString *checksum=route.serverInfo[@"netfieldchk"];
         if(route.lobby) {
             // The host is in its lobby: join its party (the guest runs the prober), no map notification.
-            if(!joinLobby || !lobbyPoll){[self uncConnectionFailed:@"This runtime cannot join a UNC lobby yet."];return;}
-            // Lobby joins through a relay have not been tried: refuse them for now.
-            if(route.relay){[self uncConnectionFailed:@"Joining a UNC lobby through a relay is not supported yet."];return;}
+            if(![self uncLobbiesEnabled] || !joinLobby || !lobbyPoll){[self uncConnectionFailed:@"This runtime cannot join a UNC lobby yet."];return;}
             if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
                !compat(checksum.intValue) || !joinLobby(route.socketFD,route.host.UTF8String,route.port)) {
                 [self uncConnectionFailed:@"This server's connection format is not supported."];return;
@@ -1472,14 +1474,15 @@ static NSString *RunLogSince(unsigned long long mark) {
         // takes about 11 seconds to load after the key press. A public match can end while this
         // waits, so the connect is queued early and runs when the menu has loaded. The key press
         // belongs to this first start only: later joins run with the game already at its menu.
-        NSTimeInterval delay=UNCConnectDelay();
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(4,delay-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        NSTimeInterval delay=MAX(15.0,UNCConnectDelay());
+        _frontendReadyAt=NowMs()+(int64_t)(delay*1000);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(4,UNCConnectDelay()-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             if(!self->_started || self->_gameEnded)return;
             post(0x100,13,1);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{post(0x101,13,0xc0000001);});
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            if(!self->_started || self->_gameEnded || generation!=self->_joinGeneration){self->_uncPin=nil;return;}
+            if(!self->_started || self->_gameEnded || generation!=self->_joinGeneration)return;
             [self runUNCJoin:generation];
         });
     }
@@ -1522,7 +1525,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     if (_uncServerID) {
         // The game has to reach its menu before it can connect, and nothing else on screen says so.
         [self showUNCNotice:[NSString stringWithFormat:@"%@ The game loads first, then connects in about %.0f seconds. Wait at the menu.",
-            [self uncJoinNotice],UNCConnectDelay()] cancellable:YES];
+            [self uncJoinNotice],MAX(15.0,UNCConnectDelay())] cancellable:YES];
         [self installServersChip];
         _lastState=0xFFFFFFFEu;_lastRoute=-2;
         _leaveCallers=[NSMutableSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"BO2UNCLeaveCallers"]?:@[]];
@@ -1537,7 +1540,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_gameEnded=YES;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
+            self->_gameEnded=YES;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
             ++self->_joinGeneration;[self->_monitor invalidate];self->_monitor=nil;
             [self clearStay];self->_uncRun=NO;self->_uncBusy=NO;self->_quickActive=NO;[self->_serversChip removeFromSuperview];[self clearUNCNotice];
             [self finishSteamLaunch];

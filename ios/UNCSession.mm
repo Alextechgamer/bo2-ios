@@ -119,7 +119,8 @@ NSString *BO2UNCInstallID(void) {
                     failure=[NSString stringWithUTF8String:bo2unc::refusalMessage(*refused,joinPin).c_str()];
                     failureCode=refused->pin==bo2unc::PinRefusal::Required?NSInteger(BO2UNCErrorPINRequired):
                         refused->pin==bo2unc::PinRefusal::Wrong?NSInteger(BO2UNCErrorPINWrong):
-                        refused->pin==bo2unc::PinRefusal::Locked?NSInteger(BO2UNCErrorPINLocked):NSInteger(2);
+                        refused->pin==bo2unc::PinRefusal::Locked?NSInteger(BO2UNCErrorPINLocked):
+                        refused->code=="rate"?NSInteger(BO2UNCErrorRateLimited):NSInteger(2);
                     // Only the code goes to the log, never a PIN. Nothing is resent after a refusal.
                     static const std::set<std::string> known{"locked","badpin","pinlock","noserver","rate","norelay"};
                     UNCLog(@"[unc-session] indexer refused the request: %s",known.count(refused->code)?refused->code.c_str():"other");

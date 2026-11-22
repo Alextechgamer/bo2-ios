@@ -47,7 +47,7 @@ public:
         if(route==RouteState::Closed)return fail("The server closed the connection before the match started.");
         if(route==RouteState::Unknown && phase==ClientPhase::Menu && progress_)return fail("The server closed the connection before the match started.");
         if(!progress_ && now-begun_>=noProgressMs)return fail("The game did not start connecting. Check that it is at its main menu and try again.");
-        if(progress_ && now-progressAt_>=loadingMs)return fail("Loading the match took too long.");
+        if(route==RouteState::Unknown && progress_ && now-progressAt_>=loadingMs)return fail("Loading the match took too long.");
         return JoinOutcome::Waiting;
     }
     const std::string &reason() const {return reason_;}
@@ -99,8 +99,7 @@ private:
 
 // ---- staying with the same server ---------------------------------------------------------------------------------
 // Who called the game's disconnect, as far as the caller address says. The launcher learns the address the game's
-// own `disconnect` command comes from (its own deliberate leave); a drop from a different address is then taken as
-// server- or error-driven. Until one is known the answer is Unknown, and Unknown never rejoins.
+// own disconnect command comes from. Only an explicitly identified match-end caller can trigger a rejoin.
 enum class DropOrigin {Unknown,ConsoleLeave,Other};
 struct CallerTable {
     std::set<uint32_t> consoleLeave;   // callers known to be a `disconnect` command (learned from a deliberate leave)
@@ -110,7 +109,7 @@ inline DropOrigin classifyCaller(const CallerTable &table,uint32_t caller) {
     if(caller==0)return DropOrigin::Unknown;
     if(table.consoleLeave.count(caller))return DropOrigin::ConsoleLeave;
     if(table.serverDriven.count(caller))return DropOrigin::Other;
-    return table.consoleLeave.empty()?DropOrigin::Unknown:DropOrigin::Other;
+    return DropOrigin::Unknown;
 }
 // Reason text the game prints (the saved log) that says a kick or a timeout. Matched case-insensitively on substrings.
 enum class DropReason {None,Kicked,TimedOut};

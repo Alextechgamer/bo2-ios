@@ -107,7 +107,7 @@
 }
 - (void)nameThenFind:(NSDictionary *)mode {
     void (^start)(NSString *)=^(NSString *name){
-        NSArray *rows=[_servers copy];
+        NSArray *rows=[self->_servers copy];
         void (^find)(NSDictionary *,NSArray *,NSString *)=self.findMatch;
         [self dismissViewControllerAnimated:YES completion:^{if(find)find(mode,rows,name);}];
     };
