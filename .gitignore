@@ -47,6 +47,7 @@
 !/ios/UNCProtocol.h
 !/ios/UNCJoin.h
 !/ios/UNCLobby.h
+!/ios/UNCRelay.h
 !/ios/UNCProtocol.cpp
 !/ios/UNCSession.h
 !/ios/UNCSession.mm
@@ -56,6 +57,8 @@
 !/ios/tests/UNCTransportTests.cpp
 !/ios/tests/UNCTransportLobbyTests.cpp
 !/ios/tests/UNCLobbyTests.cpp
+!/ios/tests/UNCRelayTests.cpp
+!/ios/tests/UNCTransportRelayTests.cpp
 !/ios/tests/UNCSessionTimeoutTests.mm
 !/ios/tests/unc-transport-stub/
 !/ios/tests/unc-transport-stub/win32_shim.h

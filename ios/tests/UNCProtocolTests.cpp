@@ -1,5 +1,6 @@
 #include "UNCProtocol.h"
 #include "UNCJoin.h"
+#include <algorithm>
 #include <cstring>
 #include <vector>
 #include <cassert>
@@ -10,6 +11,32 @@ int main(){
     assert(!listRequest("bad\ncookie","mp","own-id"));
     assert(joinRequest("cookie","ABC123",false,"own-id")=="T6IX1 join cookie ABC123 direct own-id");
     assert(joinRequest("cookie","ABC123",true,"own-id","1234")=="T6IX1 join cookie ABC123 relay own-id 1234");
+    assert(joinRequest("cookie","ABC123",true,"own-id")=="T6IX1 join cookie ABC123 relay own-id");
+    assert(!joinRequest("cookie","ABC123",true,"own-id","12a4") && !joinRequest("cookie","ABC123",true,"own-id","123"));
+    // The relay fallback: joinok ... relay with address 0 is the indexer's address (and keeps its port), an explicit
+    // address is its own endpoint; a direct joinok, a lobby, or a special-purpose address is no answer to a relay request.
+    {
+        auto zero=route(*decode("T6IX1 joinok ABC123 0 21500 match relay\n\\mm\\ffa\\mmrev\\f7ca7aef944f6a18"),"ABC123","192.0.2.1");
+        assert(zero && zero->relay && !zero->lobby && zero->ip=="192.0.2.1" && zero->port==21500 && relayAnswer(*zero));
+        auto explicitRelay=route(*decode("T6IX1 joinok ABC123 198.51.100.7 20801 match relay"),"ABC123","192.0.2.1");
+        assert(explicitRelay && explicitRelay->relay && explicitRelay->ip=="198.51.100.7" && explicitRelay->port==20801 && relayAnswer(*explicitRelay));
+        auto direct=route(*decode("T6IX1 joinok ABC123 0 28960 match direct"),"ABC123","192.0.2.1");
+        assert(direct && !relayAnswer(*direct));
+        auto lobbyRelay=route(*decode("T6IX1 joinok ABC123 0 28960 lobby relay"),"ABC123","192.0.2.1");
+        assert(lobbyRelay && !relayAnswer(*lobbyRelay));
+        for(const char *bad:{"127.0.0.1","224.0.0.1","255.255.255.255","240.1.2.3"}) {
+            auto odd=route(*decode(std::string("T6IX1 joinok ABC123 ")+bad+" 20801 match relay"),"ABC123","192.0.2.1");
+            assert(odd && !relayAnswer(*odd));
+        }
+        assert(!route(*decode("T6IX1 joinok ABC123 198.51.100.7 0 match relay"),"ABC123","192.0.2.1"));
+        // norelay: a refusal that ends the request; the message names the cause and the way out, with no number.
+        auto none=refusal("T6IX1 err norelay no relay slot available");
+        assert(none && none->code=="norelay" && none->pin==PinRefusal::None);
+        const std::string text=refusalMessage(*none,"1234");
+        assert(text.find("relay slot could not be obtained")!=std::string::npos && text.find("another server")!=std::string::npos &&
+               text.find("reachable")!=std::string::npos);
+        assert(std::none_of(text.begin(),text.end(),[](unsigned char c){return c>='0' && c<='9';}));
+    }
     assert(!joinRequest("cookie","too-long-id",false,"own-id"));
     // PINs: exactly four ASCII digits, in the request after the uid, or no PIN word at all.
     assert(pinValid("0000") && pinValid("1234") && pinValid("9876"));

@@ -96,6 +96,12 @@ std::optional<std::string> routeRefusal(const std::string &rowState,const Route 
     if(route.lobby && route.relay)return std::string("Joining a lobby through a relay is not supported yet.");
     return {};
 }
+bool relayAnswer(const Route &route) {
+    in_addr address{};
+    if(!route.relay || route.lobby || !route.port || inet_pton(AF_INET,route.ip.c_str(),&address)!=1)return false;
+    const uint32_t ip=ntohl(address.s_addr);
+    return (ip>>24)!=0 && (ip>>24)!=127 && (ip>>24)<224;
+}
 std::optional<Packet> decode(const std::string &bytes) {
     if(bytes.size()<7 || bytes.size()>1400 || bytes.compare(0,6,"T6IX1 ") ||
        std::any_of(bytes.begin(),bytes.end(),[](unsigned char c){return c<32 && c!='\n';}))return {};
@@ -181,7 +187,7 @@ std::string refusalMessage(const Refusal &refusal,const std::string &sentPin) {
     if(refusal.code=="pinlock")return "Too many wrong PIN attempts for this server, so it is not accepting joins from you for now. Wait, then try again with the right PIN."+detail;
     if(refusal.code=="noserver")return "That server is no longer listed. Refresh the list and pick another.";
     if(refusal.code=="rate")return "UNC is limiting join requests. Wait a few seconds, then try again.";
-    if(refusal.code=="norelay")return "No UNC relay slot is free right now. Try again later.";
+    if(refusal.code=="norelay")return "A UNC relay slot could not be obtained for this server. Try another server, or ask its host to make it reachable (for example by forwarding its port).";
     return "UNC refused the route request. The server may be full, unavailable or require a different client."+detail;
 }
 }

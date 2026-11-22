@@ -4,6 +4,7 @@
 #include "win32_shim.h"
 #include "UNCJoin.h"
 #include "UNCLobby.h"
+#include "UNCRelay.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -21,7 +22,13 @@ extern "C" void *pluto_original_receive(State*,uint32_t,void*);
 extern "C" bool bo2_pluto_active();
 namespace {
 std::atomic<int> channel{-1};
+// endpoint is the host as the game addresses it (the logical peer: send matching, peer queries, the address the game
+// is shown). wire is where datagrams really go and where replies must come from: the same, until the one relay
+// fallback redirects it (UNCRelay.h). The game is never told about the relay, so its connection carries on unchanged.
 sockaddr_in endpoint{};
+sockaddr_in wire{};
+// Match joins only: watches the direct route and hands out the single relay fallback.
+bo2unc::DirectWatch watch;
 std::array<uint8_t,20> guestPeer{};
 bool haveGuestPeer=false;
 std::mutex mutex;
@@ -42,7 +49,7 @@ int64_t nowMs(){
 void stopLocked() {
     int fd=channel.exchange(-1);
     if(fd>=0)close(fd);
-    endpoint={};guestPeer.fill(0);haveGuestPeer=false;
+    endpoint={};wire={};watch.reset();guestPeer.fill(0);haveGuestPeer=false;
     if(lobby.cancel())fprintf(stderr,"[unc-game] lobby join cancelled\n");
     lobbyLive=false;
     mapNotification.clear();pendingMap=false;mapRoute=4;
@@ -54,8 +61,13 @@ void lobbyEndedLocked(const char *why) {
     fprintf(stderr,"[unc-game] lobby join ended: %s\n",why);
     stopLocked();
 }
+void noteRelayEvent(bo2unc::RelayEvent event) {
+    if(event==bo2unc::RelayEvent::RelayAnswered)fprintf(stderr,"[unc-game] relay route answered: the host replied through the relay\n");
+    else if(event==bo2unc::RelayEvent::RelayQuiet)fprintf(stderr,"[unc-game] relay route got no reply either\n");
+}
 void tickLocked() {
     if(lobby.tick(nowMs()))lobbyEndedLocked("deadline passed");
+    noteRelayEvent(watch.tick(nowMs()));
 }
 void result(State &s,uint32_t value){s.gpr.rax.dword=value;win32_cdecl_ret(s);}
 // Retail Sys_Checksum: big-endian pairs, but an odd final byte is unshifted.
@@ -144,7 +156,7 @@ bool startLocked(int socketFD,const char *ip,uint16_t port) {
     if(getsockopt(socketFD,SOL_SOCKET,SO_TYPE,&type,&size) || type!=SOCK_DGRAM)return false;
     int fd=dup(socketFD);if(fd<0)return false;
     if(fcntl(fd,F_SETFL,fcntl(fd,F_GETFL,0)|O_NONBLOCK)<0){close(fd);return false;}
-    endpoint=address;haveGuestPeer=false;pendingMap=false;channel.store(fd);
+    endpoint=address;wire=address;watch.reset();haveGuestPeer=false;pendingMap=false;channel.store(fd);
     fprintf(stderr,"[unc-game] UDP route installed\n");return true;
 }
 }
@@ -205,6 +217,59 @@ extern "C" void bo2_unc_lobby_set_deadlines(int64_t pending,int64_t join,int64_t
     if(join)lobby.joinMs=join;
     if(silence)lobby.silenceMs=silence;
 }
+// Match joins only: watch the direct route just installed by bo2_unc_start. punchAcknowledged is the host's answer to
+// our NAT punch; an acknowledged punch is not watched. False when there is nothing to watch.
+extern "C" bool bo2_unc_watch_direct(bool punchAcknowledged) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(channel.load()<0 || lobby.active())return false;
+    return watch.arm(punchAcknowledged);
+}
+// Polled by the app while a direct match route is watched. >=0: the direct way failed; this is a duplicate of the
+// route's socket (the caller owns it and closes it) for the one relay request, and the transport holds all traffic
+// until bo2_unc_relay_ready / bo2_unc_relay_failed. -1: keep waiting. -2: the watch is over (the host answered, the
+// fallback was already taken, the join ended): stop polling. The claim is made once per join.
+extern "C" int bo2_unc_relay_begin() {
+    std::lock_guard<std::mutex> guard(mutex);
+    tickLocked();
+    if(channel.load()<0)return -2;
+    switch(watch.phase()) {
+    case bo2unc::RelayPhase::Watching:
+        if(!watch.failed(nowMs()))return -1;
+        {
+            watch.claim(nowMs());
+            int fd=dup(channel.load());
+            if(fd<0){watch.relayFailed();return -2;}
+            fprintf(stderr,"[unc-game] direct route got no reply, trying relay\n");
+            return fd;
+        }
+    case bo2unc::RelayPhase::Claimed:return -1;
+    default:return -2;
+    }
+}
+// The relay request was answered: from now on datagrams go to (and replies are accepted only from) this endpoint,
+// on the same socket. Only valid for a claimed fallback; an invalid endpoint or a closed route gives the fallback up.
+extern "C" bool bo2_unc_relay_ready(const char *ip,uint16_t port) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(channel.load()<0 || !watch.held())return false;
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_len=sizeof(address);address.sin_port=htons(port);
+    if(!ip || !port || inet_pton(AF_INET,ip,&address.sin_addr)!=1 || !address.sin_addr.s_addr){
+        watch.relayFailed();fprintf(stderr,"[unc-game] relay route refused: bad endpoint\n");return false;
+    }
+    wire=address;watch.relayReady(nowMs());
+    fprintf(stderr,"[unc-game] relay route installed on the same socket; waiting for the host\n");return true;
+}
+// The relay request failed: release the socket; the direct route carries on alone and there is no second try.
+extern "C" void bo2_unc_relay_failed() {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(watch.relayFailed())fprintf(stderr,"[unc-game] relay fallback failed; staying on the direct route\n");
+}
+// Test hook: shorter time bounds (milliseconds, 0 keeps a value) and probe count (0 keeps the value) for the watch.
+extern "C" void bo2_unc_relay_set_timing(int64_t quiet,unsigned minSends,int64_t relayQuiet) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(quiet)watch.quietMs=quiet;
+    if(minSends)watch.minSends=minSends;
+    if(relayQuiet)watch.relayQuietMs=relayQuiet;
+}
 // The route's endpoint: ip as the guest holds it (network order bytes), port in host order.
 extern "C" bool bo2_unc_peer(uint32_t *ip,uint16_t *port) {
     std::lock_guard<std::mutex> guard(mutex);
@@ -234,6 +299,9 @@ extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
         guard.unlock();
         return pluto_original_send(s,pc,mem);
     }
+    // The relay fallback is being resolved on this socket: nothing goes out meanwhile. The game cannot tell this
+    // from a lost datagram, and its own retries carry on over the relay afterwards.
+    if(watch.held()){result(*s,1);return mem;}
     uint32_t count=win32_arg(*s,1),pointer=win32_arg(*s,2);
     // A resolved match route is a server endpoint (NS_SERVER=4). The retail
     // direct-connect command leaves localNetID=0 until the first response.
@@ -287,13 +355,15 @@ extern "C" void *bo2_unc_send(State *s,uint32_t pc,void *mem) {
     }
     uint16_t check=checksum(bytes.data()+3,count);
     bytes[count+3]=uint8_t(check);bytes[count+4]=uint8_t(check>>8);
-    ssize_t sent=sendto(channel.load(),bytes.data(),count+5,0,(sockaddr*)&endpoint,sizeof(endpoint));
+    if(count>=16 && !memcmp(bytes.data()+3,"\xff\xff\xff\xff" "getchallenge",16))watch.probeSent(nowMs());
+    ssize_t sent=sendto(channel.load(),bytes.data(),count+5,0,(sockaddr*)&wire,sizeof(wire));
     logPacket("send",bytes.data()+3,count);result(*s,sent==count+5);return mem;
 }
 extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
     std::unique_lock<std::mutex> guard(mutex);
     tickLocked();
-    if(channel.load()<0){guard.unlock();return pluto_original_receive(s,pc,mem);}
+    // Held for the relay fallback: this socket belongs to the resolver until the relay is installed or given up.
+    if(channel.load()<0 || watch.held()){guard.unlock();return pluto_original_receive(s,pc,mem);}
     std::array<uint8_t,65536> bytes;sockaddr_in sender{};
     for(int attempt=0;haveGuestPeer && attempt<8;++attempt) {
         socklen_t size=sizeof(sender);
@@ -308,13 +378,15 @@ extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
             uint16_t check=checksum(bytes.data()+3,mapNotification.size());
             count=ssize_t(mapNotification.size()+5);
             bytes[count-2]=uint8_t(check);bytes[count-1]=uint8_t(check>>8);
-            sender=endpoint;
+            sender=wire;
         } else count=recvfrom(channel.load(),bytes.data(),bytes.size(),0,(sockaddr*)&sender,&size);
         if(count<=0)break;
-        if(sender.sin_family!=AF_INET || sender.sin_addr.s_addr!=endpoint.sin_addr.s_addr || sender.sin_port!=endpoint.sin_port)continue;
+        if(sender.sin_family!=AF_INET || sender.sin_addr.s_addr!=wire.sin_addr.s_addr || sender.sin_port!=wire.sin_port)continue;
+        // Anything from the peer proves that route (while the direct one is watched, it ends the watch for good).
+        if(!synthetic)noteRelayEvent(watch.datagram(nowMs()));
         if(count==12 && !memcmp(bytes.data(),"T6PUNCH\2",8)) {
             memcpy(bytes.data(),"T6PACK!\2",8);
-            sendto(channel.load(),bytes.data(),12,0,(sockaddr*)&endpoint,sizeof(endpoint));continue;
+            sendto(channel.load(),bytes.data(),12,0,(sockaddr*)&wire,sizeof(wire));continue;
         }
         const bool inLobby=lobby.joining();
         const unsigned netIds=inLobby?5u:4u;

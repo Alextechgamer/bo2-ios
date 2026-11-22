@@ -27,6 +27,11 @@ std::optional<std::string> kennelRefusal(const Info &info,const Playlist *verifi
 std::optional<std::string> playlistMembershipRefusal(const Info &info,const Playlist &playlist);
 // The directory row's state ("match" or "lobby") must agree with the joinok's lobby flag, and lobby joins need a direct route.
 std::optional<std::string> routeRefusal(const std::string &rowState,const Route &route);
+// The answer to the one relay fallback request: only a joinok that says relay, with an endpoint a relay can really be
+// at (the indexer's own address, which route() fills in for address 0, or an explicit one), answers it. A direct
+// joinok (a late duplicate of the first request on the shared socket) and a joinok for a special-purpose address
+// (unspecified, loopback, multicast or reserved) do not.
+bool relayAnswer(const Route &route);
 std::optional<std::string> playlistRequest(const std::string &cookie,const std::string &nonce);
 std::optional<std::string> listRequest(const std::string &cookie,const std::string &mode,const std::string &uid);
 // pin is "" (none) or a valid PIN (see pinValid); anything else is rejected, so a malformed PIN is never sent.
