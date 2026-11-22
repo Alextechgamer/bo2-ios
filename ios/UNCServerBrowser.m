@@ -1,5 +1,6 @@
 #import "UNCServerBrowser.h"
 #import "UNCDirectory.h"
+#import "UNCSession.h"
 
 @implementation BO2UNCServerBrowser {
     NSArray<NSDictionary *> *_servers;
@@ -7,6 +8,7 @@
     BO2UNCDirectoryRequest *_request;
     UISegmentedControl *_filter;
     UILabel *_status;
+    UILabel *_reason;
     NSTimer *_timer;
     BOOL _visible;
     NSUInteger _generation;
@@ -15,15 +17,22 @@
     [super viewDidLoad];self.title=@"UNC Servers";
     self.view.accessibilityIdentifier=@"unc-browser";
     self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
-    self.navigationItem.rightBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshServers)];
+    UIBarButtonItem *refresh=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refreshServers)];
+    refresh.accessibilityIdentifier=@"unc-refresh";
+    UIBarButtonItem *find=self.findMatch?[[UIBarButtonItem alloc] initWithTitle:@"Find Match" style:UIBarButtonItemStylePlain target:self action:@selector(chooseMode:)]:nil;
+    find.accessibilityIdentifier=@"unc-find-match";
+    self.navigationItem.rightBarButtonItems=find?@[refresh,find]:@[refresh];
     _filter=[[UISegmentedControl alloc] initWithItems:@[@"All",@"Multiplayer",@"Zombies"]];
     _filter.selectedSegmentIndex=0;[_filter addTarget:self action:@selector(filterChanged) forControlEvents:UIControlEventValueChanged];
     _filter.accessibilityIdentifier=@"unc-filter";
     _status=[UILabel new];_status.numberOfLines=0;_status.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     _status.text=@"Loading server list…";_status.accessibilityIdentifier=@"unc-status";
+    // The reason the player is back here (a failed or cancelled join), above everything else.
+    _reason=[UILabel new];_reason.numberOfLines=0;_reason.font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    _reason.textColor=UIColor.systemRedColor;_reason.text=self.message;_reason.hidden=!self.message.length;_reason.accessibilityIdentifier=@"unc-reason";
     UILabel *notice=[UILabel new];notice.numberOfLines=0;notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    notice.text=self.joinServer?@"Experimental Multiplayer joining. Select a server to try connecting; a private server (lock) asks for its PIN. Crossplay is still being tested. Steam play remains available from the launcher.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
-    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_filter,notice,_status]];
+    notice.text=self.joinServer?@"Experimental Multiplayer joining. Select a server to try connecting, or use Find Match to be put into an open server for a mode. A private server (lock) asks for its PIN. Crossplay is still being tested.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
+    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_reason,_filter,notice,_status]];
     header.axis=UILayoutConstraintAxisVertical;header.spacing=8;header.layoutMargins=UIEdgeInsetsMake(12,16,12,16);header.layoutMarginsRelativeArrangement=YES;
     self.tableView.tableHeaderView=header;
     self.tableView.rowHeight=UITableViewAutomaticDimension;self.tableView.estimatedRowHeight=80;
@@ -46,7 +55,7 @@
 - (void)close {[self dismissViewControllerAnimated:YES completion:nil];}
 - (void)suspend {
     ++_generation;[_timer invalidate];_timer=nil;[_request cancel];_request=nil;
-    [self.refreshControl endRefreshing];self.navigationItem.rightBarButtonItem.enabled=YES;
+    [self.refreshControl endRefreshing];for(UIBarButtonItem *item in self.navigationItem.rightBarButtonItems)item.enabled=YES;
     if(_servers)_status.text=@"Refresh to update the server list.";
 }
 - (void)resume {
@@ -73,17 +82,51 @@
 }
 - (void)refreshServers {
     if(!_visible || _request || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { [self.refreshControl endRefreshing];return; }
-    _status.text=@"Refreshing server list…";self.navigationItem.rightBarButtonItem.enabled=NO;
+    _status.text=@"Refreshing server list…";self.navigationItem.rightBarButtonItems.firstObject.enabled=NO;
     NSUInteger generation=++_generation;__weak typeof(self) weakSelf=self;
     _request=[BO2UNCDirectoryRequest new];
     [_request start:^(NSArray<NSDictionary *> *rows,NSError *error){
         typeof(self) self=weakSelf;if(!self || !self->_visible || generation!=self->_generation)return;
-        self->_request=nil;[self.refreshControl endRefreshing];self.navigationItem.rightBarButtonItem.enabled=YES;
+        self->_request=nil;[self.refreshControl endRefreshing];self.navigationItem.rightBarButtonItems.firstObject.enabled=YES;
         if(error)self->_status.text=self->_servers?@"Could not refresh. Showing the previous list; it may be out of date.":@"Could not load UNC servers. Try Refresh.";
         else {self->_servers=rows;self->_status.text=[NSString stringWithFormat:@"%lu servers · Updated %@",(unsigned long)rows.count,
             [NSDateFormatter localizedStringFromDate:NSDate.date dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle]];}
         [self rebuildRows];[self.tableView reloadData];[self updateEmpty];[self.view setNeedsLayout];
     }];
+}
+// Find Match: pick a mode, then (when the game is not running yet) a player name; the launcher chooses the server.
+- (void)chooseMode:(UIBarButtonItem *)sender {
+    if(!_servers){_status.text=@"Wait for the server list to load, then choose Find Match.";return;}
+    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Find Match" message:@"Choose a mode. You are put into the best open server for it; Party Modes are not included." preferredStyle:UIAlertControllerStyleActionSheet];
+    menu.popoverPresentationController.barButtonItem=sender;
+    for(NSDictionary *mode in BO2UNCFindModes(_servers)) {
+        [menu addAction:[UIAlertAction actionWithTitle:mode[@"name"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self nameThenFind:mode];}]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:menu animated:YES completion:nil];
+}
+- (void)nameThenFind:(NSDictionary *)mode {
+    void (^start)(NSString *)=^(NSString *name){
+        NSArray *rows=[_servers copy];
+        void (^find)(NSDictionary *,NSArray *,NSString *)=self.findMatch;
+        [self dismissViewControllerAnimated:YES completion:^{if(find)find(mode,rows,name);}];
+    };
+    if(self.lockedName.length){start(self.lockedName);return;}
+    UIAlertController *prompt=[UIAlertController alertControllerWithTitle:@"Find Match" message:[NSString stringWithFormat:@"Choose a player name for %@.",mode[@"name"]] preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:^(UITextField *field){
+        field.placeholder=@"Player name";field.text=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
+        field.autocorrectionType=UITextAutocorrectionTypeNo;field.autocapitalizationType=UITextAutocapitalizationTypeNone;
+    }];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [prompt addAction:[UIAlertAction actionWithTitle:@"Search" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        NSString *name=[prompt.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if(!BO2UNCPlayerNameValid(name)) {
+            self->_status.text=@"Use 3–16 letters, numbers, spaces, underscores, periods or hyphens. Choose a name other than Player.";return;
+        }
+        [NSUserDefaults.standardUserDefaults setObject:name forKey:@"BO2UNCPlayerName"];
+        start(name);
+    }]];
+    [self presentViewController:prompt animated:YES completion:nil];
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {return _rows.count;}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -106,12 +149,13 @@
     BOOL needsPIN=!reason && BO2UNCServerNeedsPIN(server);
     UIAlertController *prompt=[UIAlertController alertControllerWithTitle:reason?@"Cannot Join":needsPIN?@"Join Private UNC Server":@"Join UNC Match"
         message:reason?:(needsPIN?@"This server is private. Choose a player name and enter its 4-digit PIN. The PIN is only used for this join and is not saved."
-            :@"Choose a player name. This experimental connection may fail; reopen the app to retry.")
+            :@"Choose a player name. This experimental connection may fail; if it does, you come back to this list.")
         preferredStyle:UIAlertControllerStyleAlert];
     if(reason){[prompt addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];}
     else {
         [prompt addTextFieldWithConfigurationHandler:^(UITextField *field){
-            field.placeholder=@"Player name";field.text=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
+            field.placeholder=@"Player name";field.text=self.lockedName.length?self.lockedName:[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
+            field.enabled=!self.lockedName.length;
             field.autocorrectionType=UITextAutocorrectionTypeNo;field.autocapitalizationType=UITextAutocapitalizationTypeNone;
         }];
         if(needsPIN) {
