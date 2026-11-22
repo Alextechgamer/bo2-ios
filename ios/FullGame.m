@@ -174,17 +174,18 @@ static NSURL *GameDirectory(NSError **error) {
 }
 
 // Launcher buttons. A card is one game mode; a chip is a secondary action.
-static UIButton *Card(NSString *title, NSString *subtitle, NSString *symbol) {
+static UIButton *Card(NSString *title, NSString *subtitle, NSString *artwork) {
     UIButtonConfiguration *look = UIButtonConfiguration.filledButtonConfiguration;
     look.title = title;
     look.subtitle = subtitle;
-    look.image = [UIImage systemImageNamed:symbol];
+    NSURL *file = [NSBundle.mainBundle URLForResource:artwork withExtension:@"png" subdirectory:@"Artwork"];
+    UIImage *image = file ? [UIImage imageWithContentsOfFile:file.path] : nil;
+    if (image) look.image = [[UIImage imageWithCGImage:image.CGImage scale:3 orientation:UIImageOrientationUp]
+                             imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
     look.imagePlacement = NSDirectionalRectEdgeTop;
     look.imagePadding = 14;
     look.titlePadding = 4;
     look.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
-    look.preferredSymbolConfigurationForImage =
-        [UIImageSymbolConfiguration configurationWithPointSize:34 weight:UIImageSymbolWeightSemibold];
     look.baseBackgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
     look.baseForegroundColor = UIColor.whiteColor;
     look.background.cornerRadius = 18;
@@ -364,9 +365,9 @@ static NSString *RunLogSince(unsigned long long mark) {
     UIStackView *modes = [UIStackView new];
     modes.distribution = UIStackViewDistributionFillEqually;
     modes.spacing = 12;
-    NSDictionary *detail = @{@"sps":@[@"Story missions", @"flag.fill"],
-                             @"mps":@[@"Online with Steam or local", @"person.3.fill"],
-                             @"zms":@[@"Online with Steam or solo", @"bolt.heart.fill"]};
+    NSDictionary *detail = @{@"sps":@[@"Story missions", @"Campaign"],
+                             @"mps":@[@"Steam, local or UNC servers", @"Multiplayer"],
+                             @"zms":@[@"Online with Steam or solo", @"Zombies"]};
     for (NSString *mode in @[@"sps",@"mps",@"zms"]) {
         if (!Modes()[mode]) continue;
         UIButton *card = Card(Modes()[mode], detail[mode][0], detail[mode][1]);

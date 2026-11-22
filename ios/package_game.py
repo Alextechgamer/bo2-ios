@@ -123,8 +123,11 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             plistlib.loads(ent.read_bytes())
         info_path=app/"Info.plist"
         info=plistlib.loads(info_path.read_bytes())
-        if app_icon:
-            add_iphone_icon(app, info, app_icon)
+        artwork = src / "Artwork"
+        add_iphone_icon(app, info, app_icon or artwork / "AppIcon.png")
+        (app / "Artwork").mkdir(exist_ok=True)
+        for name in ("Campaign", "Multiplayer", "Zombies"):
+            shutil.copyfile(artwork / f"{name}.png", app / "Artwork" / f"{name}.png")
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
         info["BO2UNCJoiningEnabled"] = unc_joining
         info["BO2UNCLobbyJoiningEnabled"] = unc_lobby_joining

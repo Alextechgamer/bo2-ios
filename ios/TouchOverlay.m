@@ -49,9 +49,8 @@ static const CFTimeInterval kAimLead = 0.18, kTapShot = 0.10;
 static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey = @"BO2TouchLayoutPad";
 
 // Two states. "Menu" lets every touch through to the game as a mouse pointer, so
-// menus are tapped directly. "Play" shows the controls: the left side is a move
-// stick that appears under the thumb, the right side turns the view, and a drag
-// that starts on a right-hand pad keeps turning while the pad is held.
+// menus are tapped directly. Play uses a fixed movement stick and either a fixed
+// look stick or swipe steering. In swipe mode a right-hand action pad can also steer.
 // Multiplayer and Zombies switch to Play when the match starts and back when it ends.
 // MENU opens the game's own pause menu and hands the screen back to the pointer so
 // the menu can be tapped; the Controls button brings the pads back.
@@ -67,10 +66,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     BOOL _inMatch;
     NSMutableArray<UILabel *> *_pads;
     NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *_layout;   // title -> x, y (fractions of the safe area), size
-    UIView *_stickBase, *_stickKnob, *_panel, *_editBar;
+    UIView *_stickBase, *_stickKnob, *_lookBase, *_lookKnob, *_panel, *_editBar;
     UIButton *_modeButton, *_gear;
     UISegmentedControl *_lookMode, *_aimMode, *_fireMode, *_menuMode, *_style;
-    CFTimeInterval _downAt[kPadCount], _releaseAt[kPadCount], _fireLead, _menuAt, _lookAt;
+    CFTimeInterval _downAt[kPadCount], _releaseAt[kPadCount], _fireLead, _menuAt;
     BOOL _gamepad;
     UISlider *_speed, *_size;
     NSMapTable<UITouch *, NSNumber *> *_roles;
@@ -78,12 +77,12 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     CFTimeInterval _sampleStart;
     NSUInteger _sampleTicks;
     UIImpactFeedbackGenerator *_haptic;
-    CGPoint _moveOrigin, _move, _look, _lookDelta, _lookSmooth, _grab;
+    CGPoint _move, _look, _grab;
     CGFloat _stickRadius, _sensitivity;
     NSInteger _selected;
     unsigned _held, _sentButtons;
     float _sentAxes[4];
-    BOOL _sentAim, _sentFire, _play, _moving, _sprint, _stickLook, _aimToggle, _aimLatched, _editing, _hipFire, _escMenu;
+    BOOL _sentAim, _sentFire, _play, _moving, _looking, _sprint, _stickLook, _aimToggle, _aimLatched, _editing, _hipFire, _escMenu;
 }
 - (instancetype)initWithFrame:(CGRect)frame handle:(void *)handle mode:(NSString *)mode {
     if (!(self = [super initWithFrame:frame])) return nil;
@@ -128,6 +127,8 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     }
     _stickBase = [self ring:0.3];
     _stickKnob = [self ring:0.6];
+    _lookBase = [self ring:0.3];
+    _lookKnob = [self ring:0.6];
     _modeButton = [self button:nil action:@selector(toggleMode)];
     _gear = [self button:nil action:@selector(togglePanel)];
     [_gear setImage:[UIImage systemImageNamed:@"gearshape.fill"] forState:UIControlStateNormal];
@@ -242,7 +243,9 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _editBar = [self card:@[[self caption:@"Drag to move · Size"], _size, done] axis:UILayoutConstraintAxisHorizontal];
 }
 - (void)settingsChanged {
+    if (_stickLook != (_lookMode.selectedSegmentIndex == 1)) [self resetInput];
     _stickLook = _lookMode.selectedSegmentIndex == 1;
+    [self setNeedsLayout];
     _aimToggle = _aimMode.selectedSegmentIndex == 1;
     _hipFire = _fireMode.selectedSegmentIndex == 1;
     _escMenu = _event && _menuMode.selectedSegmentIndex == 1;
@@ -372,14 +375,24 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _stickBase.layer.cornerRadius = _stickRadius;
     _stickKnob.bounds = CGRectMake(0, 0, _stickRadius * 0.9, _stickRadius * 0.9);
     _stickKnob.layer.cornerRadius = _stickRadius * 0.45;
+    _lookBase.bounds = _stickBase.bounds;
+    _lookKnob.bounds = _stickKnob.bounds;
+    _lookBase.layer.cornerRadius = _stickBase.layer.cornerRadius;
+    _lookKnob.layer.cornerRadius = _stickKnob.layer.cornerRadius;
     [self restStick];
 }
 // While no thumb is on it, the move stick waits faintly where the left thumb rests.
 - (void)restStick {
-    if (_moving) return;
-    _stickBase.center = _stickKnob.center = [self stickHome];
-    _stickBase.alpha = _stickKnob.alpha = 0.45;
+    _stickBase.center = [self stickHome];
+    CGRect area = [self safe];
+    _lookBase.center = CGPointMake(CGRectGetMinX(area) + area.size.width * 0.62,
+                                  CGRectGetMaxY(area) - 100 * [self scale]);
+    if (!_moving) _stickKnob.center = _stickBase.center;
+    if (!_looking) _lookKnob.center = _lookBase.center;
+    _stickBase.alpha = _stickKnob.alpha = _moving ? 1 : 0.45;
+    _lookBase.alpha = _lookKnob.alpha = _looking ? 1 : 0.45;
     _stickBase.hidden = _stickKnob.hidden = !_play || _editing;
+    _lookBase.hidden = _lookKnob.hidden = !_play || _editing || !_stickLook;
 }
 - (void)stylePads {
     for (NSUInteger i = 0; i < kPadCount; i++) {
@@ -474,11 +487,25 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     memcpy(_sentAxes, axes, sizeof(axes));
     _pad(buttons, aim, fire, axes[0], axes[1], axes[2], axes[3]);
 }
-- (void)showStickAt:(CGPoint)knob {
-    _stickBase.center = _moveOrigin;
-    _stickKnob.center = knob;
-    _stickBase.alpha = _stickKnob.alpha = 1;
-    _stickBase.hidden = _stickKnob.hidden = NO;
+- (void)updateStickAt:(CGPoint)point movement:(BOOL)movement {
+    UIView *base = movement ? _stickBase : _lookBase;
+    UIView *knob = movement ? _stickKnob : _lookKnob;
+    CGPoint home = base.center;
+    CGFloat dx = point.x - home.x, dy = point.y - home.y;
+    CGFloat length = hypot(dx, dy), radius = MAX(1, _stickRadius);
+    CGFloat scale = radius / MAX(radius, length);
+    knob.center = CGPointMake(home.x + dx * scale, home.y + dy * scale);
+    base.alpha = knob.alpha = 1;
+    CGFloat tilt = MIN(1, length / radius);
+    CGFloat amount = MAX(0, (tilt - 0.12) / 0.88);
+    if (!movement) amount = MIN(1, amount * _sensitivity);
+    CGPoint axes = length > 0 ? CGPointMake(dx / length * amount, -dy / length * amount) : CGPointZero;
+    if (movement) {
+        _move = axes;
+        _sprint = tilt > 0.94 && axes.y > 0.75;
+    } else {
+        _look = axes;
+    }
 }
 // The closest pad whose enlarged outline contains the point.
 - (NSInteger)padAt:(CGPoint)p {
@@ -523,15 +550,19 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
             if (role == kAim && _aimToggle) _aimLatched = !_aimLatched;
             [_haptic impactOccurred];
         } else if (p.x < CGRectGetWidth(self.bounds) * 0.45) {
-            if (_moving) continue;   // one move stick; extra fingers on the left do nothing
+            CGPoint home = _stickBase.center;
+            if (_moving || hypot(p.x-home.x, p.y-home.y) > _stickRadius + 12) continue;
             role = kRoleMove;
             _moving = YES;
-            // On the resting stick the stick stays put; anywhere else it starts under the thumb.
-            CGPoint home = [self stickHome];
-            _moveOrigin = hypot(p.x - home.x, p.y - home.y) <= 85 ? home : p;
-            [self showStickAt:p];
+            [self updateStickAt:p movement:YES];
         } else {
             role = kRoleLook;
+            if (_stickLook) {
+                CGPoint home = _lookBase.center;
+                if (_looking || hypot(p.x-home.x, p.y-home.y) > _stickRadius + 12) continue;
+                _looking = YES;
+                [self updateStickAt:p movement:NO];
+            }
         }
         [_roles setObject:@(role) forKey:touch];
     }
@@ -550,38 +581,18 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
                                                   MAX(20, MIN(CGRectGetMaxY(bounds) - 20, p.y - _grab.y)));
             [self storePad:_selected];
         } else if (role == kRoleMove) {
-            CGFloat dx = p.x - _moveOrigin.x, dy = p.y - _moveOrigin.y, length = hypot(dx, dy);
-            if (length > _stickRadius && _gamepad) {
-                // The gamepad's stick stays where it is and the knob stops at its rim.
-                p = CGPointMake(_moveOrigin.x + dx / length * _stickRadius, _moveOrigin.y + dy / length * _stickRadius);
-                dx = p.x - _moveOrigin.x; dy = p.y - _moveOrigin.y;
-            } else if (length > _stickRadius) {
-                // Drag the base along so the thumb never runs off the stick.
-                _moveOrigin.x = p.x - dx / length * _stickRadius;
-                _moveOrigin.y = p.y - dy / length * _stickRadius;
-                dx = p.x - _moveOrigin.x; dy = p.y - _moveOrigin.y;
-            }
-            // A small dead zone keeps a resting thumb from creeping.
-            CGFloat tilt = hypot(dx, dy) / _stickRadius;
-            CGFloat gain = tilt < 0.12 ? 0 : (tilt - 0.12) / 0.88 / tilt;
-            _move = CGPointMake(dx / _stickRadius * gain, -dy / _stickRadius * gain);
-            _sprint = tilt > 0.94 && _move.y > 0.75;
-            [self showStickAt:p];
-        } else if (role == kRoleLook || (role < kRightCluster && _pads[role].center.x > CGRectGetWidth(self.bounds) * 0.45)) {
+            [self updateStickAt:p movement:YES];
+        } else if (role == kRoleLook && _stickLook) {
+            [self updateStickAt:p movement:NO];
+        } else if (!_stickLook && (role == kRoleLook || (role >= 0 && role < kRightCluster && _pads[role].center.x > CGRectGetWidth(self.bounds) * 0.45))) {
             CGPoint before = [touch previousLocationInView:self];
             CGFloat dx = p.x - before.x, dy = p.y - before.y;
-            if (_stickLook) {
-                _lookDelta.x += dx;
-                _lookDelta.y += dy;
-                _lookAt = CACurrentMediaTime();
-            } else {
-                // Swipe look: the game reads pointer travel exactly as it reads a mouse.
-                // Faster swipes turn a little further, as mouse acceleration does.
-                CGFloat boost = 1 + MIN(1.0, hypot(dx, dy) / 40);
-                double x, y;
-                _cursorRead(&x, &y);
-                _cursorSet(x + dx * 3.2 * _sensitivity * boost, y + dy * 3.2 * _sensitivity * boost);
-            }
+            // Swipe look: the game reads pointer travel exactly as it reads a mouse.
+            // Faster swipes turn a little further, as mouse acceleration does.
+            CGFloat boost = 1 + MIN(1.0, hypot(dx, dy) / 40);
+            double x, y;
+            _cursorRead(&x, &y);
+            _cursorSet(x + dx * 3.2 * _sensitivity * boost, y + dy * 3.2 * _sensitivity * boost);
         }
     }
     if (!_editing) [self publish];
@@ -595,6 +606,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
         if (role == kRoleMove) {
             _moving = _sprint = NO;
             _move = CGPointZero;
+            [self restStick];
+        } else if (role == kRoleLook && _stickLook) {
+            _looking = NO;
+            _look = CGPointZero;
             [self restStick];
         } else if (role >= 0 && (_held & (1u << role))) {
             _held &= ~(1u << role);
@@ -628,28 +643,6 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     if (!_play || _editing) return;
     if (_menuAt && CACurrentMediaTime() >= _menuAt) { [self setPlay:NO]; return; }
     // Timed presses end between touches, so the pad state is refreshed every frame.
-    if (!_stickLook) { [self publish]; return; }
-    // Stick look, after CyPort's MSLookFlushStick: finger speed over the last frame becomes the right stick,
-    // full at about 650 points a second at speed 1, lightly smoothed, with a curve so slow swipes still turn
-    // and a quick ease back to centre once the finger rests or lifts.
-    CFTimeInterval dt = MAX(1 / 240.0, MIN(0.1, link.targetTimestamp - link.timestamp));
-    CGFloat full = 650 / _sensitivity, rx = _lookDelta.x / dt / full, ry = -_lookDelta.y / dt / full;
-    BOOL fingerMoving = _lookAt && CACurrentMediaTime() - _lookAt < 0.06;
-    if (fingerMoving || _lookDelta.x || _lookDelta.y) {
-        _lookSmooth = CGPointMake(_lookSmooth.x * 0.2 + rx * 0.8, _lookSmooth.y * 0.2 + ry * 0.8);
-    } else {
-        _lookSmooth = CGPointMake(_lookSmooth.x * 0.35, _lookSmooth.y * 0.35);
-        if (fabs(_lookSmooth.x) < 0.03 && fabs(_lookSmooth.y) < 0.03) _lookSmooth = CGPointZero;
-    }
-    _lookDelta = CGPointZero;
-    CGFloat length = hypot(_lookSmooth.x, _lookSmooth.y);
-    if (length < 0.001) {
-        _look = CGPointZero;
-    } else {
-        // The curve starts above the game's own stick dead zone.
-        CGFloat out = 0.2 + 0.8 * pow(MIN(1.0, length), 0.6);
-        _look = CGPointMake(_lookSmooth.x / length * out, _lookSmooth.y / length * out);
-    }
     [self publish];
 }
 // A match is a running map that is not the menu map. Campaign has no known
@@ -676,11 +669,11 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
 - (void)resetInput {
     [_roles removeAllObjects];
     _held = 0;
-    _moving = _sprint = _aimLatched = NO;
-    _move = _look = _lookDelta = _lookSmooth = CGPointZero;
+    _moving = _looking = _sprint = _aimLatched = NO;
+    _move = _look = CGPointZero;
     memset(_downAt, 0, sizeof(_downAt));
     memset(_releaseAt, 0, sizeof(_releaseAt));
-    _fireLead = _menuAt = _lookAt = 0;
+    _fireLead = _menuAt = 0;
     [self restStick];
     [self stylePads];
     _sentButtons = ~0u;   // force one publish so the game always sees the release
