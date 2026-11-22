@@ -27,7 +27,7 @@ def command(*args):
 
 
 def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, lan_root, private_server,
-            unsigned=False, shell_only=False, modes=ALL_MODES):
+            unsigned=False, shell_only=False, modes=ALL_MODES, unc_resources=None):
     MODES = tuple(mode for mode in ALL_MODES if mode in modes)
     if not MODES:
         raise ValueError("No game mode to package")
@@ -153,6 +153,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         if shaders.is_file():
             shutil.copyfile(shaders, app/shaders.name)
         if game: game.extractall(app/"Game")
+        if unc_resources:
+            shutil.copytree(unc_resources, app/"UNC")
         write_catalog(app, root, MODES)
         if not unsigned:
             command("codesign","--force","--sign",identity,"--entitlements",ent,app)
@@ -186,7 +188,8 @@ if __name__=="__main__":
     p.add_argument("--modes", nargs="+", choices=ALL_MODES, default=list(ALL_MODES),
                    help="The modes to put in the app; each one listed must be linked")
     p.add_argument("--private-server", type=IPv4Address, help="Private IPv4 gateway preset for the Join menu and USB fallback")
+    p.add_argument("--unc-resources", type=Path, help="Private test resources prepared by prepare_unc_resources.py")
     a=p.parse_args()
     if not a.unsigned and not a.team: p.error("--team is required unless --unsigned")
     package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.lan_root,a.private_server,
-            a.unsigned,a.shell_only,a.modes)
+            a.unsigned,a.shell_only,a.modes,a.unc_resources)

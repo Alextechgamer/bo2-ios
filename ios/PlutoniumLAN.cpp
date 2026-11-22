@@ -1,3 +1,4 @@
+#include <string_view>
 // Private T6 r5369 LAN transport for the translated Multiplayer and Zombies clients.
 #include "win32_shim.h"
 #include "UNCJoin.h"
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -47,6 +49,8 @@ extern "C" void *pluto_original_lua_init(State*, uint32_t, void*);
 extern "C" void *sub_9664a0(State*, uint32_t, void*);
 #else
 extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
+extern "C" void *pluto_original_cbuf(State*, uint32_t, void*);
+extern "C" void *pluto_original_lua_lookup(State*, uint32_t, void*);
 extern "C" void *pluto_original_disconnect(State*, uint32_t, void*);
 extern "C" void *pluto_original_usercmd_byte(State*, uint32_t, void*);
 extern "C" void *sub_6cf850(State*, uint32_t, void*);
@@ -606,6 +610,123 @@ extern "C" void *bo2_pluto_disconnect(State *s,uint32_t pc,void *mem){
     return result;
 }
 
+// The launcher installs this immutable chunk before starting the guest thread.
+static std::vector<uint8_t> uncOptions;
+static std::vector<uint8_t> uncMainMenu,uncDirectory;
+static constexpr size_t directorySpace=65536;
+static size_t directoryOffset;
+static uint32_t stockMenuRecord;
+static std::mutex menuLock;
+static std::string menuData="I\tstatus\tREFRESH\n",menuAction;
+extern "C" bool bo2_unc_frontend_prepare(const uint8_t *main,size_t mainSize,const uint8_t *directory,size_t size){
+    if(!main || !directory || mainSize<11 || size<directorySpace || mainSize>1024*1024 || size>1024*1024)return false;
+    const std::string_view image(reinterpret_cast<const char*>(directory),size);
+    const size_t at=image.find(std::string(directorySpace,'Q'));
+    if(at==image.npos || memcmp(main,"\x1bLua",4) || memcmp(directory,"\x1bLua",4))return false;
+    directoryOffset=at;
+    uncDirectory.assign(directory,directory+size);
+    uncMainMenu.assign(main,main+mainSize);
+    return true;
+}
+extern "C" void bo2_unc_menu_data(const char *s){
+    if(!s)return;
+    std::lock_guard<std::mutex> guard(menuLock);
+    menuData.assign(s,strnlen(s,directorySpace));
+}
+extern "C" bool bo2_unc_menu_action(char *out,size_t capacity){
+    std::lock_guard<std::mutex> guard(menuLock);
+    if(menuAction.empty() || menuAction.size()>=capacity)return false;
+    memcpy(out,menuAction.c_str(),menuAction.size()+1);menuAction.clear();return true;
+}
+
+// Two private require() names. The stock alias uses the game's own bytecode.
+extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
+    if(uncMainMenu.empty())return pluto_original_lua_lookup(s,pc,mem);
+    const char *name=(const char*)win32_guest_ptr(win32_arg(*s,0));
+    if(name && (!strcasecmp(name,"ui/t6/bo2stockmainmenu.lua") || !strcasecmp(name,"ui_mp/t6/bo2stockmainmenu.lua")) && stockMenuRecord){
+        static uint32_t alias=0;
+        if(!alias)alias=win32_shim_alloc(12,4);
+        if(alias){
+            memcpy(win32_guest_ptr(alias),win32_guest_ptr(stockMenuRecord),12);
+            returns(*s,alias);return mem;
+        }
+    }
+    const char *leaf=name?strrchr(name,'/'):nullptr;
+    bool actionModule=leaf && !strncasecmp(leaf+1,"bo2uncaction_",13);
+    if(actionModule){
+        const char *hex=leaf+14;
+        std::string cmd;
+        auto digit=[](char c)->int{
+            if(c>='0' && c<='9')return c-'0';
+            if(c>='a' && c<='f')return c-'a'+10;
+            if(c>='A' && c<='F')return c-'A'+10;
+            return -1;
+        };
+        while(cmd.size()<72 && digit(hex[0])>=0 && digit(hex[1])>=0){
+            cmd.push_back(char(digit(hex[0])*16+digit(hex[1])));
+            hex+=2;
+        }
+        if(!strcasecmp(hex,".lua") && (cmd=="bo2_unc_refresh" || cmd=="bo2_unc_steam" || cmd.rfind("bo2_unc_join ",0)==0 || cmd.rfind("bo2_unc_find ",0)==0)){
+            std::lock_guard<std::mutex> guard(menuLock);
+            if(menuAction.empty() || menuAction=="bo2_unc_refresh")menuAction=cmd;
+        }
+    }
+    if(actionModule || (leaf && !strncasecmp(leaf+1,"bo2unclist_",11))){
+        static uint32_t record=0;
+        if(!record){
+            record=win32_shim_alloc(uint32_t(12+uncDirectory.size()+32),4);
+            if(record){
+                uint32_t label=record+12+uint32_t(uncDirectory.size());
+                strcpy((char*)win32_guest_ptr(label),"ui/t6/bo2unclist.lua");
+                win32_mem_write32(record,label);
+                win32_mem_write32(record+4,uint32_t(uncDirectory.size()));
+                win32_mem_write32(record+8,record+12);
+                memcpy(win32_guest_ptr(record+12),uncDirectory.data(),uncDirectory.size());
+            }
+        }
+        if(record){
+            std::lock_guard<std::mutex> guard(menuLock);
+            char *dest=(char*)win32_guest_ptr(record+12+uint32_t(directoryOffset));
+            memset(dest,' ',directorySpace);
+            memcpy(dest,menuData.data(),menuData.size());
+            returns(*s,record);return mem;
+        }
+    }
+    return pluto_original_lua_lookup(s,pc,mem);
+}
+static std::atomic<bool> uncBrowserRequested{false};
+extern "C" bool bo2_unc_menu_prepare(const uint8_t *bytes,size_t size){
+    static const uint8_t header[]={0x1b,'L','u','a',0x51,0x0d,1,4,4,4,4};
+    if(!bytes || size<sizeof(header) || size>1024*1024 || memcmp(bytes,header,sizeof(header)))return false;
+    uncOptions.assign(bytes,bytes+size);
+    return true;
+}
+extern "C" bool bo2_unc_take_browser_request(){return uncBrowserRequested.exchange(false);}
+extern "C" void *bo2_pluto_cbuf(State *s,uint32_t pc,void *mem){
+    const uint32_t text=win32_arg(*s,1);
+    if((!uncOptions.empty() || !uncMainMenu.empty()) && text){
+        const char *line=(const char*)win32_guest_ptr(text);
+        if(line && !strncmp(line,"bo2_unc_",8) && !uncMainMenu.empty()){
+            size_t n=strnlen(line,80);
+            if(n<80){
+                std::string command(line,n);
+                while(!command.empty() && (command.back()=='\r' || command.back()=='\n'))command.pop_back();
+                if(command=="bo2_unc_refresh" || command.rfind("bo2_unc_find ",0)==0 || command.rfind("bo2_unc_join ",0)==0){
+                    std::lock_guard<std::mutex> guard(menuLock);
+                    if(menuAction.empty() || menuAction=="bo2_unc_refresh")menuAction=command;
+                    win32_cdecl_ret(*s);return mem;
+                }
+            }
+        }
+        if(line && (!strcmp(line,"bo2_unc_browser") || !strcmp(line,"bo2_unc_browser\n"))){
+            uncBrowserRequested=true;
+            win32_cdecl_ret(*s);
+            return mem;
+        }
+    }
+    return pluto_original_cbuf(s,pc,mem);
+}
+
 extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
     struct Script { const char *name; uint32_t offset,size,compiledSize,rawfile; };
     static Script scripts[]={
@@ -613,6 +734,43 @@ extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
     };
     static std::mutex scriptMutex;
     uint32_t raw=win32_arg(*s,1),sizeOut=win32_arg(*s,2);
+    if(!uncMainMenu.empty() && raw && sizeOut){
+        const char *name=(const char*)win32_guest_ptr(win32_mem_read32(raw));
+        if(name && !strcasecmp(name,"ui_mp/t6/mainmenu.lua") && (!stockMenuRecord || raw==stockMenuRecord)){
+            stockMenuRecord=raw;
+            static uint32_t chunk=0;
+            if(!chunk){
+                chunk=win32_shim_alloc(uint32_t(uncMainMenu.size()),4);
+                if(chunk)memcpy(win32_guest_ptr(chunk),uncMainMenu.data(),uncMainMenu.size());
+            }
+            void *result=pluto_original_lua_read(s,pc,mem);
+            if(chunk && s->gpr.rax.dword){
+                s->gpr.rax.dword=chunk;win32_mem_write32(sizeOut,uint32_t(uncMainMenu.size()));
+            }
+            return result;
+        }
+        if(name && !strcmp(name,"ui/t6/bo2unclist.lua")){
+            win32_mem_write32(sizeOut,win32_mem_read32(raw+4));
+            returns(*s,win32_mem_read32(raw+8));return mem;
+        }
+    }
+    if(!uncOptions.empty() && raw && sizeOut){
+        const char *name=(const char*)win32_guest_ptr(win32_mem_read32(raw));
+        if(name && !strcmp(name,"ui/t6/menus/optionssettings.lua")){
+            std::lock_guard<std::mutex> guard(scriptMutex);
+            static uint32_t chunk=0;
+            if(!chunk){
+                chunk=win32_shim_alloc(uint32_t(uncOptions.size()),4);
+                if(chunk)memcpy(win32_guest_ptr(chunk),uncOptions.data(),uncOptions.size());
+            }
+            void *result=pluto_original_lua_read(s,pc,mem);
+            if(chunk && s->gpr.rax.dword){
+                s->gpr.rax.dword=chunk;
+                win32_mem_write32(sizeOut,uint32_t(uncOptions.size()));
+            }
+            return result;
+        }
+    }
     if(configured && phase==Phase::Playing && raw && win32_mem_read32(raw+4)){
         const char *name=reinterpret_cast<const char*>(win32_guest_ptr(win32_mem_read32(raw)));
         for(auto& script:scripts){

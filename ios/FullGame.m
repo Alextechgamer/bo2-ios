@@ -315,6 +315,9 @@ static NSString *RunLogSince(unsigned long long mark) {
     // A game that keeps running between UNC servers (see the join methods below).
     void *_game;                      // the running Multiplayer runtime
     NSURL *_gameFiles;                // the game files that run uses (installed-map checks)
+    BO2UNCDirectoryRequest *_menuRequest;
+    NSArray<NSDictionary *> *_menuRows;
+    BOOL _guestMenu;
     BOOL _uncRun;                     // the run was started for UNC: the Servers control and in-process joins exist
     BOOL _uncBusy;                    // a join, search or leave is in progress: its notice and Cancel are up
     NSUInteger _joinGeneration;       // raised by every new join, cancel and the end of the game; older steps do nothing
@@ -353,11 +356,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     title.attributedText = [[NSAttributedString alloc] initWithString:@"BLACK OPS II" attributes:@{
         NSKernAttributeName:@3, NSForegroundColorAttributeName:UIColor.whiteColor,
         NSFontAttributeName:[UIFont systemFontOfSize:26 weight:UIFontWeightHeavy]}];
-    _steamAccount = Chip(nil, nil);
-    _steamAccount.accessibilityIdentifier = @"steam-account";
-    [_steamAccount addTarget:self action:@selector(steamAccount) forControlEvents:UIControlEventTouchUpInside];
-    [_steamAccount setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, _steamAccount]];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title]];
     header.alignment = UIStackViewAlignmentCenter;
 
     UIStackView *modes = [UIStackView new];
@@ -374,29 +373,13 @@ static NSString *RunLogSince(unsigned long long mark) {
         [modes addArrangedSubview:card];
     }
 
-    UIButton *join = Chip(@"Join Private Server", @"network");
-    [join addTarget:self action:@selector(pickServer) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *unc = Chip(@"UNC Servers", @"list.bullet.rectangle");
-    unc.accessibilityIdentifier = @"unc-servers";
-    [unc addTarget:self action:@selector(browseUNC) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *library = Chip(@"Steam Library", @"square.grid.2x2.fill");
-    library.accessibilityIdentifier = @"steam-library";
-    [library addTarget:self action:@selector(steamLibrary) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *files = Chip(@"Game Files", @"arrow.down.circle.fill");
-    [files addTarget:self action:@selector(steamInstall) forControlEvents:UIControlEventTouchUpInside];
-    UIButton *fpsLog = Chip(@"Share FPS log", @"square.and.arrow.up");
-    [fpsLog addTarget:self action:@selector(shareFPSLog:) forControlEvents:UIControlEventTouchUpInside];
-    UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[join, unc, library, files, fpsLog]];
-    tools.distribution = UIStackViewDistributionFillEqually;
-    tools.spacing = 12;
-
     _status = [UILabel new];
     _status.textColor = [UIColor colorWithWhite:1 alpha:0.75];
     _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     _status.textAlignment = NSTextAlignmentCenter;
     _status.numberOfLines = 2;
 
-    _menu = [[UIStackView alloc] initWithArrangedSubviews:@[header, modes, tools, _status]];
+    _menu = [[UIStackView alloc] initWithArrangedSubviews:@[header, modes, _status]];
     _menu.axis = UILayoutConstraintAxisVertical;
     _menu.spacing = 12;
     _menu.translatesAutoresizingMaskIntoConstraints = NO;
@@ -408,7 +391,6 @@ static NSString *RunLogSince(unsigned long long mark) {
         [_menu.topAnchor constraintEqualToAnchor:safe.topAnchor constant:14],
         [_menu.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
         [header.heightAnchor constraintEqualToConstant:40],
-        [tools.heightAnchor constraintEqualToConstant:44],
         [_status.heightAnchor constraintEqualToConstant:32]
     ]];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateSteamAccount:)
@@ -651,6 +633,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     [self presentUNCList:nil];
 }
 - (void)presentUNCList:(NSString *)message {
+    if (_guestMenu && message.length) { [self finishUNCAttempt:message]; return; }
     BO2UNCServerBrowser *browser=[[BO2UNCServerBrowser alloc] initWithStyle:UITableViewStyleInsetGrouped];
     browser.message=message;
     if([[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue]) {
@@ -667,7 +650,8 @@ static NSString *RunLogSince(unsigned long long mark) {
     _uncServerID=server[@"id"];_uncServerName=server[@"hostname"];_uncPlayerName=name;
     _uncPin=BO2UNCPinValid(pin)?[pin copy]:nil;
     _uncLobby=[server[@"state"] isEqual:@"lobby"];
-    _server=nil;_onlineRequested=NO;
+    _server=nil;
+    if (!_started) _onlineRequested=NO;
 }
 // A server chosen in the list, before the game has started (the first join starts it) or while it runs (a switch).
 - (void)joinUNCServer:(NSDictionary *)server name:(NSString *)name pin:(NSString *)pin {
@@ -834,7 +818,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     _uncBusy=NO;_rejoining=NO;
     [self clearUNCNotice];
     if(_gameEnded)return;
-    if(self.presentedViewController){
+    if(_guestMenu || self.presentedViewController){
         // A list or a prompt is already up: say it on the game instead, for a while.
         [self showUNCNotice:message cancellable:NO];
         const NSUInteger generation=_joinGeneration;__weak typeof(self) weakSelf=self;
@@ -956,8 +940,55 @@ static NSString *RunLogSince(unsigned long long mark) {
 }
 // Every half second while the game runs a UNC session: the client's state, the join's outcome, a match that dropped, the
 // rejoin wait, and whether the Servers control shows.
+- (void)refreshGuestDirectory {
+    if (_menuRequest) return;
+    _menuRequest=[BO2UNCDirectoryRequest new];
+    [_menuRequest start:^(NSArray<NSDictionary *> *rows,NSError *error){
+        self->_menuRequest=nil;
+        if (![self uncRunning]) return;
+        if (!error) self->_menuRows=rows;
+        NSMutableString *snapshot=[NSMutableString stringWithFormat:@"I\tstatus\t%@\n",error?@"Refresh failed - retry":@"Refresh server list"];
+        if (self->_steamLaunch && self->_onlineRequested) [snapshot appendString:@"A\tsteam\tonline\n"];
+        NSCharacterSet *validKeys=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:-"].invertedSet;
+        void (^append)(NSString *,NSString *,NSString *)=^(NSString *kind, NSString *key, NSString *label) {
+            if (!key.length || key.length>50 || [key rangeOfCharacterFromSet:validKeys].location!=NSNotFound) return;
+            NSString *line=[NSString stringWithFormat:@"%@\t%@\t%@\n",kind,key,[label stringByReplacingOccurrencesOfString:@"^" withString:@""]];
+            if ([snapshot lengthOfBytesUsingEncoding:NSUTF8StringEncoding]+[line lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<65536) [snapshot appendString:line];
+        };
+        for (NSDictionary *mode in BO2UNCFindModes(self->_menuRows)) append(@"P",mode[@"key"],mode[@"name"]);
+        for (NSDictionary *r in self->_menuRows) if ([r[@"mode"] isEqual:@"mp"]) {
+            append(@"S",r[@"id"],[NSString stringWithFormat:@"%@%@   %@   %@   %@   %@/%@",BO2UNCServerNeedsPIN(r)?@"[PIN] ":@"",r[@"hostname"],r[@"mapname"],r[@"state"],r[@"gametype"],r[@"players"],r[@"max"]]);
+        }
+        void (*publish)(const char*)=[self gameFunction:"bo2_unc_menu_data"];
+        if (publish) publish(snapshot.UTF8String);
+    }];
+}
+- (void)handleGuestMenu {
+    bool (*take)(char *,size_t)=[self gameFunction:"bo2_unc_menu_action"];
+    char buffer[80];
+    if (!take || !take(buffer,sizeof(buffer)) || _uncBusy || ![self uncAtMenu] || self.presentedViewController) return;
+    NSString *command=[NSString stringWithUTF8String:buffer];
+    if ([command isEqual:@"bo2_unc_steam"]) {
+        [self finishUNCAttempt:@"After signing in, reopen the app and choose Multiplayer to use your Steam account."];
+        [BO2SteamSignIn presentFromViewController:self];
+        return;
+    }
+    if ([command isEqual:@"bo2_unc_refresh"]) { [self refreshGuestDirectory]; return; }
+    for (NSDictionary *r in _menuRows) {
+        if (![command isEqual:[@"bo2_unc_join " stringByAppendingString:r[@"id"]]]) continue;
+        if (BO2UNCServerNeedsPIN(r)) [self askUNCPin:r[@"hostname"] submit:^(NSString *pin){[self joinUNCServer:r name:self->_uncPlayerName pin:pin];} cancel:^{}];
+        else [self joinUNCServer:r name:_uncPlayerName pin:nil];
+        return;
+    }
+    for (NSDictionary *mode in BO2UNCFindModes(_menuRows))
+        if ([command isEqual:[@"bo2_unc_find " stringByAppendingString:mode[@"key"]]]) { [self quickJoinMode:mode rows:_menuRows name:_uncPlayerName]; return; }
+    [self finishUNCAttempt:@"This entry has changed. Refresh the server list."];
+}
 - (void)uncTick {
     if(![self uncRunning]){return;}
+    if (_guestMenu) [self handleGuestMenu];
+    bool (*takeBrowserRequest)(void)=[self gameFunction:"bo2_unc_take_browser_request"];
+    if(takeBrowserRequest && takeBrowserRequest() && !self.presentedViewController)[self browseUNC];
     const uint32_t state=ClientState(_game,YES);
     if(state!=_lastState){fprintf(stderr,"[unc-flow] client state %u -> %u\n",_lastState,state);_lastState=state;}
     const BO2UNCPhase phase=BO2UNCClientPhase(state);
@@ -1259,16 +1290,14 @@ static NSString *RunLogSince(unsigned long long mark) {
     _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
-    if ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]) {
-        UIAlertController *menu=[UIAlertController alertControllerWithTitle:Modes()[mode] message:nil preferredStyle:UIAlertControllerStyleAlert];
-        [menu addAction:[UIAlertAction actionWithTitle:@"Play Online with Steam" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self startSteam:mode online:YES];
-        }]];
-        [menu addAction:[UIAlertAction actionWithTitle:@"Play Local" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self startLocal:mode];
-        }]];
-        [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:menu animated:YES completion:nil];
+    NSError *problem=nil;
+    if (!GameDirectory(&problem)) { _status.text=problem.localizedDescription; [self steamInstall]; return; }
+    if (![mode isEqual:@"sps"] && [BO2SteamSignIn accountName].length) {
+        [self startSteam:mode online:YES];
+        return;
+    }
+    if (![NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"] && ![BO2SteamSignIn accountName].length) {
+        [self steamAccount];
         return;
     }
     [self startLocal:mode];
@@ -1458,7 +1487,7 @@ static NSString *RunLogSince(unsigned long long mark) {
             QueueConnect(handle,queue,command,mp,2);
         });
     }
-    if(_uncServerID) {
+    if(_uncServerID || (!_server && [mode isEqual:@"mps"] && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue])) {
         // The exports the join needs (looked up again for every join, in runUNCJoin).
         bool (*uncStart)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_start");
         bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
@@ -1468,7 +1497,24 @@ static NSString *RunLogSince(unsigned long long mark) {
         if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
             _uncPin=nil;_status.text=@"This runtime does not support UNC Multiplayer joining.";return;
         }
-        _game=handle;_gameFiles=game;_uncRun=YES;_uncBusy=YES;_inLobby=NO;_deliberateLeave=NO;
+        _game=handle;_gameFiles=game;_uncRun=YES;_uncBusy=(_uncServerID!=nil);_inLobby=NO;_deliberateLeave=NO;
+        bool (*prepareMenu)(const uint8_t *,size_t)=dlsym(handle,"bo2_unc_menu_prepare");
+        NSURL *options=[NSBundle.mainBundle URLForResource:@"optionssettings" withExtension:@"luac" subdirectory:@"UNC/ui"];
+        NSData *chunk=options?[NSData dataWithContentsOfURL:options]:nil;
+        if(prepareMenu && chunk && !prepareMenu(chunk.bytes,chunk.length))
+            fprintf(stderr,"[unc-menu] incompatible options bytecode\n");
+        bool (*prepareFrontend)(const uint8_t*,size_t,const uint8_t*,size_t)=dlsym(handle,"bo2_unc_frontend_prepare");
+        NSURL *ui=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"UNC/ui"];
+        NSData *main=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"mainmenu.luac"]];
+        NSData *directory=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"directory.luac"]];
+        _guestMenu=prepareFrontend && prepareFrontend(main.bytes,main.length,directory.bytes,directory.length);
+        void (*publish)(const char *)=dlsym(handle,"bo2_unc_menu_data");
+        if (_guestMenu && publish && _steamLaunch && official) publish("I\tstatus\tREFRESH\nA\tsteam\tonline\n");
+        if (!_uncPlayerName.length) {
+            NSString *name=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
+            if (!BO2UNCPlayerNameValid(name)) name=_steamLaunch.personaName;
+            _uncPlayerName=BO2UNCPlayerNameValid(name)?name:@"iOS Player";
+        }
         const NSUInteger generation=++_joinGeneration;
         // On the test phone the title screen is up about 3 seconds after launch and the menu
         // takes about 11 seconds to load after the key press. A public match can end while this
@@ -1476,12 +1522,12 @@ static NSString *RunLogSince(unsigned long long mark) {
         // belongs to this first start only: later joins run with the game already at its menu.
         NSTimeInterval delay=MAX(15.0,UNCConnectDelay());
         _frontendReadyAt=NowMs()+(int64_t)(delay*1000);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(4,UNCConnectDelay()-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        if (_uncServerID) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(4,UNCConnectDelay()-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             if(!self->_started || self->_gameEnded)return;
             post(0x100,13,1);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{post(0x101,13,0xc0000001);});
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        if (_uncServerID) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
             if(!self->_started || self->_gameEnded || generation!=self->_joinGeneration)return;
             [self runUNCJoin:generation];
         });
@@ -1522,11 +1568,11 @@ static NSString *RunLogSince(unsigned long long mark) {
         ]];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(Delay(@"BO2ConnectDelay",65)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [notice removeFromSuperview]; });
     }
-    if (_uncServerID) {
+    if (_uncRun) {
         // The game has to reach its menu before it can connect, and nothing else on screen says so.
-        [self showUNCNotice:[NSString stringWithFormat:@"%@ The game loads first, then connects in about %.0f seconds. Wait at the menu.",
+        if (_uncServerID) [self showUNCNotice:[NSString stringWithFormat:@"%@ The game loads first, then connects in about %.0f seconds. Wait at the menu.",
             [self uncJoinNotice],MAX(15.0,UNCConnectDelay())] cancellable:YES];
-        [self installServersChip];
+        if (!_guestMenu) [self installServersChip];
         _lastState=0xFFFFFFFEu;_lastRoute=-2;
         _leaveCallers=[NSMutableSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"BO2UNCLeaveCallers"]?:@[]];
         __weak typeof(self) weakSelf=self;
@@ -1540,7 +1586,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_gameEnded=YES;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
+            self->_gameEnded=YES;[self->_menuRequest cancel];self->_menuRows=nil;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
             ++self->_joinGeneration;[self->_monitor invalidate];self->_monitor=nil;
             [self clearStay];self->_uncRun=NO;self->_uncBusy=NO;self->_quickActive=NO;[self->_serversChip removeFromSuperview];[self clearUNCNotice];
             [self finishSteamLaunch];
