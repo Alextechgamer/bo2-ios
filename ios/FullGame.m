@@ -316,6 +316,8 @@ static NSString *RunLogSince(unsigned long long mark) {
     void *_game;                      // the running Multiplayer runtime
     NSURL *_gameFiles;                // the game files that run uses (installed-map checks)
     BO2UNCDirectoryRequest *_menuRequest;
+    BOOL _findPopular;
+    NSUInteger _findGeneration;
     NSArray<NSDictionary *> *_menuRows;
     BOOL _guestMenu;
     BOOL _uncRun;                     // the run was started for UNC: the Servers control and in-process joins exist
@@ -961,6 +963,12 @@ static NSString *RunLogSince(unsigned long long mark) {
         }
         void (*publish)(const char*)=[self gameFunction:"bo2_unc_menu_data"];
         if (publish) publish(snapshot.UTF8String);
+        if (self->_findPopular) {
+            self->_findPopular=NO;
+            if (self->_findGeneration!=self->_joinGeneration || self->_uncBusy || ![self uncAtMenu]) return;
+            if (error) [self finishUNCAttempt:@"Could not refresh the server list. Try Find Match again."];
+            else [self quickJoinMode:@{@"key":@"popular",@"name":@"Multiplayer"} rows:rows name:self->_uncPlayerName];
+        }
     }];
 }
 - (void)handleGuestMenu {
@@ -974,6 +982,12 @@ static NSString *RunLogSince(unsigned long long mark) {
         return;
     }
     if ([command isEqual:@"bo2_unc_refresh"]) { [self refreshGuestDirectory]; return; }
+    if ([command isEqual:@"bo2_unc_find popular"]) {
+        _findPopular=YES;
+        _findGeneration=_joinGeneration;
+        [self refreshGuestDirectory];
+        return;
+    }
     for (NSDictionary *r in _menuRows) {
         if (![command isEqual:[@"bo2_unc_join " stringByAppendingString:r[@"id"]]]) continue;
         if (BO2UNCServerNeedsPIN(r)) [self askUNCPin:r[@"hostname"] submit:^(NSString *pin){[self joinUNCServer:r name:self->_uncPlayerName pin:pin];} cancel:^{}];

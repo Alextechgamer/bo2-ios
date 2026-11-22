@@ -76,6 +76,7 @@ inline std::vector<FindMode> findModes(const std::vector<QuickRow> &rows) {
 
 inline bool gametypeInMode(const std::string &gametype,const FindMode &mode) {
     const std::string g=detail::lower(gametype);
+    if(mode.key=="popular")return !g.empty() && !detail::partyGametype(g) && !detail::zombiesGametype(g);
     return !detail::partyGametype(g) && std::find(mode.gametypes.begin(),mode.gametypes.end(),g)!=mode.gametypes.end();
 }
 
@@ -89,7 +90,7 @@ inline std::string quickExclusion(const QuickRow &row,const FindMode &mode,bool 
     // A row that names one of the three Find Match playlists has to name the chosen one (a lobby's game type is only
     // whatever its host last picked). Other playlist ids (custom ones) are decided by the join's own playlist checks.
     static const std::set<std::string> known{"tdm","ffa","objective"};
-    if(!row.mm.empty() && known.count(detail::lower(row.mm)) && mode.key.compare(0,3,"gt:")!=0 && detail::lower(row.mm)!=mode.key)return "other playlist";
+    if(mode.key!="popular" && !row.mm.empty() && known.count(detail::lower(row.mm)) && mode.key.compare(0,3,"gt:")!=0 && detail::lower(row.mm)!=mode.key)return "other playlist";
     if(row.locked)return "private";
     if(row.modded)return "modded";
     if(row.max<1 || row.players>=row.max)return "full";
@@ -97,15 +98,14 @@ inline std::string quickExclusion(const QuickRow &row,const FindMode &mode,bool 
     return "";
 }
 
-// The candidates in the order to try: a running match before any lobby; within each, the most players first (they
-// have a game going and still have room), then the host name and id, so the order is the same on every run.
+// Most players first. Break ties by match state, host name and ID.
 inline std::vector<QuickRow> quickJoinCandidates(const std::vector<QuickRow> &rows,const FindMode &mode,bool allowLobbies) {
     std::vector<QuickRow> result;
     for(const auto &row:rows)if(quickExclusion(row,mode,allowLobbies).empty())result.push_back(row);
     std::stable_sort(result.begin(),result.end(),[](const QuickRow &a,const QuickRow &b){
         const bool am=a.state=="match",bm=b.state=="match";
-        if(am!=bm)return am;
         if(a.players!=b.players)return a.players>b.players;
+        if(am!=bm)return am;
         if(a.hostname!=b.hostname)return a.hostname<b.hostname;
         return a.id<b.id;
     });

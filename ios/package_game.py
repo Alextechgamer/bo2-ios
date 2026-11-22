@@ -25,9 +25,16 @@ EXECUTABLES = {"sps": "t6sp.exe", "mps": "t6mp.exe", "zms": "t6zm.exe"}
 def command(*args):
     subprocess.run([str(a) for a in args],check=True)
 
+def add_iphone_icon(app, info, source):
+    for scale in (2, 3):
+        size = 60 * scale
+        command("sips", "-s", "format", "png", "-z", size, size, source,
+                "--out", app / f"AppIcon60x60@{scale}x.png")
+    info["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}}
+
 
 def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, lan_root, private_server,
-            unsigned=False, shell_only=False, modes=ALL_MODES, unc_resources=None):
+            unsigned=False, shell_only=False, modes=ALL_MODES, unc_resources=None, app_icon=None):
     MODES = tuple(mode for mode in ALL_MODES if mode in modes)
     if not MODES:
         raise ValueError("No game mode to package")
@@ -116,6 +123,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             plistlib.loads(ent.read_bytes())
         info_path=app/"Info.plist"
         info=plistlib.loads(info_path.read_bytes())
+        if app_icon:
+            add_iphone_icon(app, info, app_icon)
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
         info["BO2UNCJoiningEnabled"] = unc_joining
         info["BO2UNCLobbyJoiningEnabled"] = unc_lobby_joining
@@ -189,7 +198,8 @@ if __name__=="__main__":
                    help="The modes to put in the app; each one listed must be linked")
     p.add_argument("--private-server", type=IPv4Address, help="Private IPv4 gateway preset for the Join menu and USB fallback")
     p.add_argument("--unc-resources", type=Path, help="Private test resources prepared by prepare_unc_resources.py")
+    p.add_argument("--app-icon", type=Path, help="Square opaque artwork for the iPhone home screen")
     a=p.parse_args()
     if not a.unsigned and not a.team: p.error("--team is required unless --unsigned")
     package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.lan_root,a.private_server,
-            a.unsigned,a.shell_only,a.modes,a.unc_resources)
+            a.unsigned,a.shell_only,a.modes,a.unc_resources,a.app_icon)

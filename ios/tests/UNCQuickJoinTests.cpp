@@ -17,12 +17,16 @@ int main(){
     for(const char *g:{"dom","hq","koth","sd","dem","ctf","conf"})assert(gametypeInMode(g,objective) && !gametypeInMode(g,tdm));
     for(const char *g:{"gun","sas","shrp","oic","k9","K9"})for(const auto &m:modes)assert(!gametypeInMode(g,m));
 
-    // Ordering: running matches before lobbies, then most players, then name/id; only enabled lobbies appear.
+    // Occupancy outranks state when lobby joining is enabled.
     {
         std::vector<QuickRow> rows={row("L1","tdm","lobby",9),row("M1","tdm","match",3),row("M2","tdm","match",8),row("M3","tdm","match",8),row("M4","tdm","match",11)};
         rows[3].hostname="aaa";   // M3 sorts before M2 on the name when the players tie
         assert(ids(quickJoinCandidates(rows,tdm,false))==(std::vector<std::string>{"M4","M3","M2","M1"}));
-        assert(ids(quickJoinCandidates(rows,tdm,true))==(std::vector<std::string>{"M4","M3","M2","M1","L1"}));
+        assert(ids(quickJoinCandidates(rows,tdm,true))==(std::vector<std::string>{"M4","L1","M3","M2","M1"}));
+        auto ffaLobby=row("F1","dm","lobby",15,18);
+        ffaLobby.mm="ffa";
+        rows.push_back(ffaLobby);
+        assert(quickJoinCandidates(rows,{"popular","Multiplayer",{}},true).front().id=="F1");
         // A match with the most players that is FULL is out; the next one with room wins.
         rows[4].players=12;
         assert(quickJoinCandidates(rows,tdm,false).front().id=="M3");

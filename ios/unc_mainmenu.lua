@@ -33,8 +33,43 @@ local function page(id, title, controller)
     return menu
 end
 
+local function highlight(menu, button)
+    if not menu.bo2Selectors then
+        menu.bo2Selectors = {}
+        menu:registerEventHandler("bo2_selection",function()
+            for control,frame in pairs(menu.bo2Selectors) do
+                if control:getParent() then
+                    frame:setAlpha(control:isInFocus() and 1 or 0)
+                else
+                    menu.bo2Selectors[control] = nil
+                end
+            end
+            return true
+        end)
+        menu:addElement(LUI.UITimer.new(100,"bo2_selection",false,menu))
+    end
+    local frame = LUI.UIElement.new()
+    frame:setLeftRight(true,true,-4,4)
+    frame:setTopBottom(true,true,0,0)
+    local function edge(left,right,x1,x2,top,bottom,y1,y2)
+        local line = LUI.UIImage.new()
+        line:setLeftRight(left,right,x1,x2)
+        line:setTopBottom(top,bottom,y1,y2)
+        line:setRGB(1,0.42,0.08)
+        frame:addElement(line)
+    end
+    edge(true,true,0,0,true,false,0,2)
+    edge(true,true,0,0,false,true,-2,0)
+    edge(true,false,0,2,true,true,0,0)
+    edge(false,true,-2,0,true,true,0,0)
+    frame:setAlpha(0)
+    button:addElement(frame)
+    menu.bo2Selectors[button] = frame
+end
+
 local function action(menu, label, callback)
     local button = menu.buttonList:addButton(label)
+    highlight(menu, button)
     button:registerEventHandler("button_action", function(_, event)
         callback(event.controller)
         return true
@@ -100,7 +135,8 @@ LUI.createMenu.BO2Servers = function(c) return directory(c,false) end
 LUI.createMenu.BO2Playlists = function(c) return directory(c,true) end
 LUI.createMenu.BO2UNCOnline = function(c)
     local menu = page("BO2UNCOnline","MULTIPLAYER",c)
-    local first = action(menu,"FIND MATCH",function(controller) menu:openPopup("BO2Playlists",controller) end)
+    local first = action(menu,"FIND MATCH",function() send("bo2_unc_find popular") end)
+    action(menu,"PLAYLISTS",function(controller) menu:openPopup("BO2Playlists",controller) end)
     action(menu,"SERVER BROWSER",function(controller) menu:openPopup("BO2Servers",controller) end)
     first:processEvent({name="gain_focus",controller=c})
     return menu
@@ -111,6 +147,7 @@ LUI.createMenu.MainMenu = function(controller,...)
     local menu = stock(controller,...)
     if menu.buttonList then
         if menu.mainLobbyButton and menu.mainLobbyButton.setLabel then
+            highlight(menu,menu.mainLobbyButton)
             menu.mainLobbyButton:setLabel("STEAM")
             if not string.find(snapshot(), "A\tsteam\tonline\n", 1, true) then
                 menu.mainLobbyButton:registerEventHandler("button_action",function()

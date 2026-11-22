@@ -247,7 +247,9 @@ NSArray<NSDictionary<NSString *,NSString *> *> *BO2UNCFindModes(NSArray<NSDictio
 NSArray<NSDictionary *> *BO2UNCQuickJoinOrder(NSArray<NSDictionary *> *rows,NSString *modeKey,BOOL allowLobbies,NSString *(^refusal)(NSDictionary *row)) {
     const auto quick=QuickRows(rows,refusal);
     const std::string key=modeKey.UTF8String?:"";
-    for(const auto &mode:bo2unc::findModes(quick)) {
+    auto modes=bo2unc::findModes(quick);
+    modes.push_back({"popular","Multiplayer",{}});
+    for(const auto &mode:modes) {
         if(mode.key!=key)continue;
         NSMutableArray *ordered=[NSMutableArray new];
         for(const auto &chosen:bo2unc::quickJoinCandidates(quick,mode,allowLobbies))
