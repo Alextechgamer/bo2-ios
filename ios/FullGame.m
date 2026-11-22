@@ -324,6 +324,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     NSString *_joinPin;               // the PIN of the join in flight, kept only to become the stay's PIN; memory only
     BOOL _inLobby;                    // the last join was a lobby that was accepted
     uint32_t _lastState;
+    NSInteger _lastRoute;
     NSTimer *_monitor;
     UIButton *_serversChip;
     BO2UNCJoinWatch *_joinWatch;
@@ -552,6 +553,17 @@ static NSString *RunLogSince(unsigned long long mark) {
 // relay watcher, lobby poll, timers) checks it and does nothing, so a stale step can never act on a newer join.
 - (void *)gameFunction:(const char *)name { return _game ? dlsym(_game,name) : NULL; }
 - (BO2UNCPhase)uncPhase { return _game ? BO2UNCClientPhase(ClientState(_game,YES)) : BO2UNCPhaseUnknown; }
+// Whether the transport's route is open: -1 unknown (the runtime lacks bo2_unc_active), 0 closed, 1 open. The game's own
+// disconnect closes it, so it tells a session's end without depending on what the client state values mean.
+- (NSInteger)uncRouteOpen {
+    bool (*active)(void)=[self gameFunction:"bo2_unc_active"];
+    return active?(active()?1:0):-1;
+}
+// At the game's menu: the client state says so, or the route is closed and the client is not in a match.
+- (BOOL)uncAtMenu {
+    const BO2UNCPhase phase=[self uncPhase];
+    return phase==BO2UNCPhaseMenu || ([self uncRouteOpen]==0 && phase!=BO2UNCPhaseActive);
+}
 - (BOOL)uncLobbiesEnabled { return [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCLobbyJoiningEnabled"] boolValue]; }
 - (BOOL)uncRunning { return _started && !_gameEnded && _uncRun; }
 // The reason a row cannot be joined at all, or nil: the gates a list tap, Find Match and a rejoin all share.
@@ -625,15 +637,15 @@ static NSString *RunLogSince(unsigned long long mark) {
     ]];
     _serversChip=chip;
 }
-- (void)updateServersChip:(BO2UNCPhase)phase {
-    _serversChip.hidden=![self uncRunning] || _uncBusy || phase!=BO2UNCPhaseMenu || self.presentedViewController!=nil;
+- (void)updateServersChip {
+    _serversChip.hidden=![self uncRunning] || _uncBusy || ![self uncAtMenu] || self.presentedViewController!=nil;
 }
 - (void)browseUNC {
     if (_checking || _installer || _uncBusy) return;
     const BOOL running=[self uncRunning];
     if (_started && !running) return;
-    // The phase is read again here: the Servers control follows the game's state a moment late.
-    if (running && [self uncPhase]!=BO2UNCPhaseMenu) return;
+    // The state is read again here: the Servers control follows the game's state a moment late.
+    if (running && ![self uncAtMenu]) return;
     // Opening the list is a player action: it ends any automatic rejoin and forgets the remembered PIN.
     [self clearStay];
     [self presentUNCList:nil];
@@ -717,7 +729,9 @@ static NSString *RunLogSince(unsigned long long mark) {
     [_joinWatch cancel];[_matchWatch stop];[_uncSession cancel];_uncSession=nil;_joinPin=nil;
     [self showUNCNotice:[self uncJoinNotice] cancellable:YES];
     const BO2UNCPhase phase=[self uncPhase];
-    if(phase==BO2UNCPhaseMenu || phase==BO2UNCPhaseUnknown) {
+    // With neither a state word nor the route export nothing can be told: treat the game as at its menu (as before).
+    const BOOL atMenu=[self uncAtMenu] || (phase==BO2UNCPhaseUnknown && [self uncRouteOpen]<0);
+    if(atMenu) {
         // Already at the menu (a failed join, a dropped match, the first screen): a short pause, then the join. A lobby
         // the player is sitting in is at the menu too: it is left with the same disconnect (unverified on a device).
         if(_inLobby) {
@@ -727,7 +741,7 @@ static NSString *RunLogSince(unsigned long long mark) {
             [self settleThenJoin:generation after:4.0];
             return;
         }
-        [self settleThenJoin:generation after:phase==BO2UNCPhaseMenu?1.0:0];
+        [self settleThenJoin:generation after:phase==BO2UNCPhaseUnknown?0:1.0];
         return;
     }
     void (*queue)(const char *)=[self gameFunction:"bo2_cmd_queue"];
@@ -744,7 +758,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 }
 - (void)pollLeave:(NSUInteger)generation {
     if(generation!=_joinGeneration || _gameEnded)return;
-    switch([_leaveWatch tickPhase:[self uncPhase] at:NowMs()]) {
+    switch([_leaveWatch tickPhase:[self uncPhase] at:NowMs() routeOpen:[self uncRouteOpen]]) {
     case 1: {   // back at the menu
         // The caller of this disconnect is the game's own `disconnect` command: remember it, so a later drop from any other
         // caller is known not to be a leave typed or tapped by the player.
@@ -788,7 +802,20 @@ static NSString *RunLogSince(unsigned long long mark) {
 - (void)teardownUNCConnection {
     [_joinWatch cancel];[_matchWatch stop];[_uncSession cancel];_uncSession=nil;_uncPin=nil;_joinPin=nil;_inLobby=NO;
     void (*queue)(const char *)=[self gameFunction:"bo2_cmd_queue"];
-    if(queue && _game && ClientState(_game,YES)!=UINT32_MAX && [self uncPhase]!=BO2UNCPhaseMenu){_deliberateLeave=YES;queue("disconnect");}
+    if(queue && _game && ![self uncAtMenu]) {
+        // The game's own disconnect ends the session and closes the route: its caller is recorded (that is how the
+        // launcher learns which caller is the game's own leave) and the host gets the final packets. Closing the route
+        // here as well would hide the disconnect from the transport, so the stop is only a fallback a few seconds later.
+        _deliberateLeave=YES;queue("disconnect");
+        __weak typeof(self) weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(3*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            typeof(self) self=weakSelf;
+            if(!self || self->_uncBusy || self->_matchWatch.watching)return;
+            void (*stop)(void)=[self gameFunction:"bo2_unc_stop"];
+            if(stop)stop();
+        });
+        return;
+    }
     void (*uncStop)(void)=[self gameFunction:"bo2_unc_stop"];
     if(uncStop)uncStop();
 }
@@ -845,7 +872,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 // Forgets the stay: no automatic rejoin, and the remembered PIN is gone. Called when the player leaves, cancels, opens the
 // list, is kicked or the game ends.
 - (void)clearStay {
-    [_rejoinPlan cancel];_rejoinPlan=nil;_listRequest=nil;
+    [_rejoinPlan cancel];_rejoinPlan=nil;[_listRequest cancel];_listRequest=nil;
     BOOL notice=_stayNotice;_stayNotice=NO;
     _stayID=nil;_stayName=nil;_stayPin=nil;
     [_matchWatch stop];
@@ -867,7 +894,13 @@ static NSString *RunLogSince(unsigned long long mark) {
         if(!self || self->_gameEnded || generation!=self->_joinGeneration || ![stayID isEqual:self->_stayID])return;
         NSString *reason=RunLogSince(mark);
         NSString *why=nil;
-        const BOOL again=BO2UNCShouldRejoin(deliberate,YES,activeMs,reason,fresh?caller:0,self->_leaveCallers,fresh&&heard,fresh?quiet:-1,&why);
+        NSMutableSet<NSNumber *> *serverDriven=[NSMutableSet new];
+        for(id item in [NSUserDefaults.standardUserDefaults arrayForKey:@"BO2UNCServerDrivenCallers"]) {
+            // Filled from a device log (the "session ended by a disconnect from 0x..." line): numbers or 0x... text.
+            const unsigned long value=[item isKindOfClass:NSString.class]?strtoul([(NSString *)item UTF8String],NULL,0):[item unsignedLongValue];
+            if(value)[serverDriven addObject:@(value)];
+        }
+        const BOOL again=BO2UNCShouldRejoin(deliberate,YES,activeMs,reason,fresh?caller:0,self->_leaveCallers,serverDriven,fresh&&heard,fresh?quiet:-1,&why);
         fprintf(stderr,"[unc-flow] the match lasted %lld s and the session ended: %s, %s\n",activeMs/1000,why.UTF8String?:"",again?"rejoining":"not rejoining");
         if(!again){[self clearStay];return;}
         self->_rejoinPlan=[[BO2UNCRejoinPlan alloc] initAt:NowMs()];
@@ -921,17 +954,24 @@ static NSString *RunLogSince(unsigned long long mark) {
     const uint32_t state=ClientState(_game,YES);
     if(state!=_lastState){fprintf(stderr,"[unc-flow] client state %u -> %u\n",_lastState,state);_lastState=state;}
     const BO2UNCPhase phase=BO2UNCClientPhase(state);
+    const NSInteger route=[self uncRouteOpen];
+    if(route!=_lastRoute){fprintf(stderr,"[unc-flow] route %s\n",route<0?"unknown":route?"open":"closed");_lastRoute=route;}
     const int64_t now=NowMs();
     if(_joinWatch.active) {
-        const NSInteger outcome=[_joinWatch tickPhase:phase at:now];
+        const NSInteger outcome=[_joinWatch tickPhase:phase at:now routeOpen:route];
         if(outcome==1)[self uncJoined];
         else if(outcome==2)[self uncConnectionFailed:_joinWatch.reason];
     } else if(_matchWatch.watching) {
-        const int64_t lasted=[_matchWatch tickPhase:phase at:now];
+        const int64_t lasted=[_matchWatch tickPhase:phase at:now routeOpen:route];
         if(lasted>=0)[self matchDropped:lasted];
     }
+    // A leave the launcher made itself (its own `disconnect`) teaches which caller address is the game's own leave.
+    if(_deliberateLeave) {
+        uint32_t seq=0,caller=0;bool (*last)(uint32_t *,uint32_t *,bool *,int32_t *)=[self gameFunction:"bo2_unc_last_disconnect"];
+        if(last && last(&seq,&caller,NULL,NULL) && seq!=_dropSeq){_dropSeq=seq;if(caller)[self learnLeaveCaller:caller];}
+    }
     if(_rejoinPlan && !_rejoinPlan.over && [_rejoinPlan dueAt:now])[self pollRejoinList];
-    [self updateServersChip:phase];
+    [self updateServersChip];
 }
 // Asks for a private UNC server's PIN over the running game. The PIN goes only to submit: it is not stored, logged or
 // shown in the alert text, and the field is cleared when read. Malformed input asks again without sending anything.
@@ -1484,7 +1524,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         [self showUNCNotice:[NSString stringWithFormat:@"%@ The game loads first, then connects in about %.0f seconds. Wait at the menu.",
             [self uncJoinNotice],UNCConnectDelay()] cancellable:YES];
         [self installServersChip];
-        _lastState=0xFFFFFFFEu;
+        _lastState=0xFFFFFFFEu;_lastRoute=-2;
         _leaveCallers=[NSMutableSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"BO2UNCLeaveCallers"]?:@[]];
         __weak typeof(self) weakSelf=self;
         _monitor=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer){[weakSelf uncTick];}];

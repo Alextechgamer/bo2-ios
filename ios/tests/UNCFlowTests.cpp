@@ -15,6 +15,23 @@ int main(){
         assert(w.tick(ClientPhase::Connecting,2000)==JoinOutcome::Waiting);
         assert(w.tick(ClientPhase::Active,9000)==JoinOutcome::Established && !w.active());
         assert(w.tick(ClientPhase::Menu,9500)==JoinOutcome::Waiting);      // finished: no further answer
+        // With the route state: a healthy join may pass through client states that look like "menu" (3, 4 and 0..2 as the
+        // frontend loads) while the route stays open: that is not a failure. The route closing is.
+        {
+            JoinWatch healthy;healthy.begin(0);
+            const ClientPhase path[]={ClientPhase::Menu,ClientPhase::Connecting,ClientPhase::Menu,ClientPhase::Connecting,ClientPhase::Menu};
+            int64_t t=0;for(ClientPhase ph:path){t+=1000;assert(healthy.tick(ph,t,RouteState::Open)==JoinOutcome::Waiting);}
+            assert(healthy.tick(ClientPhase::Active,t+1000,RouteState::Open)==JoinOutcome::Established);
+            JoinWatch dead;dead.begin(0);
+            assert(dead.tick(ClientPhase::Connecting,500,RouteState::Open)==JoinOutcome::Waiting);
+            assert(dead.tick(ClientPhase::Menu,3000,RouteState::Closed)==JoinOutcome::Failed && !dead.reason().empty());
+            JoinWatch closedEarly;closedEarly.begin(0);   // the route closes before any state change
+            assert(closedEarly.tick(ClientPhase::Menu,100,RouteState::Closed)==JoinOutcome::Failed);
+            JoinWatch openForever;openForever.begin(0);   // route open, client never moves: the time cap decides
+            assert(openForever.tick(ClientPhase::Menu,29999,RouteState::Open)==JoinOutcome::Waiting);
+            assert(openForever.tick(ClientPhase::Menu,30000,RouteState::Open)==JoinOutcome::Failed);
+        }
+        // Without the route export only the client state can tell: back at the menu after progress is a failure.
         JoinWatch early;early.begin(0);
         early.tick(ClientPhase::Connecting,500);
         assert(early.tick(ClientPhase::Menu,3000)==JoinOutcome::Failed && !early.reason().empty());
@@ -35,6 +52,14 @@ int main(){
         assert(l.tick(ClientPhase::Menu,5500)==LeaveOutcome::AtMenu);
         assert(l.tick(ClientPhase::Unknown,20999)==LeaveOutcome::Waiting && l.tick(ClientPhase::Unknown,21000)==LeaveOutcome::TimedOut);
         assert(l.tick(ClientPhase::Active,21000)==LeaveOutcome::TimedOut);
+        // A closed route (the game's disconnect closed it) counts as the menu after a short grace, whatever state value the
+        // menu idles at; never while the client is still in the match, and not before the grace.
+        LeaveWatch r;r.begin(1000);
+        assert(r.tick(ClientPhase::Connecting,3999,RouteState::Closed)==LeaveOutcome::Waiting);
+        assert(r.tick(ClientPhase::Connecting,4000,RouteState::Closed)==LeaveOutcome::AtMenu);
+        assert(r.tick(ClientPhase::Unknown,4000,RouteState::Closed)==LeaveOutcome::AtMenu);
+        assert(r.tick(ClientPhase::Active,5000,RouteState::Closed)==LeaveOutcome::Waiting);
+        assert(r.tick(ClientPhase::Connecting,5000,RouteState::Open)==LeaveOutcome::Waiting);
     }
     // MatchWatch: a drop to the menu reports how long the match lasted, once.
     {
@@ -43,6 +68,11 @@ int main(){
         auto d=m.tick(ClientPhase::Menu,61000);
         assert(d && *d==60000 && !m.watching() && !m.tick(ClientPhase::Menu,62000));
         MatchWatch off;assert(!off.tick(ClientPhase::Menu,1));
+        // With the route state, the route closing is the end; a menu-like state while it is open (a map change) is not.
+        MatchWatch routed;routed.begin(0);
+        assert(!routed.tick(ClientPhase::Menu,5000,RouteState::Open) && routed.watching());
+        auto ended=routed.tick(ClientPhase::Active,90000,RouteState::Closed);
+        assert(ended && *ended==90000 && !routed.watching());
     }
     // Caller classification: unknown until the console leave has been learned, then everything else is the game's own.
     {

@@ -15,6 +15,9 @@
 namespace bo2unc {
 
 enum class ClientPhase {Unknown,Menu,Connecting,Active};
+// Whether the transport's route is open (bo2_unc_active). The route is closed by the game's own disconnect, so it says
+// "the session ended" without depending on what the client state values 1 to 9 mean. Unknown: the runtime lacks the export.
+enum class RouteState {Unknown,Open,Closed};
 inline ClientPhase clientPhase(uint32_t state) {
     if(state==UINT32_MAX)return ClientPhase::Unknown;
     if(state<=2)return ClientPhase::Menu;
@@ -23,7 +26,10 @@ inline ClientPhase clientPhase(uint32_t state) {
 }
 
 // One started join (the connect command is queued): has it worked, or failed, and why?
-// Active means joined. Menu after any progress means the connection ended before the match started. A game that
+// Active means joined. The route closing before that means the connection ended before the match started: the failure
+// signal comes from the transport (the game's disconnect closes the route), not from the client state, because the
+// frontend may pass through states that look like "menu" while a healthy join is still going. Only a runtime without
+// the route export (route Unknown) falls back to the client state returning to the menu after progress. A game that
 // never leaves the menu (the connect was swallowed before the frontend finished loading) or never finishes loading
 // is a failure too, so a search can go on and a person is never left looking at a menu with no word.
 enum class JoinOutcome {Waiting,Established,Failed};
@@ -33,11 +39,13 @@ public:
     void begin(int64_t now){begun_=now;progress_=false;reason_.clear();active_=true;}
     bool active() const {return active_;}
     void cancel(){active_=false;}
-    JoinOutcome tick(ClientPhase phase,int64_t now) {
+    JoinOutcome tick(ClientPhase phase,int64_t now,RouteState route=RouteState::Unknown) {
         if(!active_)return JoinOutcome::Waiting;
         if(phase==ClientPhase::Active){active_=false;return JoinOutcome::Established;}
         if(phase==ClientPhase::Connecting){if(!progress_){progress_=true;progressAt_=now;}}
-        if(phase==ClientPhase::Menu && progress_)return fail("The server closed the connection before the match started.");
+        // The route was opened for this join (begin is called right after it): closed again means the session is over.
+        if(route==RouteState::Closed)return fail("The server closed the connection before the match started.");
+        if(route==RouteState::Unknown && phase==ClientPhase::Menu && progress_)return fail("The server closed the connection before the match started.");
         if(!progress_ && now-begun_>=noProgressMs)return fail("The game did not start connecting. Check that it is at its main menu and try again.");
         if(progress_ && now-progressAt_>=loadingMs)return fail("Loading the match took too long.");
         return JoinOutcome::Waiting;
@@ -57,8 +65,12 @@ class LeaveWatch {
 public:
     int64_t limitMs=20000;
     void begin(int64_t now){begun_=now;}
-    LeaveOutcome tick(ClientPhase phase,int64_t now) const {
+    // A closed route (the game's disconnect closes it) with the client not in the match, for a short while, also counts as
+    // back at the menu: that does not depend on which state value the menu idles at.
+    int64_t routeGraceMs=3000;
+    LeaveOutcome tick(ClientPhase phase,int64_t now,RouteState route=RouteState::Unknown) const {
         if(phase==ClientPhase::Menu)return LeaveOutcome::AtMenu;
+        if(route==RouteState::Closed && phase!=ClientPhase::Active && now-begun_>=routeGraceMs)return LeaveOutcome::AtMenu;
         return now-begun_>=limitMs?LeaveOutcome::TimedOut:LeaveOutcome::Waiting;
     }
 private:
@@ -71,9 +83,13 @@ public:
     void begin(int64_t now){activeSince_=now;watching_=true;}
     void stop(){watching_=false;}
     bool watching() const {return watching_;}
-    // The milliseconds the session was in the match, once the client is back at the menu; nothing while it is not.
-    std::optional<int64_t> tick(ClientPhase phase,int64_t now) {
-        if(!watching_ || phase!=ClientPhase::Menu)return std::nullopt;
+    // The milliseconds the session was in the match, once it has ended; nothing while it goes on. With the route state
+    // the end is the route closing (a client state that looks like "menu" while the route is open, as during a map
+    // change, is not an end); without it, the client state returning to the menu.
+    std::optional<int64_t> tick(ClientPhase phase,int64_t now,RouteState route=RouteState::Unknown) {
+        if(!watching_)return std::nullopt;
+        const bool ended=route==RouteState::Unknown?phase==ClientPhase::Menu:route==RouteState::Closed;
+        if(!ended)return std::nullopt;
         watching_=false;return now-activeSince_;
     }
 private:

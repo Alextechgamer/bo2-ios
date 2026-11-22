@@ -272,14 +272,17 @@ BO2UNCPhase BO2UNCClientPhase(uint32_t state) {
     default:return BO2UNCPhaseUnknown;
     }
 }
+static bo2unc::RouteState CppRoute(NSInteger r){return r<0?bo2unc::RouteState::Unknown:r?bo2unc::RouteState::Open:bo2unc::RouteState::Closed;}
 static bo2unc::ClientPhase CppPhase(BO2UNCPhase p) {
     return p==BO2UNCPhaseMenu?bo2unc::ClientPhase::Menu:p==BO2UNCPhaseConnecting?bo2unc::ClientPhase::Connecting:
            p==BO2UNCPhaseActive?bo2unc::ClientPhase::Active:bo2unc::ClientPhase::Unknown;
 }
 BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSString *reasonText,uint32_t caller,
-                        NSSet<NSNumber *> *consoleLeaveCallers,BOOL hostHeard,int32_t hostQuietMs,NSString **why) {
+                        NSSet<NSNumber *> *consoleLeaveCallers,NSSet<NSNumber *> *serverDrivenCallers,
+                        BOOL hostHeard,int32_t hostQuietMs,NSString **why) {
     bo2unc::CallerTable table;
     for(NSNumber *n in consoleLeaveCallers)table.consoleLeave.insert(n.unsignedIntValue);
+    for(NSNumber *n in serverDrivenCallers)table.serverDriven.insert(n.unsignedIntValue);
     bo2unc::DropFacts facts;
     facts.deliberate=deliberate;facts.reachedActive=reachedActive;facts.activeMs=activeMs;
     facts.reason=bo2unc::classifyReasonText(reasonText.UTF8String?:"");
@@ -296,17 +299,17 @@ BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSSt
 - (NSString *)reason{return [NSString stringWithUTF8String:_watch.reason().c_str()];}
 - (void)beginAt:(int64_t)ms{_watch.begin(ms);}
 - (void)cancel{_watch.cancel();}
-- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms{return NSInteger(_watch.tick(CppPhase(phase),ms));}
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms routeOpen:(NSInteger)route{return NSInteger(_watch.tick(CppPhase(phase),ms,CppRoute(route)));}
 @end
 @implementation BO2UNCLeaveWatch {bo2unc::LeaveWatch _watch;}
 - (void)beginAt:(int64_t)ms{_watch.begin(ms);}
-- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms{return NSInteger(_watch.tick(CppPhase(phase),ms));}
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms routeOpen:(NSInteger)route{return NSInteger(_watch.tick(CppPhase(phase),ms,CppRoute(route)));}
 @end
 @implementation BO2UNCMatchWatch {bo2unc::MatchWatch _watch;}
 - (BOOL)watching{return _watch.watching();}
 - (void)beginAt:(int64_t)ms{_watch.begin(ms);}
 - (void)stop{_watch.stop();}
-- (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms{auto d=_watch.tick(CppPhase(phase),ms);return d?*d:-1;}
+- (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms routeOpen:(NSInteger)route{auto d=_watch.tick(CppPhase(phase),ms,CppRoute(route));return d?*d:-1;}
 @end
 @implementation BO2UNCRejoinPlan {bo2unc::RejoinPlan _plan;}
 - (instancetype)initAt:(int64_t)ms{if((self=[super init]))_plan=bo2unc::RejoinPlan(ms);return self;}

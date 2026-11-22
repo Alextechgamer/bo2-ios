@@ -72,30 +72,33 @@ BO2UNCPhase BO2UNCClientPhase(uint32_t state);
 // YES when a session that dropped to the menu may be rejoined on its own. Every argument is a fact the launcher knows;
 // unknown facts make the answer NO. why names the deciding fact (no PIN or address in it) for the run log.
 BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSString *reasonText,uint32_t caller,
-                        NSSet<NSNumber *> *consoleLeaveCallers,BOOL hostHeard,int32_t hostQuietMs,NSString **why);
+                        NSSet<NSNumber *> *consoleLeaveCallers,NSSet<NSNumber *> *serverDrivenCallers,
+                        BOOL hostHeard,int32_t hostQuietMs,NSString **why);
 #ifdef __cplusplus
 }
 #endif
 
+// Whether the transport's route is open (bo2_unc_active): -1 unknown (the runtime lacks the export), 0 closed, 1 open.
+// The route closing is how a session end is told, independent of what the client state values mean.
 // A started join: 0 waiting, 1 joined (the client is in the match), 2 failed (reason says why).
 @interface BO2UNCJoinWatch : NSObject
 @property(nonatomic,readonly) BOOL active;
 @property(nonatomic,readonly,copy) NSString *reason;
 - (void)beginAt:(int64_t)milliseconds;
 - (void)cancel;
-- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds;
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds routeOpen:(NSInteger)route;
 @end
 // Leaving the current server first: 0 waiting, 1 back at the menu, 2 gave up waiting.
 @interface BO2UNCLeaveWatch : NSObject
 - (void)beginAt:(int64_t)milliseconds;
-- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds;
+- (NSInteger)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds routeOpen:(NSInteger)route;
 @end
 // An established match: the milliseconds it lasted once the client is back at the menu, otherwise -1.
 @interface BO2UNCMatchWatch : NSObject
 @property(nonatomic,readonly) BOOL watching;
 - (void)beginAt:(int64_t)milliseconds;
 - (void)stop;
-- (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds;
+- (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)milliseconds routeOpen:(NSInteger)route;
 @end
 // The bounded wait for the same server after a match. The list is read from the public HTTPS directory by the caller
 // and described by the row (nil when not listed), whether lobby joining is enabled, and a hard refusal text (nil when
