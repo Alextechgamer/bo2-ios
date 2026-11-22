@@ -251,15 +251,18 @@ poll, timers) checks it and does nothing, so a stale step cannot act on a newer 
   format call refuses while a route is open), waits about 4 s for the frontend, and then joins. The 10 s launch delay
   and the menu key press belong to the first start only. A lobby the player sits in is left with the same
   `disconnect` (unverified on a device).
-- **Joined or failed.** A match join has worked when the client state reaches active; it failed when the client is
-  back at the menu after having started connecting, never started connecting within 30 s, or took over 150 s to load
-  (`JoinWatch`). A failed or cancelled join (including cancelling the PIN prompt and Cancel on the notice) returns to
+- **Joined or failed.** A match join has worked when the client state reaches active; it failed when the transport's
+  route (`bo2_unc_active`) closes before that (the game's own disconnect closes it), the client never started
+  connecting within 30 s, or took over 150 s to load (`JoinWatch`). The route, not the client state, is the failure
+  signal because the frontend may pass through states that look like the menu during a healthy join; only a runtime
+  without that export falls back to "back at the menu after progress". A failed or cancelled join (including cancelling the PIN prompt and Cancel on the notice) returns to
   the server list with the reason; nothing needs an app restart. A build whose runtime has no state word falls back
   to the earlier "connect queued" behaviour.
 - **Connection state values.** The reference client names disconnected 0, challenging 5 and active 10; the
   runtime's hooks treat 6 to 9 as loading. The launcher takes 0 to 2 as "at the menu", 3 to 9 as connecting or loading and 10
-  as in the match. These are unverified on a device: every transition is logged as
-  `[unc-flow] client state A -> B`.
+  as in the match, and also counts the game as at its menu when the route is closed and the client is not in a match
+  (so the Servers control does not depend on which value the menu idles at). These are unverified on a device: every
+  transition is logged as `[unc-flow] client state A -> B` and `[unc-flow] route open/closed`.
 
 ## Find Match (Quick Join)
 
@@ -286,13 +289,18 @@ When a match join is established the launcher watches for the client dropping to
 match ended, it looks for the same server in the public list and rejoins it once, with a visible "Rejoining <name>...
 waiting for its next match" notice and Cancel.
 
-- **Decision** (`rejoinVerdict` in `ios/UNCFlow.h`, unit-tested). Rejoin only when: the client really reached the
-  match and was in it at least 20 s; the launcher did not end it (a switch, Cancel); the game's log shows no kick or
-  timeout text; the session end came from a different caller than the game's own `disconnect` command (the launcher
-  learns that caller address from its own deliberate leave and keeps it in the defaults; until it is known the answer is
-  "unsure"); and the transport heard the host within 4 s of the drop (`bo2_unc_last_disconnect`). Anything unknown is
-  "unsure" and does not rejoin. A kick, a leave by the player (Servers, Cancel, the game's own leave once its caller
-  is known) and a lost host never rejoin.
+- **Decision** (`rejoinVerdict` in `ios/UNCFlow.h`, unit-tested). The end of the session is the route closing. Rejoin
+  only when: the client really reached the match and was in it at least 20 s; the launcher did not end it (a switch,
+  Cancel); the game's log shows no kick or timeout text; the session end came from a caller other than the game's own
+  `disconnect` command; and the transport heard the host within 4 s of the drop (`bo2_unc_last_disconnect`). Anything
+  unknown is "unsure" and does not rejoin. A kick, a leave by the player and a lost host never rejoin.
+- **Caller table (needs calibration).** Which caller address is "the game's own `disconnect`" is learned, not known:
+  the launcher records the caller of a leave it makes itself (Cancel while connecting or loading, a search retry after a
+  failed load, leaving a lobby; a normal switch from the menu issues no disconnect) and keeps it in the defaults
+  (`BO2UNCLeaveCallers`). The other side can be set without a rebuild: `BO2UNCServerDrivenCallers` in the defaults (or
+  as a launch argument) takes the addresses from the log line `[unc-game] session ended by a disconnect from 0x...` of a
+  match that really ended. Until one of the two is known every drop is "unsure", so **a first session on a fresh install
+  does not rejoin by itself**; this must be calibrated on a device.
 - **Wait.** After at least 10 s (the host needs time to return to its lobby), the public HTTPS list is read every 5 s for
   up to 60 s (never UDP joins: each PIN join counts at the indexer). The one attempt is made when the server is listed
   in a match (or a lobby, if lobby joining is enabled), not full and passing every gate. A server that vanishes, stays
@@ -318,4 +326,4 @@ is no id and the request is not made. The platform tag is `ios` (the list reques
 request has no platform field and the launcher sends no presence `hello`). The server list shows `ios` as iPhone.
 
 Native build needs: Security.framework (for `SecRandomCopyBytes`) and, in the runtime, the exports
-`bo2_unc_last_disconnect` (new), `bo2_unc_stop` and `bo2_cmd_queue`.
+`bo2_unc_last_disconnect` (new), `bo2_unc_active`, `bo2_unc_stop`, `bo2_cmd_queue` and `bo2_g_base`; the launcher copes with `bo2_unc_active` or the state word being absent. The headers `UNCQuickJoin.h` and `UNCFlow.h` are staged with the app sources.
