@@ -158,6 +158,15 @@ std::optional<std::string> joinRequest(const std::string &cookie,const std::stri
 bool pinValid(const std::string &pin) {
     return pin.size()==4 && std::all_of(pin.begin(),pin.end(),[](unsigned char c){return c>='0' && c<='9';});
 }
+bool installIdValid(const std::string &id) {
+    return id.size()==16 && std::all_of(id.begin(),id.end(),[](unsigned char c){return (c>='0'&&c<='9') || (c>='a'&&c<='f');});
+}
+std::string installIdFromBytes(const unsigned char (&bytes)[8]) {
+    static const char digits[]="0123456789abcdef";
+    std::string id;id.reserve(16);
+    for(unsigned char b:bytes){id.push_back(digits[b>>4]);id.push_back(digits[b&15]);}
+    return id;
+}
 std::optional<Refusal> refusal(const std::string &bytes) {
     // Every packet that starts "T6IX1 err" is a refusal and ends the request, however odd its text: a refusal that
     // were ignored would leave the join (and its PIN) to be sent again. Odd bytes are replaced, an odd code is "unknown".

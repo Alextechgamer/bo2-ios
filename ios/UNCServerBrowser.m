@@ -92,7 +92,7 @@
     NSDictionary *r=_rows[indexPath.row];
     cell.textLabel.text=[NSString stringWithFormat:@"%@%@   %@/%@",[r[@"locked"] boolValue]?@"🔒 ":@"",r[@"hostname"],r[@"players"],r[@"max"]];
     cell.textLabel.numberOfLines=2;cell.detailTextLabel.numberOfLines=2;
-    NSDictionary *platforms=@{@"pc":@"PC",@"android":@"Android",@"switch":@"Switch",@"nx":@"Switch / Android",@"wiiu":@"Wii U"};
+    NSDictionary *platforms=@{@"pc":@"PC",@"android":@"Android",@"ios":@"iPhone",@"switch":@"Switch",@"nx":@"Switch / Android",@"wiiu":@"Wii U"};
     cell.detailTextLabel.text=[NSString stringWithFormat:@"%@ · %@ · %@ · %@\n%@",[r[@"mode"] isEqual:@"mp"]?@"Multiplayer":@"Zombies",
         r[@"mapname"],r[@"gametype"],platforms[r[@"plat"]]?:@"Unknown platform",[r[@"state"] isEqual:@"match"]?@"In match":[r[@"state"] isEqual:@"lobby"]?@"In lobby":@"Unknown state"];
     cell.selectionStyle=self.joinServer?UITableViewCellSelectionStyleDefault:UITableViewCellSelectionStyleNone;return cell;

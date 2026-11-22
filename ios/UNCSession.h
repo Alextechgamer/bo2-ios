@@ -1,5 +1,15 @@
 #import <Foundation/Foundation.h>
 
+// This install's UNC player id: 16 lowercase hex digits, random, kept in the app's private defaults, never logged.
+// nil only when the system's secure random generator fails (no weaker fallback exists). Needs Security.framework.
+#ifdef __cplusplus
+extern "C" {
+#endif
+NSString *BO2UNCInstallID(void);
+#ifdef __cplusplus
+}
+#endif
+
 @interface BO2UNCRoute : NSObject
 @property(nonatomic,readonly) int socketFD;
 @property(nonatomic,readonly) NSString *host;

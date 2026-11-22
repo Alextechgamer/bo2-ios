@@ -38,6 +38,11 @@ std::optional<std::string> listRequest(const std::string &cookie,const std::stri
 std::optional<std::string> joinRequest(const std::string &cookie,const std::string &id,bool relay,const std::string &uid,const std::string &pin="");
 // A private server's PIN is exactly four ASCII digits (the indexer's own rule; nothing else is accepted on the wire).
 bool pinValid(const std::string &pin);
+// The install player id sent as <uid>: exactly 16 lowercase hex digits (8 random bytes, as the reference client's
+// MakeUid writes them). It names this install only; it is never derived from a device or account identifier.
+bool installIdValid(const std::string &id);
+// The id for 8 random bytes. The caller draws them from the system's secure generator (SecRandomCopyBytes).
+std::string installIdFromBytes(const unsigned char (&bytes)[8]);
 // The indexer's refusal "T6IX1 err <code> <text>". decode() caps a packet at 8 header words, and the text is free
 // words, so a refusal is parsed from the raw bytes: only the code and the first line of text are kept (printable
 // ASCII, at most 96 characters). Returns nothing when the bytes are not a refusal.

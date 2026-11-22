@@ -197,5 +197,23 @@ int main(){
     body=original;assert(!rewriteJoinParty(body.data(),26+15,kRetailNetFields));
     body=original;memcpy(&body[5],"connect  ",9);assert(!rewriteJoinParty(body.data(),body.size(),kRetailNetFields));
     assert(!rewriteJoinParty(body.data(),3,kRetailNetFields));
+    // Identity: the platform tag is "ios" and the player id is exactly 16 lowercase hex digits.
+    {
+        const unsigned char bytes[8]={0x00,0x1f,0xa0,0xff,0x10,0x02,0xbc,0xde};
+        const std::string id=installIdFromBytes(bytes);
+        assert(id=="001fa0ff1002bcde" && installIdValid(id));
+        const unsigned char zero[8]={0,0,0,0,0,0,0,0};
+        assert(installIdFromBytes(zero)=="0000000000000000" && installIdValid(installIdFromBytes(zero)));
+        // The old 32-hex UUID identity, uppercase, short, long, non-hex and empty are all not a valid id (a new one is made).
+        for(const char *bad:{"0123456789abcdef0123456789abcdef","001FA0FF1002BCDE","001fa0ff1002bcd","001fa0ff1002bcdef","001fa0ff1002bcdg","","- 1fa0ff1002bcde"})
+            assert(!installIdValid(bad));
+        // It is accepted on the wire, and the request carries the platform tag ios in the list request (join has no platform field).
+        assert(listRequest("-","mp",id)=="T6IX1 list - * * mp "+id+" ios");
+        assert(listRequest("-","*",id)=="T6IX1 list - * * * "+id+" ios");
+        assert(joinRequest("cookie","ABC123",false,id)=="T6IX1 join cookie ABC123 direct "+id);
+        assert(joinRequest("cookie","ABC123",true,id,"4321")=="T6IX1 join cookie ABC123 relay "+id+" 4321");
+        const std::string list=*listRequest("-","mp",id);
+        assert(list.size()>=4 && list.substr(list.size()-4)==" ios");
+    }
     puts("UNC wire codec: PASS");
 }

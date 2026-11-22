@@ -1,4 +1,5 @@
 #import "UNCSession.h"
+#import <Security/Security.h>
 // NSLog does not reach the saved run log on a phone, so these milestones are written to it as well.
 #define UNCLog(...) do{NSLog(__VA_ARGS__);fprintf(stderr,"%s\n",[NSString stringWithFormat:__VA_ARGS__].UTF8String);}while(0)
 #include "UNCProtocol.h"
@@ -11,6 +12,22 @@
 #include <set>
 #include <algorithm>
 
+// The player id of this install: 16 lowercase hex digits from the system's secure generator, kept in the app's own
+// defaults (its sandbox), not derived from any device or account identifier, and never logged. A stored value that is
+// not exactly that (the 32-digit id older builds made, or anything a launch argument put there) is replaced by a new one.
+// There is no weaker fallback: if the generator fails there is no id, and the request is not made.
+NSString *BO2UNCInstallID(void) {
+    static NSString *const key=@"BO2UNCInstallID";
+    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+    NSString *stored=[defaults objectForKey:key];
+    if([stored isKindOfClass:NSString.class] && bo2unc::installIdValid(stored.UTF8String?:""))return stored;
+    unsigned char bytes[8];
+    if(SecRandomCopyBytes(kSecRandomDefault,sizeof bytes,bytes)!=errSecSuccess)return nil;
+    NSString *fresh=[NSString stringWithUTF8String:bo2unc::installIdFromBytes(bytes).c_str()];
+    [defaults setObject:fresh forKey:key];
+    [defaults removeObjectForKey:@"BO2UNCIdentity"];   // the previous, longer id is not carried over
+    return fresh;
+}
 @interface BO2UNCRoute ()
 @property(nonatomic,readwrite) int socketFD;
 @property(nonatomic,readwrite,copy) NSString *host;
@@ -50,8 +67,8 @@
         self.finished=YES;self.cancelled=YES;
         completion(nil,[NSError errorWithDomain:@"BO2UNC" code:3 userInfo:@{NSLocalizedDescriptionKey:@"UNC connection timed out. Refresh and retry."}]);
     });
-    NSString *identity=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCIdentity"];
-    if(!identity.length){identity=[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""];[NSUserDefaults.standardUserDefaults setObject:identity forKey:@"BO2UNCIdentity"];}
+    NSString *identity=BO2UNCInstallID();
+    if(!identity){self.finished=YES;completion(nil,[NSError errorWithDomain:@"BO2UNC" code:2 userInfo:@{NSLocalizedDescriptionKey:@"Could not create this install's UNC player id."}]);return;}
     std::string idValue=serverID.UTF8String?:"",modeValue=mode.UTF8String?:"",pinValue=pin.UTF8String?:"",uid=identity.UTF8String;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         @autoreleasepool {
