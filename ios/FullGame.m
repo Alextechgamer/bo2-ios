@@ -569,6 +569,53 @@ static void EndRunLog(void) {
     __weak typeof(self) weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[weakSelf watchUNCLobby:poll];});
 }
+// A direct match route can be dead on arrival: a player on the host's own network is given the host's public address,
+// which a router without NAT loopback never delivers. The transport counts the game's unanswered probes; once the direct
+// way has failed it hands out the single relay fallback (a duplicate of the route's socket, held for this request).
+// The relay is asked for on that socket, with the PIN again for a private server, every gate of the first resolve
+// applies again (inside the session), and the transport is then redirected: the game keeps talking to the host's
+// address and is not reconnected. Whatever happens, there is no second fallback. The PIN is kept only until the
+// request leaves, and is never logged.
+- (void)watchUNCRelayRoute:(int (*)(void))begin ready:(bool (*)(const char *,uint16_t))ready failed:(void (*)(void))failed
+                       map:(NSString *)map checksum:(NSString *)checksum {
+    if(_gameEnded){_uncPin=nil;return;}
+    int descriptor=begin();
+    if(descriptor==-2){_uncPin=nil;return;}   // the host answered directly, the fallback was taken, or the join ended
+    if(descriptor<0) {
+        __weak typeof(self) weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            [weakSelf watchUNCRelayRoute:begin ready:ready failed:failed map:map checksum:checksum];
+        });
+        return;
+    }
+    NSString *pin=_uncPin;_uncPin=nil;
+    fprintf(stderr,"[unc-session] direct route got no reply, trying relay\n");
+    UILabel *notice=[self.view viewWithTag:0xB02C];
+    if([notice isKindOfClass:UILabel.class])notice.text=@"The direct route did not answer; trying the relay...";
+    _uncSession=[BO2UNCSession new];
+    [_uncSession resolveServer:_uncServerID mode:@"mp" pin:pin relay:YES reuseSocket:descriptor
+        completion:^(BO2UNCRoute *route,NSError *failure){
+        self->_uncSession=nil;if(self->_gameEnded)return;
+        NSString *problem=nil;
+        if(!route)problem=failure.localizedDescription?:@"No relay route was found.";
+        else if(!route.relay || route.lobby)problem=@"The UNC relay answer was not usable.";
+        // The game was started for one map and one wire format; a relay answer for another is not this join.
+        else if(![route.serverInfo[@"mapname"] isEqual:map] || ![route.serverInfo[@"netfieldchk"] isEqual:checksum])
+            problem=@"The server changed while the relay was being requested. Refresh the list and retry.";
+        if(problem){
+            failed();   // the direct route carries on alone; nothing is tried again
+            fprintf(stderr,"[unc-session] relay fallback did not work\n");
+            [self uncConnectionFailed:[NSString stringWithFormat:@"The direct route did not answer, and the relay could not be used. %@",problem]];
+            return;
+        }
+        if(!ready(route.host.UTF8String,route.port)){
+            fprintf(stderr,"[unc-session] relay fallback did not work: the join had ended\n");return;
+        }
+        fprintf(stderr,"[unc-session] relay route installed; waiting for the host\n");
+        UILabel *waiting=[self.view viewWithTag:0xB02C];
+        if([waiting isKindOfClass:UILabel.class])[waiting removeFromSuperview];
+    }];
+}
 - (void)pickServer {
     if (_checking || _started || _installer) return;
     UIAlertController *list = [UIAlertController alertControllerWithTitle:@"Join Private Server"
@@ -873,6 +920,11 @@ static void EndRunLog(void) {
         bool (*map)(const char*,const char*)=dlsym(handle,"bo2_unc_set_map");
         bool (*joinLobby)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_join_lobby");
         int (*lobbyPoll)(char*,size_t)=dlsym(handle,"bo2_unc_lobby_poll");
+        // The relay fallback exports are optional: a runtime without them joins directly only, as before.
+        bool (*watchDirect)(bool)=dlsym(handle,"bo2_unc_watch_direct");
+        int (*relayBegin)(void)=dlsym(handle,"bo2_unc_relay_begin");
+        bool (*relayReady)(const char*,uint16_t)=dlsym(handle,"bo2_unc_relay_ready");
+        void (*relayFailed)(void)=dlsym(handle,"bo2_unc_relay_failed");
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
         if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
@@ -891,18 +943,21 @@ static void EndRunLog(void) {
             if(!self->_started || self->_gameEnded){self->_uncPin=nil;return;}
             fprintf(stderr,"[unc-session] game loaded, finding a route to the server\n");
             // The PIN chosen in the list is used for the first request only; a refused PIN is asked for again below.
-            NSString *firstPin=self->_uncPin;self->_uncPin=nil;
+            NSString *firstPin=self->_uncPin;self->_uncPin=nil;   // attempt() keeps the PIN of the request in flight in _uncPin
             // Resolve after startup, so the route's NAT socket stays fresh. Nothing reaches the game until a route is
             // ready, so a refused PIN can ask again over the running game and start a new request.
             __block void (^attempt)(NSString *)=nil;
             attempt=^(NSString *pin){
             if(self->_gameEnded){attempt=nil;return;}
             const BOOL sentPIN=pin.length>0;   // not the PIN itself: the completion below must not keep it
+            // Held until the join, and its relay fallback, is over: the fallback asks again for a private server.
+            self->_uncPin=sentPIN?[pin copy]:nil;
             self->_uncSession=[BO2UNCSession new];
             [self->_uncSession resolveServer:self->_uncServerID mode:@"mp" pin:pin relay:NO
                 completion:^(BO2UNCRoute *route,NSError *failure){
-                self->_uncSession=nil;if(self->_gameEnded){attempt=nil;return;}
+                self->_uncSession=nil;if(self->_gameEnded){attempt=nil;self->_uncPin=nil;return;}
                 if(!route) {
+                    self->_uncPin=nil;   // a PIN asked for again is stored by the next attempt
                     // A wrong PIN, or a server that turned out to be private, may be asked again; the player decides.
                     // A PIN lock-out, or a PIN refused as missing after one was sent, is final.
                     const BOOL ask=failure.code==BO2UNCErrorPINWrong || (failure.code==BO2UNCErrorPINRequired && !sentPIN);
@@ -915,6 +970,8 @@ static void EndRunLog(void) {
                     [self uncConnectionFailed:failure.localizedDescription?:@"No route to the server was found."];return;
                 }
                 attempt=nil;   // a route is ready: no further PIN attempts
+                // Every early return below must leave no PIN behind: it is put back only for the relay watch at the end.
+                NSString *relayPin=self->_uncPin;self->_uncPin=nil;
                 fprintf(stderr,"[unc-session] %s route ready, map %s, format %s\n",route.relay?"relay":"direct",
                     [route.serverInfo[@"mapname"] description].UTF8String?:"",[route.serverInfo[@"netfieldchk"] description].UTF8String?:"");
                 if(!BO2UNCHasMapFiles(game,route.serverInfo[@"mapname"])) {
@@ -943,6 +1000,12 @@ static void EndRunLog(void) {
                 QueueConnect(handle,queue,command,YES,0);
                 fprintf(stderr,"[unc-session] connect queued\n");
                 [[self.view viewWithTag:0xB02C] removeFromSuperview];
+                // A direct route whose host never answers (usually one on the player's own network) falls back to the relay once.
+                if(!route.relay && watchDirect && relayBegin && relayReady && relayFailed && watchDirect(route.punchAcknowledged)) {
+                    self->_uncPin=relayPin;
+                    [self watchUNCRelayRoute:relayBegin ready:relayReady failed:relayFailed
+                        map:route.serverInfo[@"mapname"] checksum:route.serverInfo[@"netfieldchk"]];
+                }
             }];
             };
             attempt(firstPin);

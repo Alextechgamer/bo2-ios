@@ -16,6 +16,7 @@
 @property(nonatomic,readwrite,copy) NSString *host;
 @property(nonatomic,readwrite) uint16_t port;
 @property(nonatomic,readwrite) BOOL relay;
+@property(nonatomic,readwrite) BOOL punchAcknowledged;
 @property(nonatomic,readwrite) BOOL lobby;
 @property(nonatomic,readwrite,copy) NSDictionary<NSString *,NSString *> *serverInfo;
 @end
@@ -32,8 +33,15 @@
 - (void)cancel {self.cancelled=YES;}
 - (void)resolveServer:(NSString *)serverID mode:(NSString *)mode pin:(NSString *)pin
                relay:(BOOL)relay completion:(void (^)(BO2UNCRoute *,NSError *))completion {
+    [self resolveServer:serverID mode:mode pin:pin relay:relay reuseSocket:-1 completion:completion];
+}
+- (void)resolveServer:(NSString *)serverID mode:(NSString *)mode pin:(NSString *)pin
+               relay:(BOOL)relay reuseSocket:(int)reused completion:(void (^)(BO2UNCRoute *,NSError *))completion {
     NSAssert(NSThread.isMainThread,@"Main thread required");
     NSAssert(!self.started,@"Each UNC request is single use");self.started=YES;
+    // A descriptor handed in is owned from here on: the request below closes it, on every path.
+    __block int inherited=reused;
+    const BOOL onRouteSocket=reused>=0;
     auto requestDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     // Bound the user-visible request even when the system DNS resolver stalls.
     // getaddrinfo itself is not interruptible; its worker drops late results.
@@ -50,6 +58,8 @@
         BO2UNCRoute *result=nil;NSString *failure=@"UNC did not return a route. Try refreshing the server list.";
         NSInteger failureCode=2;
         struct Socket {int fd=-1;~Socket(){if(fd>=0)close(fd);}} socket;
+        socket.fd=inherited;inherited=-1;
+        BOOL acknowledged=NO;
         auto run=[&] {
             if(!bo2unc::listRequest("-",modeValue,uid) || !bo2unc::joinRequest("-",idValue,relay,uid,pinValue)) {failure=@"Invalid UNC server selection.";return;}
             addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_DGRAM;addrinfo *resolved=nullptr;
@@ -57,9 +67,11 @@
             if(dns || !resolved){failure=@"Could not resolve the UNC directory.";return;}
             sockaddr_in indexer=*reinterpret_cast<sockaddr_in *>(resolved->ai_addr);freeaddrinfo(resolved);
             if(self.cancelled)return;
-            socket.fd=::socket(AF_INET,SOCK_DGRAM,0);if(socket.fd<0){failure=@"Could not open the UNC connection.";return;}
-            sockaddr_in local{};local.sin_family=AF_INET;local.sin_len=sizeof(local);
-            if(bind(socket.fd,(sockaddr*)&local,sizeof(local))){failure=@"Could not bind the UNC connection.";return;}
+            if(!onRouteSocket) {
+                socket.fd=::socket(AF_INET,SOCK_DGRAM,0);if(socket.fd<0){failure=@"Could not open the UNC connection.";return;}
+                sockaddr_in local{};local.sin_family=AF_INET;local.sin_len=sizeof(local);
+                if(bind(socket.fd,(sockaddr*)&local,sizeof(local))){failure=@"Could not bind the UNC connection.";return;}
+            }
             char indexerText[INET_ADDRSTRLEN];inet_ntop(AF_INET,&indexer.sin_addr,indexerText,sizeof(indexerText));
             using Clock=std::chrono::steady_clock;
             auto deadline=requestDeadline,next=Clock::now();
@@ -141,6 +153,9 @@
                     UNCLog(@"[unc-session] match playlist revision verified");continue;
                 }
                 auto route=bo2unc::route(*packet,idValue,indexerText);if(!route)continue;
+                // The relay fallback only takes a relay answer to its own request: a direct joinok (a late copy of the
+                // first request's answer, which shares this socket) changes nothing.
+                if(relay && onRouteSocket && !route->relay)continue;
                 if(route->info["mods"]=="1") {
                     failure=@"This UNC route needs mod support that is not available yet.";return;
                 }
@@ -158,10 +173,12 @@
                 if(auto kennel=bo2unc::kennelRefusal(decided,verifiedPlaylist?&*verifiedPlaylist:nullptr)){
                     failure=[NSString stringWithUTF8String:kennel->c_str()];return;
                 }
+                // The indexer's own address (joinok address 0) or an explicit relay endpoint; never one a relay cannot be at.
+                if(relay && onRouteSocket && !bo2unc::relayAnswer(*route)){failure=@"The UNC relay answer was not usable. Try again later.";return;}
                 if(!route->relay) {
                     sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(route->port);
                     if(inet_pton(AF_INET,route->ip.c_str(),&peer.sin_addr)!=1)return;
-                    bool acknowledged=bo2unc::punch(socket.fd,peer,deadline,[&]{return bool(self.cancelled);});
+                    acknowledged=bo2unc::punch(socket.fd,peer,deadline,[&]{return bool(self.cancelled);});
                     UNCLog(@"[unc-session] NAT punch %@",acknowledged?@"acknowledged":@"sent without acknowledgement");
                     if(self.cancelled || Clock::now()>=deadline)return;
                 }
@@ -172,7 +189,9 @@
                     if(key && value)metadata[key]=value;
                 }
                 result=[BO2UNCRoute new];result.host=[NSString stringWithUTF8String:route->ip.c_str()];result.port=route->port;result.relay=route->relay;result.lobby=route->lobby;
-                result.serverInfo=metadata;result.socketFD=socket.fd;socket.fd=-1;
+                result.punchAcknowledged=acknowledged;
+                // On the route's own socket the transport keeps its descriptor: this one is closed with the request.
+                result.serverInfo=metadata;if(!onRouteSocket){result.socketFD=socket.fd;socket.fd=-1;}
                 UNCLog(@"[unc-session] %@ route ready",result.relay?@"relay":@"direct");return;
             }
         };

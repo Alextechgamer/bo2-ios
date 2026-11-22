@@ -5,6 +5,9 @@
 @property(nonatomic,readonly) NSString *host;
 @property(nonatomic,readonly) uint16_t port;
 @property(nonatomic,readonly) BOOL relay;
+// YES when the host answered the NAT punch (direct routes only). An unanswered punch makes the route a candidate for
+// the relay fallback.
+@property(nonatomic,readonly) BOOL punchAcknowledged;
 // YES when the host is in its lobby: join the party, not a running match.
 @property(nonatomic,readonly) BOOL lobby;
 @property(nonatomic,readonly) NSDictionary<NSString *,NSString *> *serverInfo;
@@ -25,5 +28,11 @@ typedef NS_ENUM(NSInteger,BO2UNCErrorCode) {
 @interface BO2UNCSession : NSObject
 - (void)resolveServer:(NSString *)serverID mode:(NSString *)mode pin:(NSString *)pin
                relay:(BOOL)relay completion:(void (^)(BO2UNCRoute *,NSError *))completion;
+// The relay fallback of a direct match join: the same request, made on the route's own socket (descriptor, which this
+// session takes over and closes) so the indexer sees the join's source address, with relay requested. A direct joinok
+// is ignored, and no route is handed back with a socket: the transport keeps its own and is redirected to host:port.
+// The PIN is sent again for a private server; a refusal is final (never asked again).
+- (void)resolveServer:(NSString *)serverID mode:(NSString *)mode pin:(NSString *)pin
+               relay:(BOOL)relay reuseSocket:(int)descriptor completion:(void (^)(BO2UNCRoute *,NSError *))completion;
 - (void)cancel;
 @end
