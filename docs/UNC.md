@@ -74,6 +74,38 @@ The protocol parser checks bounds, sender, selected server ID and route metadata
 For playlist-backed matches, it fetches the advertised playlist revision and checks the
 profile, map and game type before joining. Mod requirements remain unsupported.
 
+**Relay fallback for match joins (written, not yet built or tried on a phone).** A player on the same
+network as the host is given the host's public address by the directory, which is also the player's own public
+address, and most home routers do not loop such traffic back (no NAT hairpin). The punch then goes
+unanswered and the game's connect probes (`getchallenge`) never get a reply. Same-network hosts therefore usually
+need the relay. (A shared public address does not always mean a shared network: carrier-grade NAT looks the same.)
+The reference client gives the direct way 8 seconds of probes and then asks the indexer once more with `relay`;
+this app does the same from the transport (`ios/UNCRelay.h`, `ios/UNCTransport.cpp`):
+
+- The watch applies to a direct match route whose NAT punch was not acknowledged. It starts at the first
+  `getchallenge` the game sends. When at least 3 probes went out, 8 seconds passed and not one datagram has
+  come from the host (any datagram ends the watch for good), the direct way has failed. Lobby joins and
+  non-UNC play are never watched.
+- Exactly one fallback is made per join. The transport holds all traffic and hands the app a duplicate of the
+  route's UDP socket. The app repeats the whole route request on that same socket (cookie, listing, playlist,
+  every gate again: mods, protocol, Kennel, state mismatch) but asking for `relay`, and sends the PIN again
+  for a private server. A wrong PIN was already refused on the first request, so no fallback follows a PIN
+  refusal; a good PIN costs no further attempt. The PIN is held in memory until the join, including its
+  fallback, is finished and is never logged.
+- `joinok ... relay` with address `0` is the indexer's own address; an explicit address is a regional relay.
+  The returned port is kept. A direct `joinok` (a late duplicate of the first answer) is ignored, an address
+  that cannot be a relay (unspecified, loopback, multicast, reserved) is refused, and nothing else can change
+  the route: the transport accepts replies only from the one endpoint it sends to.
+- The relay is a plain forwarder: the game's datagrams are sent unchanged (same framing and checksum, no relay
+  token) to the relay endpoint, from the same socket. The game is not told: it keeps addressing the host, the
+  transport swaps the wire endpoint, and the game's own connect retries carry on over the relay. Nothing is
+  restarted and no second `connect` is issued.
+- `norelay` ends the fallback with "A UNC relay slot could not be obtained for this server. Try another
+  server, or ask its host to make it reachable (for example by forwarding its port)." The direct attempt keeps
+  running until the game gives up. A lobby is never joined through a relay.
+- Log lines: `direct route got no reply, trying relay`, `relay route ready` (the route request),
+  `relay route installed`, then `relay route answered` or `relay route got no reply either`.
+
 **Lobby joins (written, not yet built or tried on a phone).** A host in its lobby is joined through the
 translated client's own party join (joinParty, partyaccept, memberJoin, party state), not a connect
 command. The runtime needs the Multiplayer hooks listed in the commit "Join a UNC lobby through the retail
@@ -137,7 +169,7 @@ local map fastfile; local files alone never establish ownership.
 
 NAT punching has been exercised against an Android host. A Switch host reached an active
 world in an earlier build, but a playable Switch-hosted spawn has not been retested with
-the final setup fixes. Relay routes, Zombies, lobbies and round-to-lobby transitions still
+the final setup fixes. Relay routes (including the match fallback above), Zombies, lobbies and round-to-lobby transitions still
 need implementation or live verification. The Multiplayer disconnect hook now closes the
 UNC socket and clears peer, pending-map and checksum state after retail disconnect cleanup.
 It preserves only the initial console-connect reset before the first packet; later connects
@@ -168,6 +200,14 @@ clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
 clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
   ios/UNCTransport.cpp ios/tests/UNCTransportLobbyTests.cpp -o /tmp/bo2-unc-transport-lobby-tests
 /tmp/bo2-unc-transport-lobby-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios/tests/unc-transport-stub \
+  ios/UNCTransport.cpp ios/tests/UNCTransportRelayTests.cpp -o /tmp/bo2-unc-transport-relay-tests
+/tmp/bo2-unc-transport-relay-tests
+
+clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
+  ios/tests/UNCRelayTests.cpp -o /tmp/bo2-unc-relay-tests
+/tmp/bo2-unc-relay-tests
 
 clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
   ios/tests/UNCLobbyTests.cpp -o /tmp/bo2-unc-lobby-tests
