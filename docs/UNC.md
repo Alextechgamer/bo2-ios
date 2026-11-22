@@ -37,8 +37,8 @@ What the app does with a PIN, following the reference client:
   server again. The lock-out time is the directory's decision; the app does not know or enforce it.
 - `locked` (a PIN is needed and none was sent, for example the server became private after the list was
   loaded): the app asks once for the PIN. A `locked` answer to a request that did carry a PIN stops the join.
-- Cancelling the prompt that appears after a refusal ends the join; the game is already running at
-  that point, so reopen the app to choose another server (as for any failed UNC join).
+- Cancelling the prompt that appears after a refusal ends the join and returns to the server list with
+  that reason (see "Switching servers without restarting").
 - All the other refusals still apply to a private server first: Zombies, mods, protocol mismatch, Project
   Kennel (k9), full servers, a row that no longer matches the server's state, and relay lobbies.
 
@@ -66,7 +66,8 @@ metadata and mod requirements, obtains the destination, and punches NAT for a di
 route. It then dispatches the game's `join` or `connect` path. Relay handling is separate.
 The web directory contains neither those routes nor the full compatibility metadata.
 
-The experimental native resolver obtains its own per-install identity, exchanges the
+The experimental native resolver obtains its own per-install player id (16 lowercase hex digits from
+`SecRandomCopyBytes`, kept in the app's private defaults, never logged; see "Identity"), exchanges the
 indexer's cookie, rechecks server metadata and requests a direct or relay route. It
 performs a bounded, nonce-checked NAT punch exchange for direct routes and retains
 the same UDP socket for the game transport. It does not reuse a Steam session.
@@ -175,8 +176,9 @@ UNC socket and clears peer, pending-map and checksum state after retail disconne
 It preserves only the initial console-connect reset before the first packet; later connects
 require a fresh route. Guest exit also releases the route. Socket tests cover delayed old-host
 packets, route reuse and fallback to the original transport after cleanup.
-Restart the app to choose another UNC server or switch to Steam: the launcher still starts
-one game runtime per process, and in-game provider switching is not implemented.
+The launcher still starts one game runtime per process: switching between UNC servers no
+longer needs a restart (below), but switching to Steam play or another mode does, and in-game
+provider switching is not implemented.
 
 ## Validation
 
@@ -231,3 +233,89 @@ path. These navigation checks do not establish a fresh Steam sign-in or live-mat
 Reference releases: [Android](https://github.com/SoldadoGhost/T6Requiem-APK/releases/tag/v2.3.0-beta),
 [Switch](https://github.com/HDErick/BO2-Requiem-NX/releases/tag/0.3.4),
 [UNC directory](https://unc-bo2.fun/).
+
+## Switching servers without restarting
+
+The first join of a launch starts the game; every later join runs inside the same process. One method
+(`runUNCJoin:` in `ios/FullGame.m`) is the join sequence for both: resolve a route (asking for a PIN when the
+server refuses one), start the transport route, queue the game's `connect`. Every join, cancel and the end of the
+game raises a generation number, and each continuation of an older join (resolve, PIN prompt, relay watcher, lobby
+poll, timers) checks it and does nothing, so a stale step cannot act on a newer join.
+
+- **Servers control.** A small "Servers" button (top right) is shown only while the game's client connection
+  state says it is at its menu: not while connecting, loading or in a match, and not while a join or search is
+  running or the list is open. It opens the same server list. The player name cannot change in a running game (it
+  is read once at launch), so the name field is shown locked.
+- **Leaving.** From a match or a load the launcher queues the game's own `disconnect`, waits up to 20 s for the
+  client state to be back at the menu (`UNCFlow.h`, `LeaveWatch`), stops the transport route (every start, map and
+  format call refuses while a route is open), waits about 4 s for the frontend, and then joins. The 10 s launch delay
+  and the menu key press belong to the first start only. A lobby the player sits in is left with the same
+  `disconnect` (unverified on a device).
+- **Joined or failed.** A match join has worked when the client state reaches active; it failed when the client is
+  back at the menu after having started connecting, never started connecting within 30 s, or took over 150 s to load
+  (`JoinWatch`). A failed or cancelled join (including cancelling the PIN prompt and Cancel on the notice) returns to
+  the server list with the reason; nothing needs an app restart. A build whose runtime has no state word falls back
+  to the earlier "connect queued" behaviour.
+- **Connection state values.** The reference client names disconnected 0, challenging 5 and active 10; the
+  runtime's hooks treat 6 to 9 as loading. The launcher takes 0 to 2 as "at the menu", 3 to 9 as connecting or loading and 10
+  as in the match. These are unverified on a device: every transition is logged as
+  `[unc-flow] client state A -> B`.
+
+## Find Match (Quick Join)
+
+The server list has a **Find Match** button: choose a mode and the launcher picks a server. It never hosts; with no
+suitable server it says "No open <mode> servers right now."
+
+- **Modes.** Team Deathmatch (`tdm`), Free-for-All (`dm`) and Objective (`dom`, `hq`, `koth`, `sd`, `dem`, `ctf`,
+  `conf`), as the reference client's Find Match groups them, plus one entry for any other plain game type present in
+  the list. Party Modes (`gun`, `sas`, `shrp`, `oic`, `k9`) and Zombies are never offered or picked.
+- **Rule** (`ios/UNCQuickJoin.h`, unit-tested). Multiplayer only; game type in the chosen mode; not private (locked),
+  not full, not modded, and not refused by any gate a manual join has (Project Kennel / k9, a missing game type, a
+  map that is not installed, a state the app cannot join); a row naming the party playlist is out. Running
+  matches come before lobbies, the most players first (a game is going and there is still room); lobbies are tried
+  only when lobby joining is enabled in the build.
+- **Attempts.** At most 3 servers are tried in all, with a visible "Searching for <mode>... (try n of 3)" notice and
+  Cancel. A server that refuses or fails (including one that needs a PIN or is modded in a way only the join can
+  see) counts as an attempt and the next one is tried. A search never stops to ask for a PIN.
+- The list data carries no playlist id or mod flag in most rows; the optional `mm` and `mod`/`modded` fields are used
+  when present. Everything else is enforced when the route is resolved (the playlist and Kennel checks run again).
+
+## Staying with the same server
+
+When a match join is established the launcher watches for the client dropping to the menu. If every sign says the
+match ended, it looks for the same server in the public list and rejoins it once, with a visible "Rejoining <name>...
+waiting for its next match" notice and Cancel.
+
+- **Decision** (`rejoinVerdict` in `ios/UNCFlow.h`, unit-tested). Rejoin only when: the client really reached the
+  match and was in it at least 20 s; the launcher did not end it (a switch, Cancel); the game's log shows no kick or
+  timeout text; the session end came from a different caller than the game's own `disconnect` command (the launcher
+  learns that caller address from its own deliberate leave and keeps it in the defaults; until it is known the answer is
+  "unsure"); and the transport heard the host within 4 s of the drop (`bo2_unc_last_disconnect`). Anything unknown is
+  "unsure" and does not rejoin. A kick, a leave by the player (Servers, Cancel, the game's own leave once its caller
+  is known) and a lost host never rejoin.
+- **Wait.** After at least 10 s (the host needs time to return to its lobby), the public HTTPS list is read every 5 s for
+  up to 60 s (never UDP joins: each PIN join counts at the indexer). The one attempt is made when the server is listed
+  in a match (or a lobby, if lobby joining is enabled), not full and passing every gate. A server that vanishes, stays
+  full, becomes unjoinable or does not start another match within 60 s ends the wait with the reason, back at the list.
+  The indexer's row can lag the host by a heartbeat, so an attempt on a stale "match" row can fail: that is the one attempt.
+- **Stops** at once on Cancel, on opening the list (Servers), on a kick or a refusal, or when the game ends.
+- **PIN.** A private server's PIN is kept in memory for this stay only, never written to disk or logged. It is cleared when
+  the player leaves, cancels, opens the list, is kicked, the rejoin is given up, or the app closes. The PIN is asked
+  for again only if the server refuses it.
+- **Unverified.** The disconnect reason strings of this game are not documented here. The launcher reads the end of the
+  run log for `kick`/`banned`/`timeout` text, and the caller address is the only other discriminator. The first device
+  test must capture the `[unc-game] session ended by a disconnect from 0x... (host ...)` and `[unc-flow] ...` lines
+  for a match end, an in-game Leave, a console `disconnect` and a kick, so the caller table in `UNCFlow.h`
+  (`CallerTable.serverDriven`) can be filled in.
+
+## Identity
+
+The indexer's `<uid>` is this install's player id: 16 lowercase hex digits drawn with `SecRandomCopyBytes`, stored under
+`BO2UNCInstallID` in the app's private defaults, never derived from a device or account identifier and never logged.
+A stored value that is not exactly 16 lowercase hex digits (the 32-digit id of earlier builds, or anything a launch
+argument put there) is replaced by a new id on first use, and the old key is removed. If the system's generator fails there
+is no id and the request is not made. The platform tag is `ios` (the list request ends `... <mode> <uid> ios`; the join
+request has no platform field and the launcher sends no presence `hello`). The server list shows `ios` as iPhone.
+
+Native build needs: Security.framework (for `SecRandomCopyBytes`) and, in the runtime, the exports
+`bo2_unc_last_disconnect` (new), `bo2_unc_stop` and `bo2_cmd_queue`.
