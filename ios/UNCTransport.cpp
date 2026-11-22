@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -40,6 +41,11 @@ std::mutex mutex;
 bo2unc::LobbyJoin lobby;
 std::atomic<bool> lobbyLive{false};
 uint32_t expectedNetFields=1437611153;
+// The last datagram accepted from the host (steady clock ms, -1 none yet on this route) and what the app can ask about
+// the last session the game ended. The record outlives the route: a disconnect closes it, and the launcher reads this
+// afterwards to tell a match that ended from a leave, a kick or a lost host (see UNCFlow.h).
+int64_t lastHostMs=-1;
+struct DropRecord {uint32_t sequence=0,caller=0;bool hostHeard=false;int64_t quietMs=-1;} lastDrop;
 std::string mapNotification;
 bool pendingMap=false;
 uint8_t mapRoute=4;
@@ -115,7 +121,23 @@ extern "C" void bo2_unc_disconnected(uint32_t localClient,bool connectReset,uint
     // CL_Connect_f calls CL_Disconnect before its first packet. Preserve only
     // that initial reset; a later connect must obtain a fresh directory route.
     if(connectReset && !haveGuestPeer)return;
+    // A real end of the session (not the connect command's own reset): record who called and whether the host was live.
+    lastDrop.sequence++;lastDrop.caller=caller;lastDrop.hostHeard=lastHostMs>=0;
+    lastDrop.quietMs=lastHostMs>=0?nowMs()-lastHostMs:-1;
+    fprintf(stderr,"[unc-game] session ended by a disconnect from 0x%x (host %s)\n",unsigned(caller),
+            lastDrop.hostHeard?(lastDrop.quietMs>4000?"quiet":"live"):"never heard");
     stopLocked();
+}
+// The most recent session end: a counter that grows by one for every real disconnect of an active route, the caller
+// address, whether the host was ever heard on that route, and the milliseconds since its last datagram (-1 unknown).
+extern "C" bool bo2_unc_last_disconnect(uint32_t *sequence,uint32_t *caller,bool *hostHeard,int32_t *quietMs) {
+    std::lock_guard<std::mutex> guard(mutex);
+    if(!sequence)return false;
+    *sequence=lastDrop.sequence;
+    if(caller)*caller=lastDrop.caller;
+    if(hostHeard)*hostHeard=lastDrop.hostHeard;
+    if(quietMs)*quietMs=lastDrop.quietMs>INT32_MAX?INT32_MAX:int32_t(lastDrop.quietMs);
+    return true;
 }
 extern "C" bool bo2_unc_set_map(const char *map,const char *type) {
     std::lock_guard<std::mutex> guard(mutex);
@@ -156,7 +178,7 @@ bool startLocked(int socketFD,const char *ip,uint16_t port) {
     if(getsockopt(socketFD,SOL_SOCKET,SO_TYPE,&type,&size) || type!=SOCK_DGRAM)return false;
     int fd=dup(socketFD);if(fd<0)return false;
     if(fcntl(fd,F_SETFL,fcntl(fd,F_GETFL,0)|O_NONBLOCK)<0){close(fd);return false;}
-    endpoint=address;wire=address;watch.reset();haveGuestPeer=false;pendingMap=false;channel.store(fd);
+    endpoint=address;wire=address;watch.reset();haveGuestPeer=false;pendingMap=false;lastHostMs=-1;channel.store(fd);
     fprintf(stderr,"[unc-game] UDP route installed\n");return true;
 }
 }
@@ -385,7 +407,7 @@ extern "C" void *bo2_unc_receive(State *s,uint32_t pc,void *mem) {
         if(count<=0)break;
         if(sender.sin_family!=AF_INET || sender.sin_addr.s_addr!=wire.sin_addr.s_addr || sender.sin_port!=wire.sin_port)continue;
         // Anything from the peer proves that route (while the direct one is watched, it ends the watch for good).
-        if(!synthetic)noteRelayEvent(watch.datagram(nowMs()));
+        if(!synthetic){noteRelayEvent(watch.datagram(nowMs()));lastHostMs=nowMs();}
         if(count==12 && !memcmp(bytes.data(),"T6PUNCH\2",8)) {
             memcpy(bytes.data(),"T6PACK!\2",8);
             sendto(channel.load(),bytes.data(),12,0,(sockaddr*)&wire,sizeof(wire));continue;

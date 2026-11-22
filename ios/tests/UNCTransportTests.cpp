@@ -19,6 +19,7 @@ extern "C" bool bo2_unc_set_netfield_checksum(uint32_t);
 extern "C" bool bo2_unc_set_map(const char*,const char*);
 extern "C" bool bo2_unc_is_peer_text(const char*);
 extern "C" bool bo2_unc_is_peer_address(uint32_t,uint16_t);
+extern "C" bool bo2_unc_last_disconnect(uint32_t*,uint32_t*,bool*,int32_t*);
 extern "C" void *bo2_unc_send(State*,uint32_t,void*);
 extern "C" void *bo2_unc_receive(State*,uint32_t,void*);
 int main(){
@@ -120,7 +121,15 @@ int main(){
     // Queue an old host reply, then disconnect. It must never reach the guest.
     assert(sendto(server,reply,sizeof(reply),0,(sockaddr*)&sender,sizeof(sender))==sizeof(reply));
     bo2_unc_disconnected(1,false,0);assert(bo2_unc_active()); // other local slot
-    bo2_unc_disconnected(0,false,0);
+    {
+        uint32_t seq=99,caller=0;bool heard=false;int32_t quiet=0;
+        assert(bo2_unc_last_disconnect(&seq,&caller,&heard,&quiet) && seq==0);   // the connect reset and the other slot are not session ends
+    }
+    bo2_unc_disconnected(0,false,0x4455);
+    {
+        uint32_t seq=0,caller=0;bool heard=false;int32_t quiet=-5;
+        assert(bo2_unc_last_disconnect(&seq,&caller,&heard,&quiet) && seq==1 && caller==0x4455 && heard && quiet>=0 && quiet<10000);
+    }
     assert(!bo2_unc_active() && !bo2_unc_is_peer_text(peerText));
     assert(!bo2_unc_is_peer_address(address.sin_addr.s_addr,ntohs(address.sin_port)));
     state.gpr.rsp.dword=100;win32_mem_write32(520,123);
@@ -137,7 +146,13 @@ int main(){
     memset(joined,0,sizeof(joined));assert(recvfrom(server,joined,sizeof(joined)-1,0,(sockaddr*)&sender,&size)>0);
     assert(strstr(joined+7,"\\netfieldchk\\1437611153\"")); // reset to retail
     // A second connect's reset closes an already-used route, even to this host.
-    bo2_unc_disconnected(0,true,0);assert(!bo2_unc_active());
+    bo2_unc_disconnected(0,true,0x77);assert(!bo2_unc_active());
+    {
+        // The new route never heard its host: the record says so (and the counter went up by one).
+        uint32_t seq=0,caller=0;bool heard=true;int32_t quiet=0;
+        assert(bo2_unc_last_disconnect(&seq,&caller,&heard,&quiet) && seq==2 && caller==0x77 && !heard && quiet==-1);
+        assert(!bo2_unc_last_disconnect(nullptr,&caller,&heard,&quiet));
+    }
     client=socket(AF_INET,SOCK_DGRAM,0);
     assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
     observer=dup(client);close(client);
