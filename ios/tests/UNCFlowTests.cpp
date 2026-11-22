@@ -1,0 +1,111 @@
+#include "UNCFlow.h"
+#include <cassert>
+#include <cstdio>
+using namespace bo2unc;
+int main(){
+    // Client states.
+    assert(clientPhase(0)==ClientPhase::Menu && clientPhase(2)==ClientPhase::Menu && clientPhase(3)==ClientPhase::Connecting);
+    assert(clientPhase(5)==ClientPhase::Connecting && clientPhase(9)==ClientPhase::Connecting && clientPhase(10)==ClientPhase::Active);
+    assert(clientPhase(UINT32_MAX)==ClientPhase::Unknown && clientPhase(11)==ClientPhase::Unknown);
+
+    // JoinWatch: worked, ended early, never started, too slow, cancelled.
+    {
+        JoinWatch w;w.begin(0);
+        assert(w.tick(ClientPhase::Menu,1000)==JoinOutcome::Waiting);     // the menu before the connect takes effect is normal
+        assert(w.tick(ClientPhase::Connecting,2000)==JoinOutcome::Waiting);
+        assert(w.tick(ClientPhase::Active,9000)==JoinOutcome::Established && !w.active());
+        assert(w.tick(ClientPhase::Menu,9500)==JoinOutcome::Waiting);      // finished: no further answer
+        JoinWatch early;early.begin(0);
+        early.tick(ClientPhase::Connecting,500);
+        assert(early.tick(ClientPhase::Menu,3000)==JoinOutcome::Failed && !early.reason().empty());
+        JoinWatch swallowed;swallowed.begin(100);
+        assert(swallowed.tick(ClientPhase::Menu,29999)==JoinOutcome::Waiting);
+        assert(swallowed.tick(ClientPhase::Menu,30100)==JoinOutcome::Failed);
+        JoinWatch unknown;unknown.begin(0);                                // no state word: never "joined", ends by time
+        assert(unknown.tick(ClientPhase::Unknown,10000)==JoinOutcome::Waiting && unknown.tick(ClientPhase::Unknown,30000)==JoinOutcome::Failed);
+        JoinWatch slow;slow.begin(0);slow.tick(ClientPhase::Connecting,1000);
+        assert(slow.tick(ClientPhase::Connecting,150999)==JoinOutcome::Waiting && slow.tick(ClientPhase::Connecting,151000)==JoinOutcome::Failed);
+        JoinWatch cancelled;cancelled.begin(0);cancelled.cancel();
+        assert(cancelled.tick(ClientPhase::Menu,99999)==JoinOutcome::Waiting && !cancelled.active());
+    }
+    // LeaveWatch.
+    {
+        LeaveWatch l;l.begin(1000);
+        assert(l.tick(ClientPhase::Active,2000)==LeaveOutcome::Waiting && l.tick(ClientPhase::Connecting,5000)==LeaveOutcome::Waiting);
+        assert(l.tick(ClientPhase::Menu,5500)==LeaveOutcome::AtMenu);
+        assert(l.tick(ClientPhase::Unknown,20999)==LeaveOutcome::Waiting && l.tick(ClientPhase::Unknown,21000)==LeaveOutcome::TimedOut);
+        assert(l.tick(ClientPhase::Active,21000)==LeaveOutcome::TimedOut);
+    }
+    // MatchWatch: a drop to the menu reports how long the match lasted, once.
+    {
+        MatchWatch m;m.begin(1000);
+        assert(!m.tick(ClientPhase::Active,5000) && !m.tick(ClientPhase::Connecting,6000));   // a map change is not a drop
+        auto d=m.tick(ClientPhase::Menu,61000);
+        assert(d && *d==60000 && !m.watching() && !m.tick(ClientPhase::Menu,62000));
+        MatchWatch off;assert(!off.tick(ClientPhase::Menu,1));
+    }
+    // Caller classification: unknown until the console leave has been learned, then everything else is the game's own.
+    {
+        CallerTable t;
+        assert(classifyCaller(t,0x1234)==DropOrigin::Unknown && classifyCaller(t,0)==DropOrigin::Unknown);
+        t.consoleLeave.insert(0x1234);
+        assert(classifyCaller(t,0x1234)==DropOrigin::ConsoleLeave && classifyCaller(t,0x5678)==DropOrigin::Other && classifyCaller(t,0)==DropOrigin::Unknown);
+        CallerTable fixed;fixed.serverDriven.insert(0x9abc);
+        assert(classifyCaller(fixed,0x9abc)==DropOrigin::Other && classifyCaller(fixed,0x1)==DropOrigin::Unknown);
+    }
+    // Reason text from the game's log.
+    assert(classifyReasonText("EXE_PLAYERKICKED")==DropReason::Kicked && classifyReasonText("You were Kicked from the server")==DropReason::Kicked);
+    assert(classifyReasonText("EXE_ERR_SERVER_TIMEOUT")==DropReason::TimedOut && classifyReasonText("Connection timed out")==DropReason::TimedOut);
+    assert(classifyReasonText("EXE_DISCONNECTED")==DropReason::None && classifyReasonText("")==DropReason::None);
+
+    // The rejoin decision: only a fully clean "the match ended" drop rejoins; anything unknown does not.
+    {
+        DropFacts ok;ok.reachedActive=true;ok.activeMs=300000;ok.origin=DropOrigin::Other;ok.hostHeard=true;ok.hostQuietMs=300;
+        assert(rejoinVerdict(ok)==Verdict::Rejoin && mayRejoin(rejoinVerdict(ok)));
+        auto with=[&](auto change){DropFacts f=ok;change(f);return rejoinVerdict(f);};
+        assert(with([](DropFacts &f){f.deliberate=true;})==Verdict::Deliberate);
+        assert(with([](DropFacts &f){f.reachedActive=false;})==Verdict::NeverJoined);
+        assert(with([](DropFacts &f){f.reason=DropReason::Kicked;})==Verdict::Kicked);
+        assert(with([](DropFacts &f){f.reason=DropReason::TimedOut;})==Verdict::HostLost);
+        assert(with([](DropFacts &f){f.activeMs=19999;})==Verdict::TooShort);
+        assert(with([](DropFacts &f){f.origin=DropOrigin::ConsoleLeave;})==Verdict::UserLeave);
+        assert(with([](DropFacts &f){f.origin=DropOrigin::Unknown;})==Verdict::Unsure);
+        assert(with([](DropFacts &f){f.hostHeard=false;})==Verdict::Unsure);
+        assert(with([](DropFacts &f){f.hostQuietMs=-1;})==Verdict::Unsure);
+        assert(with([](DropFacts &f){f.hostQuietMs=4001;})==Verdict::HostLost);
+        assert(with([](DropFacts &f){f.hostQuietMs=4000;})==Verdict::Rejoin);
+        // A deliberate leave beats every other sign, a kick beats a good-looking drop.
+        assert(with([](DropFacts &f){f.deliberate=true;f.reason=DropReason::Kicked;})==Verdict::Deliberate);
+        assert(!mayRejoin(Verdict::Unsure) && !mayRejoin(Verdict::Kicked) && !mayRejoin(Verdict::Deliberate));
+    }
+    // RejoinPlan: nothing before the minimum wait, one attempt, bounded by the window, stops on cancel.
+    {
+        RejoinPlan p(1000);
+        assert(!p.due(10999) && p.due(11000));
+        ListSight match;match.listed=true;match.state="match";
+        assert(p.onList(match,11000)==RejoinStep::Attempt && p.over());
+        assert(p.onList(match,16000)==RejoinStep::GiveUp);                  // never a second attempt
+        RejoinPlan q(0);
+        ListSight gone;
+        assert(q.onList(gone,10000)==RejoinStep::Wait && !q.due(14999) && q.due(15000));
+        assert(q.onList(gone,15000)==RejoinStep::Wait);
+        ListSight lobby;lobby.listed=true;lobby.state="lobby";
+        assert(q.onList(lobby,20000)==RejoinStep::Wait);                    // a lobby waits while lobby joining is off...
+        lobby.lobbiesAllowed=true;
+        assert(q.onList(lobby,25000)==RejoinStep::Attempt);                 // ...and is joined when it is on
+        RejoinPlan r(0);
+        assert(r.onList(gone,59999)==RejoinStep::Wait);
+        assert(r.onList(gone,60000)==RejoinStep::GiveUp && r.reason()=="The server is no longer listed.");
+        RejoinPlan full(0);
+        ListSight f;f.listed=true;f.state="match";f.full=true;
+        assert(full.onList(f,10000)==RejoinStep::Wait && full.onList(f,60000)==RejoinStep::GiveUp && full.reason()=="The server stayed full.");
+        RejoinPlan refused(0);
+        ListSight k;k.listed=true;k.state="match";k.hardRefusal="Project Kennel";
+        assert(refused.onList(k,10000)==RejoinStep::GiveUp && refused.reason().find("Project Kennel")!=std::string::npos);
+        RejoinPlan down(0);
+        assert(down.onListFailed(10000)==RejoinStep::Wait && down.onListFailed(60000)==RejoinStep::GiveUp);
+        RejoinPlan stop(0);stop.cancel();
+        assert(stop.over() && !stop.due(99999) && stop.onList(match,99999)==RejoinStep::GiveUp);
+    }
+    puts("UNC flow: PASS");
+}

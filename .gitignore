@@ -48,6 +48,8 @@
 !/ios/UNCJoin.h
 !/ios/UNCLobby.h
 !/ios/UNCRelay.h
+!/ios/UNCQuickJoin.h
+!/ios/UNCFlow.h
 !/ios/UNCProtocol.cpp
 !/ios/UNCSession.h
 !/ios/UNCSession.mm
@@ -58,6 +60,8 @@
 !/ios/tests/UNCTransportLobbyTests.cpp
 !/ios/tests/UNCLobbyTests.cpp
 !/ios/tests/UNCRelayTests.cpp
+!/ios/tests/UNCQuickJoinTests.cpp
+!/ios/tests/UNCFlowTests.cpp
 !/ios/tests/UNCTransportRelayTests.cpp
 !/ios/tests/UNCSessionTimeoutTests.mm
 !/ios/tests/unc-transport-stub/
