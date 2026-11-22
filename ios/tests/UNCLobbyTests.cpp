@@ -72,5 +72,28 @@ int main() {
     // A new request clears an old unread result.
     join.request(0);join.begin();join.started(0);join.disconnect();
     join.request(10);assert(join.outcome()==LobbyOutcome::None && join.phase()==LobbyPhase::Pending);
+
+    // The per-frame start trigger: ready once the UI root was seen, or after the grace time of waiting for it.
+    assert(!lobbyStartReady(false,0) && !lobbyStartReady(false,kLobbyUiGraceMs-1));
+    assert(lobbyStartReady(false,kLobbyUiGraceMs) && lobbyStartReady(true,0) && lobbyStartReady(true,-1));
+    assert(kLobbyUiGraceMs<kLobbyPendingMs);               // the fallback leaves room before the pending deadline
+
+    // The pending clock: age counts from the first pending answer and starts over after a pending end.
+    PendingClock clock;
+    assert(!clock.seen() && clock.observe(false,5)==-1);
+    assert(clock.observe(true,100)==0 && clock.seen() && clock.observe(true,350)==250);
+    assert(clock.observe(false,400)==-1 && !clock.seen());
+    assert(clock.observe(true,900)==0 && clock.observe(true,1900)==1000);
+
+    // The throttle: the first line, then one per second, and a changed value at once (after a short gap).
+    ThrottledLog gate;
+    assert(gate.allow(0,7) && !gate.allow(10,7) && !gate.allow(999,7) && gate.allow(1000,7));
+    assert(!gate.allow(1050,8) && gate.allow(1100,8));     // a change is held back 100 ms after the previous line
+    assert(!gate.allow(1500,8) && !gate.allow(2099,8) && gate.allow(2100,8));
+    ThrottledLog other;                                    // each place that logs has its own budget
+    assert(other.allow(2100,8));
+    int lines=0;ThrottledLog flicker;                     // a value that changes every 10 ms for 3 s: at most 10 lines a second
+    for(int64_t ms=0;ms<3000;ms+=10)if(flicker.allow(ms,uint64_t(ms/10)%2))++lines;
+    assert(lines<=31);
     puts("UNC lobby life cycle: PASS");
 }

@@ -35,6 +35,46 @@ inline HostMessage classifyHostMessage(const uint8_t *payload,size_t size) {
     return HostMessage::Other;
 }
 
+// How long a start that is waiting for the frontend's UI root may wait before the per-frame trigger takes it
+// over: the root test is a readiness guess of ours (the retail join start checks nothing), so it must not be
+// able to hold the join for its whole deadline.
+constexpr int64_t kLobbyUiGraceMs=10000;
+
+// Where a pending start may run from the per-frame trigger: once the UI dispatch has seen the frontend's root,
+// or after the grace time of waiting for it.
+inline bool lobbyStartReady(bool uiRootSeen,int64_t pendingAgeMs,int64_t graceMs=kLobbyUiGraceMs) {
+    return uiRootSeen || pendingAgeMs>=graceMs;
+}
+
+// How long a start has been pending, as the guest sees it (it only learns of the request by asking).
+class PendingClock {
+public:
+    // Call with the current answer each time the guest asks. Returns the pending age in milliseconds, or -1.
+    int64_t observe(bool pending,int64_t now) {
+        if(!pending){first_=-1;return -1;}
+        if(first_<0)first_=now;
+        return now-first_;
+    }
+    bool seen() const {return first_>=0;}
+private:
+    int64_t first_=-1;
+};
+
+// A log line that is allowed once a second, and also when the values it reports change (a change is held back
+// for a tenth of a second after the previous line, so values that flicker cannot flood the log). Time is passed
+// in; the caller prints. One instance per place that logs; keys should be small states, not counters.
+class ThrottledLog {
+public:
+    bool allow(int64_t now,uint64_t key,int64_t intervalMs=1000,int64_t changeGapMs=100) {
+        if(!used_ || now-last_>=intervalMs || (key!=key_ && now-last_>=changeGapMs)){used_=true;key_=key;last_=now;return true;}
+        return false;
+    }
+private:
+    bool used_=false;
+    uint64_t key_=0;
+    int64_t last_=0;
+};
+
 class LobbyJoin {
 public:
     int64_t pendingMs=kLobbyPendingMs,joinMs=kLobbyJoinMs,silenceMs=kLobbySilenceMs;
