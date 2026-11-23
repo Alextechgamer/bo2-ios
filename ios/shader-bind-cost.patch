@@ -1,0 +1,55 @@
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -5589,7 +5589,7 @@
+                 if (!so) break;
+                 static const int dump = bo2_getenv("BO2_SHADER_DUMP") ? 1 : 0;
+                 static std::unordered_map<uint32_t,int> bound;
+-                if (!bound[so]++ && dump)
++                if (dump && !bound[so]++)
+                     fprintf(stderr, "[SHADER-BOUND] %s obj=%08x distinct bound=%zu"
+                                     " (created=%zu)\n",
+                             slot == 9 ? "PS" : "VS", so, bound.size(), g_sh_obj.size());
+@@ -5632,7 +5632,7 @@
+                         // already cost this project three bugs. Printing the SRV
+                         // ids NEXT TO the resources they resolve to separates them
+                         // in one line; the resolved ids alone cannot. BO2_WEBM=1.
+-                        if (bo2_getenv("BO2_WEBM") && nn >= 4 && st0 == 0) {
++                        if (nn >= 4 && st0 == 0 && bo2_getenv("BO2_WEBM")) {
+                             static uint32_t nsrv = 0;
+                             if (++nsrv <= 6 || (nsrv % 4000) == 0) {
+                                 fprintf(stderr, "[SRV4 #%u] start=%u num=%u |", nsrv, st0, nn);
+@@ -5646,22 +5646,18 @@
+                             }
+                         }
+                      }
+-                     if (g_track && arg(1) == 0) {
+-                        uint32_t pp = arg(3);
+-                        uint32_t srv = pp ? win32_mem_read32(pp) : 0;
+-                        auto s = g_geo_srv.find(srv);
+-                        g_geo_ps_tex = (s != g_geo_srv.end()) ? s->second : 0;
+-                        // (the slot array itself is filled above, for EVERY StartSlot)
+-                        // The text draws reported tex=0, i.e. this lookup misses.
+-                        // Distinguish the three possible causes instead of guessing:
+-                        // no SRV bound at all, an SRV we never saw created, or an
+-                        // SRV whose resource is a texture we have no pixels for.
+-                        static uint32_t nmiss = 0, nhit = 0, nnull = 0;
+-                        if (!srv) nnull++; else if (g_geo_ps_tex) nhit++; else nmiss++;
+-                        if (((nmiss + nhit + nnull) % 2000) == 1)
+-                            fprintf(stderr, "[SRV] bind hits=%u misses(unknown SRV)=%u "
+-                                            "null=%u (srv objs known=%zu)\n",
+-                                    nhit, nmiss, nnull, g_geo_srv.size());
++                     if (g_track && g_last_srv_start == 0 && g_last_srv_num != 0) {
++                        // PSSetShaderResources already resolved slot zero above.
++                        g_geo_ps_tex = g_pstex[0];
++                        static const bool trace = bo2_env_on("BO2_FULL_FRAME_TRACE");
++                        if (trace) {
++                            static uint32_t misses = 0, hits = 0, nulls = 0;
++                            if (!g_last_srv_obj) ++nulls;
++                            else if (g_geo_ps_tex) ++hits;
++                            else ++misses;
++                            if ((misses + hits + nulls) % 2000 == 1)
++                                fprintf(stderr, "[SRV] bind hits=%u misses=%u null=%u\n", hits, misses, nulls);
++                        }
+                      } break;
+             case 18: if (g_track) {              // IASetVertexBuffers(Start,Num,ppVB,pStrides,pOffsets)
+                         // ⚠️ THIS IGNORED StartSlot AND ONLY EVER READ ppVB[0].
