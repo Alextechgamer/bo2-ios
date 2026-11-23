@@ -14,11 +14,13 @@ extern "C" void win32_mem_write32(uint32_t,uint32_t);
 extern "C" void win32_mem_write8(uint32_t,uint8_t);
 extern "C" void *sub_59a8e0(State*,uint32_t,void*);
 extern "C" void *sub_59b040(State*,uint32_t,void*);
+extern "C" void *sub_59aad0(State*,uint32_t,void*);
 
 namespace {
 bo2local::HijackedEnglishBank imported;
 bool pending=false;
 std::map<std::string,bo2local::Bytes> scripts;
+bo2local::Bytes entityText;
 bool patchBank(uint32_t slot) {
     if (!slot) return false;
     const auto bank=win32_mem_read32(slot);
@@ -30,6 +32,43 @@ bool patchBank(uint32_t slot) {
         if (win32_mem_read8(name+i)!=static_cast<uint8_t>(anchor[i])) return false;
     return true;
 }
+}
+
+extern "C" bool bo2_zm_prepare_hijacked_entities(const char *decodedZone,const uint8_t *text,size_t size) {
+    if (!decodedZone || !text || size!=164966) return false;
+    const uint8_t expected[]={0xa3,0x0f,0xe8,0x07,0xc7,0xf4,0xae,0x26,0xc6,0x95,0x1c,0x6c,0x43,0xc9,0xda,0x42,
+                              0x7c,0xe9,0x2e,0xf3,0x8f,0xec,0x7f,0xaa,0xe2,0x63,0x15,0xe6,0x8b,0x55,0xce,0x18};
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+    if (!CC_SHA256(text,static_cast<CC_LONG>(size),hash) || std::memcmp(hash,expected,sizeof hash)) return false;
+    // Verified serialized MapEnts in this pinned zone. Its three trigger arrays are empty.
+    const uint32_t expectedHeader[]={0xa2fb9a95,UINT32_MAX,129525,0,0,0,0,0,0};
+    uint32_t header[9];
+    std::ifstream zone(decodedZone,std::ios::binary);
+    zone.seekg(88937169);
+    if (!zone.read(reinterpret_cast<char*>(header),sizeof header) ||
+        std::memcmp(header,expectedHeader,sizeof header)) return false;
+    entityText.assign(text,text+size);
+    entityText.push_back(0);
+    return true;
+}
+
+static void registerMapEntities(const State& entry,uint32_t argument,void *mem) {
+    if (entityText.empty()) return;
+    constexpr char name[]="maps/mp/zm_hijacked.d3dbsp";
+    constexpr uint32_t nameOffset=4+36, textOffset=nameOffset+sizeof name;
+    uint32_t slot=win32_guest_alloc(textOffset+uint32_t(entityText.size()),16);
+    if (!slot) { std::fprintf(stderr,"[local-zombies] map entity allocation failed\n"); return; }
+    uint32_t header=slot+4;
+    win32_mem_write32(slot,header);
+    win32_mem_write32(header,slot+nameOffset);
+    win32_mem_write32(header+4,slot+textOffset);
+    win32_mem_write32(header+8,uint32_t(entityText.size()));
+    for (uint32_t i=12;i<36;i+=4) win32_mem_write32(header+i,0);
+    for (size_t i=0;i<sizeof name;++i) win32_mem_write8(slot+nameOffset+i,name[i]);
+    for (size_t i=0;i<entityText.size();++i) win32_mem_write8(slot+textOffset+i,entityText[i]);
+    State call=entry;
+    win32_mem_write32(argument,slot);
+    sub_59aad0(&call,0x59aad0,mem);
 }
 
 // The caller supplies the signed application resource directory only for an
@@ -119,6 +158,7 @@ extern "C" void *bo2_register_zm_soundbank(State *state,uint32_t pc,void *mem) {
     State scriptEntry=custom;
     sub_59a8e0(&custom,pc,mem);
     registerScripts(scriptEntry,argument,mem);
+    registerMapEntities(scriptEntry,argument,mem);
     win32_mem_write32(argument,returnedArgument);
     std::fprintf(stderr,"[local-zombies] English soundbank registration returned\n");
     return result;
