@@ -15,12 +15,14 @@ extern "C" void win32_mem_write8(uint32_t,uint8_t);
 extern "C" void *sub_59a8e0(State*,uint32_t,void*);
 extern "C" void *sub_59b040(State*,uint32_t,void*);
 extern "C" void *sub_59aad0(State*,uint32_t,void*);
+extern "C" void *sub_59aa10(State*,uint32_t,void*);
 
 namespace {
 bo2local::HijackedEnglishBank imported;
 bool pending=false;
 std::map<std::string,bo2local::Bytes> scripts;
 bo2local::Bytes entityText;
+bo2local::Bytes commonWorld;
 bool patchBank(uint32_t slot) {
     if (!slot) return false;
     const auto bank=win32_mem_read32(slot);
@@ -47,9 +49,42 @@ extern "C" bool bo2_zm_prepare_hijacked_entities(const char *decodedZone,const u
     zone.seekg(88937169);
     if (!zone.read(reinterpret_cast<char*>(header),sizeof header) ||
         std::memcmp(header,expectedHeader,sizeof header)) return false;
+    // The pinned ComWorld contains its name, 22 primary lights, and a shared light definition name.
+    bo2local::Bytes world(4367);
+    zone.seekg(50291994);
+    const uint8_t expectedWorld[]={0xb7,0xc1,0x4c,0x12,0xed,0xa0,0x80,0x13,0xa0,0xd8,0xb8,0xd6,0x70,0x83,0x49,0x42,
+                                   0x1e,0x3a,0x31,0x1e,0x6c,0x13,0x52,0xbc,0xc3,0x9b,0x4c,0x5e,0x0c,0xfa,0x77,0xb7};
+    if (!zone.read(reinterpret_cast<char*>(world.data()),world.size()) ||
+        !CC_SHA256(world.data(),static_cast<CC_LONG>(world.size()),hash) ||
+        std::memcmp(hash,expectedWorld,sizeof hash)) return false;
+    commonWorld.swap(world);
     entityText.assign(text,text+size);
     entityText.push_back(0);
     return true;
+}
+
+static void registerCommonWorld(const State& entry,uint32_t argument,void *mem) {
+    if (commonWorld.empty()) return;
+    constexpr uint32_t nameSize=sizeof("maps/mp/zm_hijacked.d3dbsp"), recordSize=196;
+    constexpr uint32_t nameOffset=4+16, lightsOffset=(nameOffset+nameSize+3)&~3u;
+    constexpr uint32_t lightCount=22, definitionOffset=lightsOffset+lightCount*recordSize;
+    const uint32_t slot=win32_guest_alloc(definitionOffset+sizeof("white_light"),16);
+    if (!slot) { std::fprintf(stderr,"[local-zombies] common world allocation failed\n"); return; }
+    // Only the guest light array requires padding. Serialized strings have no padding.
+    for (size_t i=0;i<nameSize;++i) win32_mem_write8(slot+nameOffset+i,commonWorld[16+i]);
+    for (size_t i=16+nameSize;i<commonWorld.size();++i)
+        win32_mem_write8(slot+lightsOffset+i-(16+nameSize),commonWorld[i]);
+    win32_mem_write32(slot,slot+4);
+    win32_mem_write32(slot+4,slot+nameOffset);
+    win32_mem_write32(slot+8,bo2local::word(commonWorld,4));
+    win32_mem_write32(slot+12,lightCount);
+    win32_mem_write32(slot+16,slot+lightsOffset);
+    // Two null defNames, one inline string, then nineteen references to that same string.
+    for (uint32_t i=0;i<lightCount;++i)
+        win32_mem_write32(slot+lightsOffset+i*recordSize+192,i<2?0:slot+definitionOffset);
+    State call=entry;
+    win32_mem_write32(argument,slot);
+    sub_59aa10(&call,0x59aa10,mem);
 }
 
 static void registerMapEntities(const State& entry,uint32_t argument,void *mem) {
@@ -159,6 +194,7 @@ extern "C" void *bo2_register_zm_soundbank(State *state,uint32_t pc,void *mem) {
     sub_59a8e0(&custom,pc,mem);
     registerScripts(scriptEntry,argument,mem);
     registerMapEntities(scriptEntry,argument,mem);
+    registerCommonWorld(scriptEntry,argument,mem);
     win32_mem_write32(argument,returnedArgument);
     std::fprintf(stderr,"[local-zombies] English soundbank registration returned\n");
     return result;
