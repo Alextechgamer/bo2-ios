@@ -16,6 +16,8 @@ extern "C" void *sub_59a8e0(State*,uint32_t,void*);
 extern "C" void *sub_59b040(State*,uint32_t,void*);
 extern "C" void *sub_59aad0(State*,uint32_t,void*);
 extern "C" void *sub_59aa10(State*,uint32_t,void*);
+extern "C" void *sub_59aa90(State*,uint32_t,void*);
+extern "C" void *sub_7e5500(State*,uint32_t,void*);
 
 namespace {
 bo2local::HijackedEnglishBank imported;
@@ -23,6 +25,7 @@ bool pending=false;
 std::map<std::string,bo2local::Bytes> scripts;
 bo2local::Bytes entityText;
 bo2local::Bytes commonWorld;
+bo2local::Bytes navigation;
 bool patchBank(uint32_t slot) {
     if (!slot) return false;
     const auto bank=win32_mem_read32(slot);
@@ -34,6 +37,60 @@ bool patchBank(uint32_t slot) {
         if (win32_mem_read8(name+i)!=static_cast<uint8_t>(anchor[i])) return false;
     return true;
 }
+}
+
+extern "C" bool bo2_zm_prepare_hijacked_navigation(const uint8_t *data,size_t size) {
+    // Only the independently verified guest-layout image of this map is supported.
+    constexpr uint8_t expected[]={0xad,0x4a,0xed,0x2a,0x9e,0x0f,0x31,0xf0,0xa8,0x29,0x20,0x82,0x81,0xbb,0x25,0xe9,
+                                  0xb7,0xb0,0x74,0x41,0xb3,0xeb,0xab,0xa8,0x96,0xe8,0x03,0x44,0xf5,0xee,0x1d,0xb6};
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+    if (!data || size!=230996 || !CC_SHA256(data,static_cast<CC_LONG>(size),hash) ||
+        std::memcmp(hash,expected,sizeof hash)) return false;
+    navigation.assign(data,data+size);
+    return true;
+}
+
+static void registerNavigation(const State& entry,uint32_t argument,void *mem) {
+    if (navigation.empty()) return;
+    uint32_t size=bo2local::word(navigation,4), pointers=bo2local::word(navigation,8);
+    uint32_t strings=bo2local::word(navigation,12);
+    // A separate slot points to the aligned GameWorldMp. Scratch holds each name
+    // only until the engine interns it, just as it does for the zone string table.
+    uint32_t slot=win32_guest_alloc(16+size+256,16);
+    if (!slot) { std::fprintf(stderr,"[local-zombies] navigation allocation failed\n"); return; }
+    uint32_t base=slot+16, scratch=base+size;
+    for (uint32_t i=0;i<size;++i) win32_mem_write8(base+i,navigation[16+i]);
+    size_t cursor=16+size;
+    for (uint32_t i=0;i<pointers;++i,cursor+=4) {
+        uint32_t field=bo2local::word(navigation,cursor);
+        win32_mem_write32(base+field,base+bo2local::word(navigation,16+field));
+    }
+    uint32_t savedSecond=win32_mem_read32(argument+4);
+    for (uint32_t i=0;i<strings;++i) {
+        uint32_t field=bo2local::word(navigation,cursor);
+        uint16_t length=navigation[cursor+4] | (uint16_t(navigation[cursor+5])<<8);
+        cursor+=6;
+        for (uint16_t j=0;j<length;++j) win32_mem_write8(scratch+j,navigation[cursor+j]);
+        win32_mem_write8(scratch+length,0);
+        cursor+=length;
+        State call=entry;
+        win32_mem_write32(argument,scratch);
+        win32_mem_write32(argument+4,4); // same string user as the stock zone loader
+        sub_7e5500(&call,0x7e5500,mem);
+        const uint32_t id=call.gpr.rax.dword;
+        if (!id || id>UINT16_MAX) {
+            win32_mem_write32(argument+4,savedSecond);
+            std::fprintf(stderr,"[local-zombies] navigation string resolution failed\n");
+            return;
+        }
+        win32_mem_write8(base+field,uint8_t(id));
+        win32_mem_write8(base+field+1,uint8_t(id>>8));
+    }
+    win32_mem_write32(argument+4,savedSecond);
+    win32_mem_write32(slot,base);
+    win32_mem_write32(argument,slot);
+    State call=entry;
+    sub_59aa90(&call,0x59aa90,mem);
 }
 
 extern "C" bool bo2_zm_prepare_hijacked_entities(const char *decodedZone,const uint8_t *text,size_t size) {
@@ -195,6 +252,7 @@ extern "C" void *bo2_register_zm_soundbank(State *state,uint32_t pc,void *mem) {
     registerScripts(scriptEntry,argument,mem);
     registerMapEntities(scriptEntry,argument,mem);
     registerCommonWorld(scriptEntry,argument,mem);
+    registerNavigation(scriptEntry,argument,mem);
     win32_mem_write32(argument,returnedArgument);
     std::fprintf(stderr,"[local-zombies] English soundbank registration returned\n");
     return result;
