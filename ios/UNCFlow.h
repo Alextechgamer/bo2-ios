@@ -112,11 +112,27 @@ inline DropOrigin classifyCaller(const CallerTable &table,uint32_t caller) {
     return DropOrigin::Unknown;
 }
 // Reason text the game prints (the saved log) that says a kick or a timeout. Matched case-insensitively on substrings.
-enum class DropReason {None,Kicked,TimedOut};
+enum class DropReason {None,Kicked,TimedOut,MatchEnded,ServerTimeout};
 inline DropReason classifyReasonText(std::string text) {
     for(char &c:text)if(c>='A' && c<='Z')c=char(c-'A'+'a');
     for(const char *kick:{"kick","banned","playerkicked"})if(text.find(kick)!=std::string::npos)return DropReason::Kicked;
-    for(const char *quiet:{"server_timeout","timed out","timeout"})if(text.find(quiet)!=std::string::npos)return DropReason::TimedOut;
+    const std::string diagnosticPrefix="[outputdebugstring] com_error: ";
+    const std::string timeout=diagnosticPrefix+"exe_err_server_timeout";
+    const size_t diagnostic=text.rfind(diagnosticPrefix);
+    if(diagnostic!=std::string::npos && (diagnostic==0 || text[diagnostic-1]=='\n') &&
+       text.compare(diagnostic,timeout.size(),timeout)==0) {
+        const size_t end=diagnostic+timeout.size();
+        if(end==text.size() || text[end]=='\n' || text[end]=='\r')return DropReason::ServerTimeout;
+    }
+    const std::string frame="[longjmp-pile] tid=0 [esp+0xc]=";
+    const size_t at=text.rfind(frame);
+    if(at!=std::string::npos && (at==0 || text[at-1]=='\n')) {
+        const size_t address=at+frame.size();
+        if(text.find_first_not_of("0123456789abcdef",address)==address+8) {
+            if(text.compare(address+8,17," \"exe_matchended\"")==0)return DropReason::MatchEnded;
+        }
+    }
+    if(text.find("timeout")!=std::string::npos || text.find("timed out")!=std::string::npos)return DropReason::TimedOut;
     return DropReason::None;
 }
 
@@ -129,7 +145,7 @@ struct DropFacts {
     bool hostHeard=false;          // the transport had heard the host's datagrams
     int64_t hostQuietMs=-1;        // ms between the host's last datagram and the disconnect (-1 unknown)
 };
-enum class Verdict {Rejoin,Deliberate,NeverJoined,TooShort,Kicked,HostLost,UserLeave,Unsure};
+enum class Verdict {Rejoin,Deliberate,NeverJoined,TooShort,Kicked,HostLost,UserLeave,Unsure,WaitForLobby};
 constexpr int64_t kMinMatchMs=20000,kHostLiveMs=4000;
 // The verdict is Rejoin only when every sign says the match ended (not the player, not a kick, not a lost host).
 // Anything unknown is Unsure, which does not rejoin.
@@ -137,15 +153,19 @@ inline Verdict rejoinVerdict(const DropFacts &f) {
     if(f.deliberate)return Verdict::Deliberate;
     if(!f.reachedActive)return Verdict::NeverJoined;
     if(f.reason==DropReason::Kicked)return Verdict::Kicked;
-    if(f.reason==DropReason::TimedOut)return Verdict::HostLost;
-    if(f.activeMs<kMinMatchMs)return Verdict::TooShort;
     if(f.origin==DropOrigin::ConsoleLeave)return Verdict::UserLeave;
-    if(f.origin!=DropOrigin::Other)return Verdict::Unsure;
+    if(f.reason==DropReason::TimedOut)return Verdict::HostLost;
+    if(f.reason==DropReason::ServerTimeout) {
+        if(f.activeMs<kMinMatchMs)return Verdict::TooShort;
+        return f.hostHeard && f.hostQuietMs>kHostLiveMs ? Verdict::WaitForLobby : Verdict::HostLost;
+    }
+    if(f.reason!=DropReason::MatchEnded && f.activeMs<kMinMatchMs)return Verdict::TooShort;
+    if(f.origin!=DropOrigin::Other && f.reason!=DropReason::MatchEnded)return Verdict::Unsure;
     if(!f.hostHeard || f.hostQuietMs<0)return Verdict::Unsure;
     if(f.hostQuietMs>kHostLiveMs)return Verdict::HostLost;
     return Verdict::Rejoin;
 }
-inline bool mayRejoin(Verdict v){return v==Verdict::Rejoin;}
+inline bool mayRejoin(Verdict v){return v==Verdict::Rejoin || v==Verdict::WaitForLobby;}
 
 // The wait for the same server to be listed and joinable again after a match: one attempt per match end. It does not
 // poll the indexer with join requests (each would be a PIN attempt): the launcher reads the public list (HTTPS) and
@@ -161,7 +181,7 @@ enum class RejoinStep {Wait,Attempt,GiveUp};
 class RejoinPlan {
 public:
     int64_t minWaitMs=10000,windowMs=60000,pollMs=5000;
-    explicit RejoinPlan(int64_t now=0):start_(now),nextPoll_(now+minWaitMs){}
+    explicit RejoinPlan(int64_t now=0,bool lobbyOnly=false):start_(now),nextPoll_(now+minWaitMs),lobbyOnly_(lobbyOnly){}
     void cancel(){over_=true;}
     bool over() const {return over_;}
     // True when the launcher should read the list now.
@@ -170,6 +190,8 @@ public:
     RejoinStep onList(const ListSight &s,int64_t now) {
         if(over_)return RejoinStep::GiveUp;
         nextPoll_=now+pollMs;
+        if(lobbyOnly_ && (now>=deadline() || !s.listed || s.state!="lobby"))
+            return now>=deadline()?finish("The server did not return to an available lobby in time."):RejoinStep::Wait;
         if(s.listed && !s.hardRefusal.empty())return finish("The server can no longer be joined: "+s.hardRefusal);
         if(s.listed && !s.full && (s.state=="match" || (s.state=="lobby" && s.lobbiesAllowed))){over_=true;return RejoinStep::Attempt;}
         if(now>=deadline()) {
@@ -188,7 +210,7 @@ public:
 private:
     RejoinStep finish(std::string why){over_=true;reason_=std::move(why);return RejoinStep::GiveUp;}
     int64_t start_,nextPoll_;
-    bool over_=false;
+    bool over_=false,lobbyOnly_=false;
     std::string reason_;
 };
 }

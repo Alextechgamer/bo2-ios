@@ -1,5 +1,7 @@
 # iPhone frame-rate measurements
 
+Production logs record the first frame and every 600th frame for frame readiness, preparation, submission and the Metal pump. The guest pacing counter samples at the same interval on its own sequence. Set `BO2_FULL_FRAME_TRACE=1` before launching the mode to collect the original per-frame logs for the measurements below. This also enables the controller diagnostic lines and the original D3D draw samples.
+
 | Build | Mode | Recorded time | Two-second samples | Samples above 60 fresh FPS | Peak fresh FPS | Reported drops |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 2611131501 | Multiplayer | 256.944 s | 128 | 102 | 98.4 | 1 |

@@ -88,6 +88,14 @@ int main(){
     assert(classifyReasonText("EXE_PLAYERKICKED")==DropReason::Kicked && classifyReasonText("You were Kicked from the server")==DropReason::Kicked);
     assert(classifyReasonText("EXE_ERR_SERVER_TIMEOUT")==DropReason::TimedOut && classifyReasonText("Connection timed out")==DropReason::TimedOut);
     assert(classifyReasonText("EXE_DISCONNECTED")==DropReason::None && classifyReasonText("")==DropReason::None);
+    assert(classifyReasonText("[LONGJMP-PILE] tid=0 [esp+0xc]=0245aa1e \"EXE_MATCHENDED\"\n")==DropReason::MatchEnded);
+    assert(classifyReasonText("chat: EXE_MATCHENDED")==DropReason::None);
+    const std::string timeout="[OutputDebugString] Com_ERROR: EXE_ERR_SERVER_TIMEOUT";
+    assert(classifyReasonText(timeout+"\r\n")==DropReason::ServerTimeout);
+    assert(classifyReasonText("chat: "+timeout)!=DropReason::ServerTimeout);
+    assert(classifyReasonText(timeout+"_OTHER")!=DropReason::ServerTimeout);
+    assert(classifyReasonText(timeout+"\n[OutputDebugString] Com_ERROR: EXE_DISCONNECTED")!=DropReason::ServerTimeout);
+    assert(classifyReasonText(timeout+"\nEXE_PLAYERKICKED")==DropReason::Kicked);
 
     // The rejoin decision: only a fully clean "the match ended" drop rejoins; anything unknown does not.
     {
@@ -101,6 +109,7 @@ int main(){
         assert(with([](DropFacts &f){f.activeMs=19999;})==Verdict::TooShort);
         assert(with([](DropFacts &f){f.origin=DropOrigin::ConsoleLeave;})==Verdict::UserLeave);
         assert(with([](DropFacts &f){f.origin=DropOrigin::Unknown;})==Verdict::Unsure);
+        assert(with([](DropFacts &f){f.origin=DropOrigin::Unknown;f.reason=DropReason::MatchEnded;})==Verdict::Rejoin);
         assert(with([](DropFacts &f){f.hostHeard=false;})==Verdict::Unsure);
         assert(with([](DropFacts &f){f.hostQuietMs=-1;})==Verdict::Unsure);
         assert(with([](DropFacts &f){f.hostQuietMs=4001;})==Verdict::HostLost);
@@ -108,6 +117,17 @@ int main(){
         // A deliberate leave beats every other sign, a kick beats a good-looking drop.
         assert(with([](DropFacts &f){f.deliberate=true;f.reason=DropReason::Kicked;})==Verdict::Deliberate);
         assert(!mayRejoin(Verdict::Unsure) && !mayRejoin(Verdict::Kicked) && !mayRejoin(Verdict::Deliberate));
+        DropFacts observed=ok;
+        observed.activeMs=193000;observed.reason=classifyReasonText(timeout);
+        observed.hostQuietMs=10000;observed.origin=DropOrigin::Unknown;
+        assert(rejoinVerdict(observed)==Verdict::WaitForLobby && mayRejoin(rejoinVerdict(observed)));
+        auto timeoutVerdict=[&](auto change){auto f=observed;change(f);return rejoinVerdict(f);};
+        assert(timeoutVerdict([](auto &f){f.hostHeard=false;})==Verdict::HostLost);
+        assert(timeoutVerdict([](auto &f){f.hostQuietMs=4000;})==Verdict::HostLost);
+        assert(timeoutVerdict([](auto &f){f.activeMs=19999;})==Verdict::TooShort);
+        assert(timeoutVerdict([](auto &f){f.origin=DropOrigin::ConsoleLeave;})==Verdict::UserLeave);
+        assert(timeoutVerdict([](auto &f){f.deliberate=true;})==Verdict::Deliberate);
+        assert(timeoutVerdict([](auto &f){f.reachedActive=false;})==Verdict::NeverJoined);
     }
     // RejoinPlan: nothing before the minimum wait, one attempt, bounded by the window, stops on cancel.
     {
@@ -137,6 +157,16 @@ int main(){
         assert(down.onListFailed(10000)==RejoinStep::Wait && down.onListFailed(60000)==RejoinStep::GiveUp);
         RejoinPlan stop(0);stop.cancel();
         assert(stop.over() && !stop.due(99999) && stop.onList(match,99999)==RejoinStep::GiveUp);
+        RejoinPlan timeoutPlan(0,true);
+        assert(timeoutPlan.onList(gone,10000)==RejoinStep::Wait);
+        assert(timeoutPlan.onList(match,15000)==RejoinStep::Wait);
+        lobby.full=true;
+        assert(timeoutPlan.onList(lobby,20000)==RejoinStep::Wait);
+        lobby.full=false;
+        assert(timeoutPlan.onList(lobby,25000)==RejoinStep::Attempt && timeoutPlan.over());
+        assert(timeoutPlan.onList(lobby,30000)==RejoinStep::GiveUp);
+        RejoinPlan expired(0,true);
+        assert(expired.onList(lobby,60001)==RejoinStep::GiveUp);
     }
     puts("UNC flow: PASS");
 }

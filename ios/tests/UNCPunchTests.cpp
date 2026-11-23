@@ -23,11 +23,24 @@ int main() {
         memcpy(packet,"T6PACK!\2",8);sendto(server,packet,12,0,reinterpret_cast<sockaddr*>(&from),n);
     });
     using Clock=std::chrono::steady_clock;
-    assert(bo2unc::punch(client,peer,Clock::now()+std::chrono::seconds(2),[]{return false;}));
+    std::optional<double> rttMs;
+    assert(bo2unc::punch(client,peer,Clock::now()+std::chrono::seconds(2),[]{return false;},rttMs));
+    assert(!rttMs);
     responder.join();
-    assert(!bo2unc::punch(client,peer,Clock::now()+std::chrono::seconds(2),[]{return true;}));
+    std::thread firstReply([&]{
+        unsigned char packet[12];sockaddr_in from{};socklen_t n=sizeof from;
+        assert(recvfrom(server,packet,sizeof packet,0,reinterpret_cast<sockaddr*>(&from),&n)==12);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        memcpy(packet,"T6PACK!\2",8);sendto(server,packet,12,0,reinterpret_cast<sockaddr*>(&from),n);
+    });
+    assert(bo2unc::punch(client,peer,Clock::now()+std::chrono::seconds(2),[]{return false;},rttMs));
+    assert(rttMs && *rttMs>=5);
+    firstReply.join();
+    assert(!bo2unc::punch(client,peer,Clock::now()+std::chrono::seconds(2),[]{return true;},rttMs));
+    assert(!rttMs);
     auto start=Clock::now();
-    assert(!bo2unc::punch(client,peer,start+std::chrono::milliseconds(35),[]{return false;}));
+    assert(!bo2unc::punch(client,peer,start+std::chrono::milliseconds(35),[]{return false;},rttMs));
+    assert(!rttMs);
     assert(Clock::now()-start<std::chrono::milliseconds(250));
     close(client);close(server);puts("UNC NAT nonce, cancellation and deadline: PASS");
 }
