@@ -181,14 +181,19 @@ stage_link() {
         options="$options --private-server --lua-zip $PLUTO_LUA_ZIP --hksc deps/hksc/src/hksc"
       fi
     fi
-    # A framework is kept only if it was linked with the same transports.
-    if [ -f "device/$mode/$mode.framework/Info.plist" ] && [ "$(cat "device/$mode/link-options" 2>/dev/null)" = "$options" ]; then continue; fi
+    # A framework is kept only if its binary is there and it was linked from the same inputs (sources,
+    # translation, libraries, tools) with the same transports.
+    # shellcheck disable=SC2086
+    inputs=$(python3 "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a \
+      $options --input-digest) || die "$mode: could not read the link inputs"
+    if [ -s "device/$mode/$mode.framework/$mode" ] && [ -f "device/$mode/$mode.framework/Info.plist" ] \
+      && [ "$(cat "device/$mode/link-inputs" 2>/dev/null)" = "$inputs" ]; then continue; fi
     say "linking $mode${options:+ ($options)}"
-    rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options"
+    rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options" "device/$mode/link-inputs"
     # shellcheck disable=SC2086
     python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
       >"link-$mode.log" 2>&1 || die "$mode did not link; see $ROOT/link-$mode.log"
-    echo "$options" >"device/$mode/link-options"
+    echo "$inputs" >"device/$mode/link-inputs"
   done
   if [ "$PRIVATE_SERVER" = 1 ] && ! mp_private; then
     case " $MODES " in *" mps "*) say "Multiplayer has no private-server transport: PLUTO_LUA_ZIP is not set";; esac
