@@ -166,7 +166,7 @@ final class BO2GameDownload: NSObject {
         }
         // The previous install can be large: remove it off the main actor.
         let old = previous
-        await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: old) }.value
+        _ = await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: old) }.value
     }
 
     /// A run stopped between moving the old folder aside and removing it
