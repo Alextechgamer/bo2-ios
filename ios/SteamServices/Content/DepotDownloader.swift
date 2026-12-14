@@ -157,11 +157,14 @@ final class DepotDownloader {
         report(state)
         SteamLog.event("[steam-depot] install begin app=\(app.appID) depots=\(plans.count) files=\(prepared.fileCount) resume=\(prepared.doneBytes > 0 ? 1 : 0)")
 
+        // Checked before any chunk is written, with 1% headroom for the file
+        // system's own blocks.
         let remaining = prepared.remainingUncompressed
         if remaining > 0 {
+            let needed = remaining + remaining / 100
             let values = try? installURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             let available = UInt64(max(0, values?.volumeAvailableCapacityForImportantUsage ?? Int64.max))
-            if available < remaining { throw SteamError.insufficientDiskSpace(needed: remaining, available: available) }
+            if available < needed { throw SteamError.insufficientDiskSpace(needed: needed, available: available) }
         }
 
         // 3. Chunks.
@@ -281,13 +284,17 @@ final class DepotDownloader {
                 }
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 var before = stat()
-                let hadContent = stat(url.path, &before) == 0 && before.st_size > 0
+                let found = stat(url.path, &before) == 0
+                let hadContent = found && before.st_size > 0
+                // Blocks the file holds now, before it is sized: a file a
+                // paused install sized with ftruncate is sparse, so its length
+                // says nothing about the space it takes.
+                let allocated = found ? UInt64(max(0, before.st_blocks)) * 512 : 0
                 existing.append(hadContent)
                 try sizeFile(url.path, to: file.size)
                 paths.append(url.path)
                 result.fileCount += 1
                 result.totalUncompressed += file.size
-                var pendingBytes: UInt64 = 0
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
                     result.totalBytes += UInt64(chunk.compressedSize)
@@ -298,14 +305,11 @@ final class DepotDownloader {
                         result.doneBytes += UInt64(chunk.compressedSize)
                     } else {
                         pending.append(item)
-                        pendingBytes += UInt64(chunk.uncompressedSize)
                     }
                 }
-                // Space already allocated to an existing file is reused; only
-                // its growth needs new space (sparse new files need all of it).
-                let beforeSize = hadContent ? UInt64(before.st_size) : 0
-                result.remainingUncompressed += hadContent
-                    ? (file.size > beforeSize ? file.size - beforeSize : 0) : pendingBytes
+                // Blocks already allocated to the file are reused; every other
+                // byte of its manifest length may still need new space.
+                result.remainingUncompressed += file.size > allocated ? file.size - allocated : 0
             }
             result.paths.append(paths)
             result.existing.append(existing)
