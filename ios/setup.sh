@@ -84,7 +84,7 @@ stage_check() {
   strict=""; [ "${REQUIRE_PROVENANCE:-0}" = 1 ] && strict="--strict"
   # shellcheck disable=SC2086
   python3 "$HERE/runtime_catalog.py" "$ROOT" --modes $MODES $strict \
-    || die "downloaded-game compatibility cannot be verified (REQUIRE_PROVENANCE=1)"
+    || die "downloaded-game compatibility is not verified for every mode (see above); REQUIRE_PROVENANCE=1 makes this stop the build"
   free=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
   [ "$free" -ge "${MIN_FREE_GB:-30}" ] || die "$ROOT has $free GB free; 30 is asked for (MIN_FREE_GB overrides)"
   say "check passed"
