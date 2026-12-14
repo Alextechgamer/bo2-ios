@@ -35,8 +35,11 @@
 #                when PLUTO_LUA_ZIP is set; 0 leaves it out
 #   SERVER_IP    private IPv4 address to preset in the Join menu and the USB fallback
 #   PLUTO_LUA_ZIP  your own capture of the nine r5369 Multiplayer interface scripts
+#   REQUIRE_PROVENANCE  1 makes the check stop when <work>/runtime-provenance.json and the executables it records
+#                (mac-game/, inputs/) do not verify every mode; by default the check only warns that the Steam library
+#                screen will then not offer Play for downloaded games
 set -eu -o pipefail
-[ $# -ge 1 ] || { sed -n '2,38p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,40p' "$0"; exit 2; }
 mkdir -p "$1"; ROOT=$(cd "$1" && pwd); shift
 HERE=$(cd "$(dirname "$0")" && pwd)
 STAGES=${*:-check source deps convert fold link package}
@@ -77,6 +80,11 @@ stage_check() {
   done
   tools=$(cat "$APP/Contents/Resources/version" 2>/dev/null || true)
   case $tools in *"${UPSTREAM:0:7}"*) ;; *) say "warning: bo2-mac's tools are '$tools'; this setup was tested with ${UPSTREAM:0:7}";; esac
+  # Downloaded games are offered in the Steam library screen only for modes whose executables have private provenance.
+  strict=""; [ "${REQUIRE_PROVENANCE:-0}" = 1 ] && strict="--strict"
+  # shellcheck disable=SC2086
+  python3 "$HERE/runtime_catalog.py" "$ROOT" --modes $MODES $strict \
+    || die "downloaded-game compatibility cannot be verified (REQUIRE_PROVENANCE=1)"
   free=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
   [ "$free" -ge "${MIN_FREE_GB:-30}" ] || die "$ROOT has $free GB free; 30 is asked for (MIN_FREE_GB overrides)"
   say "check passed"

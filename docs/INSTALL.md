@@ -166,6 +166,7 @@ This is the fuller version of the quick start, with the optional ownership recei
 - **A mode built without the private-server transport** reports that its `pluto_pe_sections.bin` file is missing when a private server is joined in that mode.
 - **Multiplayer with online play but no private-server transport**, the default without the scripts, is a combination that has not been played on a phone. The tested phone build had both.
 - **Precompiled shaders.** The app compiles shaders as they are first used.
+- **Play for downloaded games in the Steam library screen** needs private evidence that each unpacked executable was made from the Steam one: a `runtime-provenance.json` record in the work folder, the original executables in `mac-game/` and the unpacked ones in `inputs/`. This repository cannot produce that record, and the GitHub build does not have it. Without it the screen reports "Downloaded-game compatibility has not been verified"; the mode cards on the first screen still play. The `check` stage names what is missing, and `REQUIRE_PROVENANCE=1` makes it stop there.
 - **Signing by someone else changes the frameworks.** After SideStore or a signing service re-signs the app, the Steam library screen reports "Runtime files do not match this build". The mode cards on the first screen do not use that check.
 
 ### How far this has been checked
