@@ -603,7 +603,7 @@ static void EndRunLog(void) {
 }
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
-    // Installed files are checked in place and any that differ from Steam's are replaced, so ask first.
+    // Installed files are checked on a copy and any that differ from Steam's are replaced, so ask first.
     NSURL *support=[NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                                               appropriateForURL:nil create:NO error:nil];
     if(![[support URLByAppendingPathComponent:@"BO2GameFiles"] checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
