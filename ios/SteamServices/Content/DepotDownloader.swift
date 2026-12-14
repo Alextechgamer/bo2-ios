@@ -139,10 +139,18 @@ final class DepotDownloader {
             throw SteamError.depotNotFound(app.appID)
         }
 
-        // 2. Prepare files and load journals off the main actor.
-        let prepared = try await Task.detached(priority: .userInitiated) {
-            try Self.prepare(plans: plans, installURL: installURL, journalDir: journalDir)
-        }.value
+        // 2. Prepare files and check journaled chunks off the main actor. The
+        // check reads every journaled chunk, so a pause must reach it.
+        let downloadPlans = plans
+        let preparation = Task.detached(priority: .userInitiated) {
+            try Self.prepare(plans: downloadPlans, installURL: installURL, journalDir: journalDir)
+        }
+        let prepared = try await withTaskCancellationHandler {
+            try await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
+        try Task.checkCancellation()
         state.totalBytes = prepared.totalBytes
         state.doneBytes = prepared.doneBytes
         state.phase = .downloading
@@ -259,6 +267,7 @@ final class DepotDownloader {
             var pending: [WorkItem] = []
             paths.reserveCapacity(plan.manifest.files.count)
             for (fileIndex, file) in plan.manifest.files.enumerated() {
+                try Task.checkCancellation()
                 // Symlinks (flag 0x200) have no Windows meaning here; skip them.
                 guard file.flags & 0x200 == 0,
                       let relative = SteamInstallFiles.safeRelativePath(file.filename, folded: &folded) else {
@@ -282,7 +291,10 @@ final class DepotDownloader {
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
                     result.totalBytes += UInt64(chunk.compressedSize)
-                    if done.contains(item.key) {
+                    // A journal records writes, not that their bytes are still
+                    // there: a deleted, truncated or edited file must not
+                    // count as complete, so journaled chunks are verified too.
+                    if done.contains(item.key), hadContent, chunkAlreadyPresent(chunk, path: url.path) {
                         result.doneBytes += UInt64(chunk.compressedSize)
                     } else {
                         pending.append(item)
@@ -336,6 +348,14 @@ final class DepotDownloader {
         return Data(digest) == chunk.sha
     }
 
+    /// Whether `data` is the chunk whose ID (the SHA-1 of its bytes) is `expected`.
+    private nonisolated static func matchesSHA(_ data: Data, expected: Data) -> Bool {
+        guard expected.count == Int(CC_SHA1_DIGEST_LENGTH), data.count <= Int(UInt32.max) else { return false }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+        data.withUnsafeBytes { _ = CC_SHA1($0.baseAddress, CC_LONG(data.count), &digest) }
+        return Data(digest) == expected
+    }
+
     private nonisolated static func fetchChunk(_ chunk: DepotManifest.ChunkEntry, plan: DepotPlan,
                                                path: String, attempts: Int, seed: Int) async throws {
         var lastError: Error = SteamError.chunkDownloadFailed("No content server responded.")
@@ -350,7 +370,9 @@ final class DepotDownloader {
                 let data = try ContentDecryptor.processChunk(encryptedData: encrypted, depotKey: plan.key,
                                                              expectedCRC: chunk.crc,
                                                              expectedSize: Int(chunk.uncompressedSize))
-                guard data.count == Int(chunk.uncompressedSize) else { throw SteamError.checksumMismatch }
+                guard data.count == Int(chunk.uncompressedSize), matchesSHA(data, expected: chunk.sha) else {
+                    throw SteamError.checksumMismatch
+                }
                 try write(data, to: path, offset: chunk.offset)
                 plan.health.recordSuccess(host)
                 return
