@@ -205,7 +205,7 @@ If the app was built without `GAME_ZIP`, it has no game files yet.
 3. Keep the app open and the phone on Wi-Fi and power. Tapping **Game Files** again pauses; so does leaving the app. Tap it once more to carry on: finished parts are kept and checked, not downloaded again.
 4. When it says **Game files installed**, pick a mode.
 
-Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs.
+Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs. The check works on a copy: the installed files stay as they are until every part has been checked, and only then does the checked copy take their place. A paused or failed check leaves them untouched. On the iPhone's file system the copy shares storage with the installed files, so it needs space only for the parts that are downloaded again.
 
 ## Controls
 
