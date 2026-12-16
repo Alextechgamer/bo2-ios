@@ -1,0 +1,27 @@
+# Zombies: code addresses of the game executable that play sessions handed to the Unicorn interpreter ([INTERP] <address> in the run log).
+# The list is the union of adrbn/bo2-mac's tools/interp_vas_zms.txt (v0.4.2) and addresses seen on an iPhone.
+# ios/interp_lift.py translates them ahead of time from your own executable (see link_mode.py, --no-interp-lift).
+# Site: appel = call target, saut = indirect jump target, bloc = missing block, deroule = return into untranslated code.
+# up = upstream list, ios = seen on the phone, sim = seen in a simulator run.
+0x4b9bf0  # appel up ios
+0x5b4b9b  # bloc up ios
+0x5bd154  # saut up
+0x5bd15d  # saut up
+0x5bd18d  # saut up
+0x5fcae0  # appel up
+0x600b07  # deroule ios
+0x601d14  # deroule ios
+0x62a4b0  # appel up ios
+0x64a873  # deroule ios
+0x6dd910  # saut up
+0x867a5d  # bloc up ios
+0x86d380  # bloc up
+0x8ba9a1  # saut ios
+0x90b137  # saut ios
+0xa310c9  # bloc up ios
+0xa3b898  # bloc up
+0xa3b8d8  # bloc up ios
+0xa3b92e  # bloc up ios
+0xb01fe4  # saut ios
+0xb02142  # saut ios
+0x90add0  # bloc sim (simulator ZM match, first link: 2048 entrees, this one VA)

@@ -19,6 +19,20 @@ class SteamLibraryFetcher {
 
     // MARK: - Fetch Owned Games
 
+    /// Complete ownership list, including DLC hidden from the games browser.
+    /// Read afresh for each operation; never reuse another account's licenses.
+    func fetchOwnedAppIDs() async throws -> Set<UInt32> {
+        try await session.ensureConnected()
+        let account = session.steamID
+        guard account != 0 else { throw SteamError.disconnected }
+        let packages = try await fetchLicenseList()
+        let tokens = try await fetchPICSAccessTokens(packageIDs: packages)
+        let owned = try await fetchAppIDsFromPackages(packageIDs: packages, tokens: tokens)
+        try Task.checkCancellation()
+        guard session.steamID == account else { throw SteamError.disconnected }
+        return owned
+    }
+
     /// Fetches the account's package IDs from the license list, resolves them
     /// to app IDs and returns the playable apps' metadata.
     func fetchOwnedApps() async throws -> [SteamAppInfo] {
@@ -91,14 +105,14 @@ class SteamLibraryFetcher {
     /// The app's metadata for an install, with the content metadata of the
     /// apps it shares depots with resolved. This never supplies depot keys or
     /// grants access: every later content request still goes to Valve.
-    func fetchInstallInfo(appID: UInt32) async throws -> SteamAppInfo? {
+    func fetchInstallInfo(appID: UInt32, ownedDLC: Set<UInt32> = []) async throws -> SteamAppInfo? {
         try Task.checkCancellation()
         guard var app = try await fetchAppInfo(appID: appID) else { return nil }
         try Task.checkCancellation()
         var owners: [UInt32: SteamAppInfo] = [appID: app]
         var visited: Set<UInt32> = [appID], references = Set<String>()
         func eligible(_ d: SteamAppInfo.DepotInfo) -> Bool {
-            !d.isSharedInstall && d.dlcAppID == nil && d.supports(os: "windows") &&
+            !d.isSharedInstall && (d.dlcAppID.map { ownedDLC.contains($0) } ?? true) && d.supports(os: "windows") &&
                 !d.lowViolence && (d.language.isEmpty || d.language.lowercased() == "english")
         }
         var pending = app.depots.filter { eligible($0) && $0.publicManifestID == nil && $0.fromApp != nil }
@@ -133,7 +147,7 @@ class SteamLibraryFetcher {
         guard missing.isEmpty else { throw SteamFileError.invalid("Steam did not provide required shared content metadata. Refresh and retry the download.") }
         // The direct owner of each selected shared depot, for its install
         // record. Metadata only; Valve still decides access and launch readiness.
-        for id in Set(app.installDepots().compactMap(\.fromApp)).subtracting([appID]).sorted() {
+        for id in Set(app.installDepots(ownedDLC: ownedDLC).compactMap(\.fromApp)).subtracting([appID]).sorted() {
             try Task.checkCancellation()
             if owners[id] == nil {
                 guard owners.count <= 64 else { break }
@@ -411,3 +425,4 @@ enum VDFParser {
         return (str, end + 1)
     }
 }
+

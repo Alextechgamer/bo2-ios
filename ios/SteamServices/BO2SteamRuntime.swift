@@ -114,7 +114,11 @@ final class BO2SteamRuntime: NSObject {
         try Task.checkCancellation()
         guard SteamSignIn.revision == revision, case .ready(let snapshot) = services.state,
               snapshot.steamID == services.session.steamID else { throw SteamError.disconnected }
-        let owned = Set(snapshot.apps.map(\.appID))
+        // The full ownership list, including DLC the games browser hides: the game asks about each pack.
+        let owned = try await SteamLibraryFetcher(session: services.session).fetchOwnedAppIDs()
+        guard SteamSignIn.revision == revision, services.session.steamID == snapshot.steamID else {
+            throw SteamError.disconnected
+        }
         guard owned.contains(appID) else {
             throw SteamFileError.invalid("This Steam account does not own the selected game.")
         }

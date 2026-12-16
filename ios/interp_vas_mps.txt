@@ -1,0 +1,41 @@
+# Multiplayer: code addresses of the game executable that play sessions handed to the Unicorn interpreter ([INTERP] <address> in the run log).
+# The list is the union of adrbn/bo2-mac's tools/interp_vas_mps.txt (v0.4.2) and addresses seen on an iPhone.
+# ios/interp_lift.py translates them ahead of time from your own executable (see link_mode.py, --no-interp-lift).
+# Site: appel = call target, saut = indirect jump target, bloc = missing block, deroule = return into untranslated code.
+# up = upstream list, ios = seen on the phone, sim = seen in a simulator run.
+0x4f4d70  # appel ios
+0x4f6d80  # appel up ios
+0x4f6fa0  # appel ios
+0x4f9bf0  # appel ios
+0x50aad7  # saut ios
+0x50aae7  # saut up
+0x5e33d0  # appel up
+0x5e91c0  # appel up
+0x6242e0  # appel up
+0x6464a0  # appel up
+0x65de10  # appel up
+0x666270  # appel up
+0x6672c0  # appel up
+0x711794  # bloc up ios
+0x7a1c80  # appel up
+0x7ae890  # appel ios
+0x84f420  # appel up
+0x86838d  # bloc up ios
+0x8d6410  # appel up
+0x8d6490  # appel up
+0x90de10  # bloc up ios
+0x95a150  # appel ios
+0x95b860  # appel up
+0xa33264  # bloc up ios
+0xa33bd2  # bloc up ios
+0xa33d51  # bloc up ios
+0xa340dc  # bloc up ios
+0xa3e759  # bloc up
+0xa3e799  # bloc up ios
+0xa3e7ef  # bloc up ios
+0xb03fe4  # saut ios
+0xb04142  # saut ios
+0x523c50  # deroule sim
+0x5f1b39  # saut sim
+0x627df0  # appel sim
+0x6c622a  # deroule sim

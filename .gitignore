@@ -8,6 +8,8 @@
 !/THIRD-PARTY-NOTICES.md
 !/docs/
 !/docs/INSTALL.md
+!/docs/BUILD-ON-GITHUB.md
+!/CHANGELOG.md
 !/docs/FPS.md
 !/docs/PRIVATE-SERVERS.md
 !/docs/assets/
@@ -39,6 +41,10 @@
 !/ios/SteamGuestCallbacks.h
 !/ios/TouchOverlay.h
 !/ios/TouchOverlay.m
+!/ios/BO2FrameCap.h
+!/ios/BO2TouchSprint.h
+!/ios/RunLogs.h
+!/ios/RunMemory.h
 !/ios/assemble_full.py
 !/ios/build_shader_library.py
 !/ios/convert_modes.py
@@ -58,6 +64,11 @@
 !/ios/frame-prep.patch
 !/ios/controller-friction.patch
 !/ios/setup.sh
+!/ios/check_inputs.py
+!/ios/release-0.8.21.patch
+!/ios/interp_lift.py
+!/ios/interp_vas_mps.txt
+!/ios/interp_vas_zms.txt
 !/ios/runtime_catalog.py
 !/ios/steam_install_server.py
 !/ios/steam_receipt.py

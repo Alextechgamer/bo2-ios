@@ -3,6 +3,8 @@
 #import "SteamInstaller.h"
 #import "SteamSignInBridge.h"
 #import "TouchOverlay.h"
+#import "RunMemory.h"
+#import "RunLogs.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -210,23 +212,34 @@ static UIButton *Chip(NSString *title, NSString *symbol) {
 // opened from the Home Screen. Keep the current and previous run in Caches so a
 // crash can be read afterwards. A marker file tells the next launch about it.
 static NSURL *RunFile(NSString *name) {
+    // RunLogs.h keeps each session in Documents/Logs and links Caches/last-run.log to the live one.
+    if ([name isEqual:@"last-run.log"] && BO2RL_LivePath()) return [NSURL fileURLWithFileSystemRepresentation:BO2RL_LivePath() isDirectory:NO relativeToURL:nil];
     NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
     return [caches URLByAppendingPathComponent:name];
 }
 static BOOL PreviousRunFailed(void) {
     return [RunFile(@"run-active") checkResourceIsReachableAndReturnError:nil];
 }
-static BOOL gRunning;
+static _Atomic(BOOL) gRunning;
 // Leaving the app is how a session normally ends, so the marker only stays
 // while the game is in the foreground.
 static void MarkRun(BOOL active) {
     if (active) [NSFileManager.defaultManager createFileAtPath:RunFile(@"run-active").path contents:nil attributes:nil];
     else [NSFileManager.defaultManager removeItemAtURL:RunFile(@"run-active") error:nil];
 }
-static void BeginRunLog(void) {
+static void BeginRunLog(NSString *mode) {
     NSFileManager *files = NSFileManager.defaultManager;
     gRunning = YES;
     MarkRun(YES);
+    if (BO2RL_ModeStart(mode)) {
+        // BO2RL_Launch already redirected stderr to this session's file and flushes it every second.
+        static dispatch_source_t memory;
+        memory = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(memory, DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC, NSEC_PER_SEC);
+        dispatch_source_set_event_handler(memory, ^{ if (gRunning) BO2ReportMemory(); });
+        dispatch_resume(memory);
+        return;
+    }
     // Redirect only when the output would be discarded. A console, pipe or
     // file set up by a test harness keeps receiving it.
     struct stat out, null;
@@ -241,15 +254,20 @@ static void BeginRunLog(void) {
     static dispatch_source_t flusher;
     flusher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     dispatch_source_set_timer(flusher, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 4);
-    dispatch_source_set_event_handler(flusher, ^{ fflush(stderr); });
+    dispatch_source_set_event_handler(flusher, ^{
+        static unsigned ticks;
+        if (ticks++ % 10 == 0 && gRunning) BO2ReportMemory();
+        fflush(stderr);
+    });
     dispatch_resume(flusher);
 }
 // Heat and Low Power Mode both slow the phone down. Record them with the frame
 // rates so a slow session can be told apart from a slow build.
 static void LogDeviceState(void) {
     NSProcessInfo *info = NSProcessInfo.processInfo;
-    fprintf(stderr, "[device] thermal=%ld lowPower=%d recording=%d\n", (long)info.thermalState,
-            info.lowPowerModeEnabled, UIScreen.mainScreen.isCaptured);
+    fprintf(stderr, "[device] thermal=%ld lowPower=%d recording=%d performance=%d diag=%d\n", (long)info.thermalState,
+            info.lowPowerModeEnabled, UIScreen.mainScreen.isCaptured,
+            [NSUserDefaults.standardUserDefaults boolForKey:@"BO2PerformanceMode"], getenv("BO2_DIAG") != NULL);
 }
 static void EndRunLog(void) {
     fflush(stderr);
@@ -757,7 +775,7 @@ static void EndRunLog(void) {
     _started = YES;
     if (_steamLaunch.personaName.length) setenv("BO2_NAME",_steamLaunch.personaName.UTF8String,1);
     if (_steamLaunch) setenv("BO2_DW_TRACE","0",1);   // keep network payloads out of the saved log
-    BeginRunLog();
+    BeginRunLog(mode);
     fprintf(stderr, "[fps-session] build=%s mode=%s\n",
             [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] UTF8String], mode.UTF8String);
     LogDeviceState();
@@ -793,6 +811,7 @@ static void EndRunLog(void) {
         int result = entry(sections.fileSystemRepresentation);
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
+        BO2RL_ModeStop(result);
         dispatch_async(dispatch_get_main_queue(), ^{
             [self finishSteamLaunch];
             [touch removeFromSuperview];
@@ -809,6 +828,7 @@ static void EndRunLog(void) {
 @end
 @implementation GameApp
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
+    BO2RL_Launch();   // this session's own log file, lifecycle, thermal state, network, heartbeat
     // Game audio should play with the ring switch on silent, as other games do.
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];
