@@ -61,11 +61,24 @@ final class BO2GameDownload: NSObject {
                                     appropriateFor: nil, create: true)
         let installed = support.appendingPathComponent("BO2GameFiles", isDirectory: true)
         let partial = support.appendingPathComponent("BO2GameFiles.partial", isDirectory: true)
+        let repair = support.appendingPathComponent("BO2GameFiles.repair", isDirectory: true)
+        let retired = support.appendingPathComponent("BO2GameFiles.retired", isDirectory: true)
         let journals = support.appendingPathComponent("BO2GameFiles.download", isDirectory: true)
-        // An existing install is checked and repaired in place; a first
-        // download only becomes the game folder once every part is there.
+        try recoverInterruptedPublish(installed: installed, retired: retired)
+        // The game folder is never written while it is installed. A first
+        // download fills BO2GameFiles.partial; a check of an existing install
+        // repairs a copy of it in BO2GameFiles.repair. Either one becomes the
+        // game folder only once every part is there and verified, so a
+        // cancelled, failed or out-of-space run leaves the installed files as
+        // they were.
         let existing = files.fileExists(atPath: installed.path)
-        let target = existing ? installed : partial
+        let target = existing ? repair : partial
+        if existing {
+            status("Preparing a copy of the game files to check…")
+            try await stageRepairCopy(of: installed, at: repair)
+        } else {
+            try? files.removeItem(at: repair)
+        }
         try files.createDirectory(at: target, withIntermediateDirectories: true)
 
         status("Connecting to Steam…")
@@ -106,8 +119,71 @@ final class BO2GameDownload: NSObject {
             }
         }
         guard done > 0 else { throw refused ?? SteamError.depotNotFound(apps[0].id) }
-        if !existing { try files.moveItem(at: partial, to: installed) }
+        try Task.checkCancellation()
+        if existing {
+            status("Installing the checked game files…")
+            try await publish(repair, over: installed, retired: retired)
+        } else {
+            try files.moveItem(at: partial, to: installed)
+        }
         try? files.removeItem(at: journals)
+    }
+
+    /// Makes the copy of the installed folder that a check repairs. On APFS
+    /// FileManager clones the files, so the copy takes no space until a
+    /// repaired chunk replaces blocks it shares with the installed files. A
+    /// paused check resumes on the copy it already made.
+    private static func stageRepairCopy(of installed: URL, at repair: URL) async throws {
+        let files = FileManager.default
+        if files.fileExists(atPath: repair.path) { return }
+        // The copy only takes the repair folder's name once it is whole.
+        let copying = repair.deletingLastPathComponent()
+            .appendingPathComponent(repair.lastPathComponent + ".copying", isDirectory: true)
+        try? files.removeItem(at: copying)
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.copyItem(at: installed, to: copying)
+        }.value
+        try files.moveItem(at: copying, to: repair)
+    }
+
+    /// Puts the repaired copy in place of the installed folder. Where the
+    /// volume can swap two folders in one step the launcher sees either the
+    /// old or the repaired folder, never a mix; otherwise the old folder is
+    /// moved aside first and put back if the repaired one cannot take its
+    /// place.
+    private static func publish(_ repaired: URL, over installed: URL, retired: URL) async throws {
+        let files = FileManager.default
+        try? files.removeItem(at: retired)
+        var previous = retired
+        if renamex_np(repaired.path, installed.path, UInt32(RENAME_SWAP)) == 0 {
+            // `repaired` now names the previous install. As BO2GameFiles.retired
+            // an interrupted removal is finished by the next run.
+            if (try? files.moveItem(at: repaired, to: retired)) == nil { previous = repaired }
+        } else {
+            try files.moveItem(at: installed, to: retired)
+            do {
+                try files.moveItem(at: repaired, to: installed)
+            } catch {
+                try? files.moveItem(at: retired, to: installed)
+                throw error
+            }
+        }
+        // The previous install can be large: remove it off the main actor.
+        let old = previous
+        _ = await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: old) }.value
+    }
+
+    /// A run stopped between moving the old folder aside and removing it
+    /// leaves it as BO2GameFiles.retired: it is put back when nothing took its
+    /// place, and removed otherwise.
+    private static func recoverInterruptedPublish(installed: URL, retired: URL) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: retired.path) else { return }
+        if files.fileExists(atPath: installed.path) {
+            try? files.removeItem(at: retired)
+        } else {
+            try files.moveItem(at: retired, to: installed)
+        }
     }
 }
 #endif

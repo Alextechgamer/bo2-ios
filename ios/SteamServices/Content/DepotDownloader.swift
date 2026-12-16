@@ -142,21 +142,32 @@ final class DepotDownloader {
             throw SteamError.depotNotFound(app.appID)
         }
 
-        // 2. Prepare files and load journals off the main actor.
-        let prepared = try await Task.detached(priority: .userInitiated) {
-            try Self.prepare(plans: plans, installURL: installURL, journalDir: journalDir)
-        }.value
+        // 2. Prepare files and check journaled chunks off the main actor. The
+        // check reads every journaled chunk, so a pause must reach it.
+        let downloadPlans = plans
+        let preparation = Task.detached(priority: .userInitiated) {
+            try Self.prepare(plans: downloadPlans, installURL: installURL, journalDir: journalDir)
+        }
+        let prepared = try await withTaskCancellationHandler {
+            try await preparation.value
+        } onCancel: {
+            preparation.cancel()
+        }
+        try Task.checkCancellation()
         state.totalBytes = prepared.totalBytes
         state.doneBytes = prepared.doneBytes
         state.phase = .downloading
         report(state)
         SteamLog.event("[steam-depot] install begin app=\(app.appID) depots=\(plans.count) files=\(prepared.fileCount) resume=\(prepared.doneBytes > 0 ? 1 : 0)")
 
+        // Checked before any chunk is written, with 1% headroom for the file
+        // system's own blocks.
         let remaining = prepared.remainingUncompressed
         if remaining > 0 {
+            let needed = remaining + remaining / 100
             let values = try? installURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             let available = UInt64(max(0, values?.volumeAvailableCapacityForImportantUsage ?? Int64.max))
-            if available < remaining { throw SteamError.insufficientDiskSpace(needed: remaining, available: available) }
+            if available < needed { throw SteamError.insufficientDiskSpace(needed: needed, available: available) }
         }
 
         // 3. Chunks.
@@ -263,6 +274,7 @@ final class DepotDownloader {
             paths.reserveCapacity(plan.manifest.files.count)
             var skippedInstallers = 0
             for (fileIndex, file) in plan.manifest.files.enumerated() {
+                try Task.checkCancellation()
                 // Symlinks (flag 0x200) have no Windows meaning here; skip them.
                 guard file.flags & 0x200 == 0,
                       let relative = SteamInstallFiles.safeRelativePath(file.filename, folded: &folded) else {
@@ -285,28 +297,32 @@ final class DepotDownloader {
                 }
                 try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 var before = stat()
-                let hadContent = stat(url.path, &before) == 0 && before.st_size > 0
+                let found = stat(url.path, &before) == 0
+                let hadContent = found && before.st_size > 0
+                // Blocks the file holds now, before it is sized: a file a
+                // paused install sized with ftruncate is sparse, so its length
+                // says nothing about the space it takes.
+                let allocated = found ? UInt64(max(0, before.st_blocks)) * 512 : 0
                 existing.append(hadContent)
                 try sizeFile(url.path, to: file.size)
                 paths.append(url.path)
                 result.fileCount += 1
                 result.totalUncompressed += file.size
-                var pendingBytes: UInt64 = 0
                 for (chunkIndex, chunk) in file.chunks.enumerated() {
                     let item = WorkItem(file: fileIndex, chunk: chunkIndex)
                     result.totalBytes += UInt64(chunk.compressedSize)
-                    if done.contains(item.key) {
+                    // A journal records writes, not that their bytes are still
+                    // there: a deleted, truncated or edited file must not
+                    // count as complete, so journaled chunks are verified too.
+                    if done.contains(item.key), hadContent, chunkAlreadyPresent(chunk, path: url.path) {
                         result.doneBytes += UInt64(chunk.compressedSize)
                     } else {
                         pending.append(item)
-                        pendingBytes += UInt64(chunk.uncompressedSize)
                     }
                 }
-                // Space already allocated to an existing file is reused; only
-                // its growth needs new space (sparse new files need all of it).
-                let beforeSize = hadContent ? UInt64(before.st_size) : 0
-                result.remainingUncompressed += hadContent
-                    ? (file.size > beforeSize ? file.size - beforeSize : 0) : pendingBytes
+                // Blocks already allocated to the file are reused; every other
+                // byte of its manifest length may still need new space.
+                result.remainingUncompressed += file.size > allocated ? file.size - allocated : 0
             }
             result.paths.append(paths)
             result.existing.append(existing)
@@ -352,6 +368,14 @@ final class DepotDownloader {
         return Data(digest) == chunk.sha
     }
 
+    /// Whether `data` is the chunk whose ID (the SHA-1 of its bytes) is `expected`.
+    private nonisolated static func matchesSHA(_ data: Data, expected: Data) -> Bool {
+        guard expected.count == Int(CC_SHA1_DIGEST_LENGTH), data.count <= Int(UInt32.max) else { return false }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+        data.withUnsafeBytes { _ = CC_SHA1($0.baseAddress, CC_LONG(data.count), &digest) }
+        return Data(digest) == expected
+    }
+
     private nonisolated static func fetchChunk(_ chunk: DepotManifest.ChunkEntry, plan: DepotPlan,
                                                path: String, attempts: Int, seed: Int) async throws {
         var lastError: Error = SteamError.chunkDownloadFailed("No content server responded.")
@@ -366,7 +390,9 @@ final class DepotDownloader {
                 let data = try ContentDecryptor.processChunk(encryptedData: encrypted, depotKey: plan.key,
                                                              expectedCRC: chunk.crc,
                                                              expectedSize: Int(chunk.uncompressedSize))
-                guard data.count == Int(chunk.uncompressedSize) else { throw SteamError.checksumMismatch }
+                guard data.count == Int(chunk.uncompressedSize), matchesSHA(data, expected: chunk.sha) else {
+                    throw SteamError.checksumMismatch
+                }
                 try write(data, to: path, offset: chunk.offset)
                 plan.health.recordSuccess(host)
                 return

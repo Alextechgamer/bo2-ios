@@ -169,6 +169,7 @@ This is the fuller version of the quick start, with the optional ownership recei
 - **A mode built without the private-server transport** reports that its `pluto_pe_sections.bin` file is missing when a private server is joined in that mode.
 - **Multiplayer with online play but no private-server transport**, the default without the scripts, is a combination that has not been played on a phone. The tested phone build had both.
 - **Precompiled shaders.** The app compiles shaders as they are first used.
+- **Play for downloaded games in the Steam library screen** needs private evidence that each unpacked executable was made from the Steam one: a `runtime-provenance.json` record in the work folder, the original executables in `mac-game/` and the unpacked ones in `inputs/`. This repository cannot produce that record, and the GitHub build does not have it. Without it the screen reports "Downloaded-game compatibility has not been verified"; the mode cards on the first screen still play. The `check` stage names what is missing, and `REQUIRE_PROVENANCE=1` makes it stop there.
 - **Signing by someone else changes the frameworks.** After SideStore or a signing service re-signs the app, the Steam library screen reports "Runtime files do not match this build". The mode cards on the first screen do not use that check.
 
 ### How far this has been checked
@@ -209,7 +210,7 @@ If the app was built without `GAME_ZIP`, it has no game files yet.
 3. Keep the app open and the phone on Wi-Fi and power. Tapping **Game Files** again pauses; so does leaving the app. Tap it once more to carry on: finished parts are kept and checked, not downloaded again.
 4. When it says **Game files and owned DLC installed**, pick a mode.
 
-Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs.
+Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs. The check works on a copy: the installed files stay as they are until every part has been checked, and only then does the checked copy take their place. A paused or failed check leaves them untouched. On the iPhone's file system the copy shares storage with the installed files, so it needs space only for the parts that are downloaded again.
 
 ## Controls
 
