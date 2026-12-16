@@ -79,10 +79,9 @@ stage_check() {
   for tool in git python3 xcodegen cmake make; do command -v $tool >/dev/null || die "$tool is not installed"; done
   xcrun --sdk iphoneos --show-sdk-path >/dev/null || die "Xcode with the iPhone SDK is not installed"
   [ -d "$APP/Contents/Resources/toolchain/llvm@17" ] || die "bo2-mac's tools were not found in $APP (set BO2MAC_APP)"
-  for mode in $MODES; do
-    exe=$(exe_of "$mode")
-    [ -f "$INPUTS/$exe.exe.unpacked.exe" ] || die "$INPUTS/$exe.exe.unpacked.exe is missing"
-  done
+  # Missing, packed, damaged or wrong-version executables are found here, in seconds, not after an hour of setup.
+  # shellcheck disable=SC2086
+  python3 "$HERE/check_inputs.py" "$INPUTS" --modes $MODES || die "fix the executable problems above, then run this again"
   tools=$(cat "$APP/Contents/Resources/version" 2>/dev/null || true)
   case $tools in *"${UPSTREAM:0:7}"*) ;; *) say "warning: bo2-mac's tools are '$tools'; this setup was tested with ${UPSTREAM:0:7}";; esac
   free=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
