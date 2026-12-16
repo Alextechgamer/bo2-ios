@@ -38,6 +38,11 @@
 set -eu -o pipefail
 [ $# -ge 1 ] || { sed -n '2,38p' "$0"; exit 2; }
 mkdir -p "$1"; ROOT=$(cd "$1" && pwd); shift
+case $ROOT in *[[:space:]:]*)
+  echo "setup: the build folder '$ROOT' has a space or a colon in its path. The Unicorn build cannot work there" >&2
+  echo "setup: (it fails with errors such as \"call to undeclared library function 'memalign'\"). Use a folder such as ~/bo2-build." >&2
+  exit 1;;
+esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 STAGES=${*:-check source deps convert fold link package}
 APP=${BO2MAC_APP:-/Applications/Black Ops II.app}
@@ -129,7 +134,9 @@ stage_deps() {
       -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
       -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DUNICORN_ARCH=x86 -DUNICORN_INTERPRETER=ON \
       -DUNICORN_LEGACY_STATIC_ARCHIVE=ON -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF >tci.log 2>&1 \
-      && cmake --build tci-device -j"$JOBS" >>tci.log 2>&1 || die "Unicorn did not build; see $ROOT/deps/tci.log"
+      || die "Unicorn could not be configured; see $ROOT/deps/tci.log"
+    [ -s tci-device/config-host.mak ] || { rm -rf tci-device; die "Unicorn's configure step failed (no config-host.mak); see $ROOT/deps/tci.log"; }
+    cmake --build tci-device -j"$JOBS" >>tci.log 2>&1 || die "Unicorn did not build; see $ROOT/deps/tci.log"
   fi
   if mp_private && [ ! -x hksc/src/hksc ]; then
     if [ ! -d hksc ]; then
