@@ -58,7 +58,8 @@ executables alone or are not ours to publish:
 - **Zombies main menu freeze (rare).** In testing of the full app, the Zombies main menu occasionally stopped drawing and needed the
   app to be closed and opened again (2 of 21 starts in a setup with owned Zombies DLC and a 30 frames-a-second menu, none in 73 starts of the default setup). The cause is a race in
   the game's own start-up that is older than this release. This kit has not been tested for it.
-- **Direct joins behind a router that cannot loop traffic back to its own network** ("hairpin" routers) were not tested.
+- **Direct joins behind a router that cannot loop traffic back to its own network** ("hairpin" routers) were not tested. This applies to the full app's UNC joins, which are not part of this kit.
+- **Campaign** has not been played with the 0.8.21 runtime; its runtime code compiles, and only Multiplayer and Zombies were built in full for this release's checks.
 - Everything in the README's [Limits](README.md#limits) still applies.
 
 ### Credits

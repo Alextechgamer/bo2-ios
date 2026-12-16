@@ -74,7 +74,7 @@ final class BO2GameDownload: NSObject {
         let fetcher = SteamLibraryFetcher(session: session)
         let downloader = DepotDownloader(session: session)
         // DLC the account owns is installed with the game; the runtime then authorises a pack by ownership.
-        status("Checking owned games and DLC with Steam…")
+        status("Checking owned games and DLC with Steamâ€¦")
         let owned = (try? await fetcher.fetchOwnedAppIDs()) ?? []
         var done = 0
         var refused: Error?
