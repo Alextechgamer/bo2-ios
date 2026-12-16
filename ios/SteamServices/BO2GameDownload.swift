@@ -40,7 +40,7 @@ final class BO2GameDownload: NSObject {
             let message: String
             do {
                 try await run { status($0, false) }
-                message = "Game files installed. Choose a mode to play."
+                message = "Game files and owned DLC installed. Choose a mode to play."
             } catch is CancellationError {
                 message = "Download paused. Tap Game Files to continue."
             } catch {
@@ -73,15 +73,19 @@ final class BO2GameDownload: NSObject {
         try await session.ensureConnected()
         let fetcher = SteamLibraryFetcher(session: session)
         let downloader = DepotDownloader(session: session)
+        // DLC the account owns is installed with the game; the runtime then authorises a pack by ownership.
+        status("Checking owned games and DLC with Steam…")
+        let owned = (try? await fetcher.fetchOwnedAppIDs()) ?? []
         var done = 0
         var refused: Error?
         for (index, app) in apps.enumerated() {
             try Task.checkCancellation()
             let label = "\(app.name) (\(index + 1) of \(apps.count))"
             status("Reading \(label) from Steamâ€¦")
-            guard let info = try await fetcher.fetchInstallInfo(appID: app.id) else { continue }
+            guard let info = try await fetcher.fetchInstallInfo(appID: app.id, ownedDLC: owned) else { continue }
             do {
                 try await downloader.install(info, into: target, journals: journals,
+                    ownedDLC: owned,
                     ownedDepots: { try? await fetcher.ownedDepotIDs() },
                     progress: { progress in
                         switch progress.phase {

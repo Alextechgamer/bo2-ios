@@ -154,14 +154,14 @@ struct SteamAppInfo {
 
     /// The depots a Windows install takes: matching OS, architecture-neutral
     /// or matching osarch, common or requested-language content, no
-    /// low-violence alternates, no DLC or shared redistributables, and only
+    /// low-violence alternates, only explicitly owned DLC, no shared redistributables, and only
     /// depots that publish a public manifest. A 64-bit selection falls back
     /// to 32-bit depots when the app only publishes those.
     func installDepots(os: String = "windows", arch: String = "64",
-                       language: String = "english") -> [DepotInfo] {
+                       language: String = "english", ownedDLC: Set<UInt32> = []) -> [DepotInfo] {
         func select(_ arch: String) -> [DepotInfo] {
             depots.filter { d in
-                d.supports(os: os) && d.dlcAppID == nil && !d.isSharedInstall &&
+                d.supports(os: os) && (d.dlcAppID.map { ownedDLC.contains($0) } ?? true) && !d.isSharedInstall &&
                 d.publicManifestID != nil && !d.lowViolence &&
                 (d.osarch.isEmpty || d.osarch == arch) &&
                 (d.language.isEmpty || d.language.caseInsensitiveCompare(language) == .orderedSame)
@@ -178,20 +178,20 @@ struct SteamAppInfo {
     /// Every depot with why it was or was not selected, for the install log
     /// ("sel", or the first failing rule). IDs and flags only.
     func depotSelectionSummary(os: String = "windows", arch: String = "64",
-                               language: String = "english", limit: Int = 24) -> String {
-        let chosen = Set(installDepots(os: os, arch: arch, language: language).map(\.depotID))
+                               language: String = "english", limit: Int = 24, ownedDLC: Set<UInt32> = []) -> String {
+        let chosen = Set(installDepots(os: os, arch: arch, language: language, ownedDLC: ownedDLC).map(\.depotID))
         return depots.sorted { $0.depotID < $1.depotID }.prefix(limit).map { d in
-            let why = selectionRule(d, chosen: chosen, os: os, language: language)
+            let why = selectionRule(d, chosen: chosen, os: os, language: language, ownedDLC: ownedDLC)
             let from = d.fromApp.map { "<\($0)" } ?? ""
             return "\(d.depotID)[\(d.osarch.isEmpty ? "-" : d.osarch)]\(why)\(from)"
         }.joined(separator: ",")
     }
 
     /// "sel" or the first rule that left the depot out.
-    private func selectionRule(_ d: DepotInfo, chosen: Set<UInt32>, os: String, language: String) -> String {
+    private func selectionRule(_ d: DepotInfo, chosen: Set<UInt32>, os: String, language: String, ownedDLC: Set<UInt32>) -> String {
         if chosen.contains(d.depotID) { return "sel" }
         if !d.supports(os: os) { return "os" }
-        if d.dlcAppID != nil { return "dlc" }
+        if let id = d.dlcAppID, !ownedDLC.contains(id) { return "unowned-dlc" }
         if d.isSharedInstall { return "shared" }
         if d.publicManifestID == nil { return "nomanifest" }
         if d.lowViolence { return "lowviolence" }
@@ -418,3 +418,4 @@ struct SteamLaunchOption: Codable, Hashable, Sendable {
         return options
     }
 }
+
