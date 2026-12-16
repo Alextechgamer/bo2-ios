@@ -34,9 +34,11 @@
 #   PRIVATE_SERVER  1 (default) links the LAN-mode server transport into Zombies, and into Multiplayer
 #                when PLUTO_LUA_ZIP is set; 0 leaves it out
 #   SERVER_IP    private IPv4 address to preset in the Join menu and the USB fallback
+#   NO_INTERP_LIFT   1 leaves the blocks the game runs through the interpreter untranslated (the pre-0.8.21 behaviour)   (link)
+#   NO_NATIVE_REVERB 1 keeps the translated Sound Mix reverb instead of the native one                                    (link)
 #   PLUTO_LUA_ZIP  your own capture of the nine r5369 Multiplayer interface scripts
 set -eu -o pipefail
-[ $# -ge 1 ] || { sed -n '2,38p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,40p' "$0"; exit 2; }
 mkdir -p "$1"; ROOT=$(cd "$1" && pwd); shift
 case $ROOT in *[[:space:]:]*)
   echo "setup: the build folder '$ROOT' has a space or a colon in its path. The Unicorn build cannot work there" >&2
@@ -53,6 +55,7 @@ UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
 VPX=v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
+LINK_REV=0.8.21
 ONLINE=${ONLINE:-1}
 PRIVATE_SERVER=${PRIVATE_SERVER:-1}
 # The link stage changes folder, so the scripts' path is made absolute here.
@@ -112,6 +115,11 @@ stage_source() {
   if [ ! -f "$ROOT/conversion/.ios-frame-prep" ]; then
     git -C "$ROOT/conversion" apply -p1 "$HERE/frame-prep.patch"
     touch "$ROOT/conversion/.ios-frame-prep"
+  fi
+  # The 0.8.21 runtime changes come last, on top of the patches above (font fix, PulseEvent, rumble, frame cap, ...).
+  if [ ! -f "$ROOT/conversion/.ios-release-0.8.21" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.21.patch"
+    touch "$ROOT/conversion/.ios-release-0.8.21"
   fi
   say "source ready"
 }
@@ -189,6 +197,10 @@ stage_link() {
       fi
     fi
     # A framework is kept only if it was linked with the same transports.
+    [ -z "${NO_INTERP_LIFT:-}" ] || options="$options --no-interp-lift"
+    [ -z "${NO_NATIVE_REVERB:-}" ] || options="$options --no-native-reverb"
+    # (LINK_REV changes whenever the link itself changes, so a folder from an older release relinks.)
+    options="$options --rev $LINK_REV"
     if [ -f "device/$mode/$mode.framework/Info.plist" ] && [ "$(cat "device/$mode/link-options" 2>/dev/null)" = "$options" ]; then continue; fi
     say "linking $mode${options:+ ($options)}"
     rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options"
