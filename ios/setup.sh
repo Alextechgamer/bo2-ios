@@ -166,8 +166,10 @@ stage_convert() {
   todo=""; for mode in $MODES; do converted "$mode" || todo="$todo $mode"; done
   if [ -n "$todo" ]; then
     say "converting$todo; progress is in $ROOT/conversion/boot_cache/<mode>/ios-lift.log"
+    # bo2-mac's own clang finds no system headers on some Macs unless it is told where the macOS SDK is
+    # ("unknown type name 'ldiv_t'" while compiling the interpose stubs).
     # shellcheck disable=SC2086
-    python3 -u "$HERE/convert_modes.py" "$ROOT/conversion" "$ROOT/tc" "$INPUTS" --modes $todo --built $MODES --lift-only --jobs 2
+    SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}" python3 -u "$HERE/convert_modes.py" "$ROOT/conversion" "$ROOT/tc" "$INPUTS" --modes $todo --built $MODES --lift-only --jobs 2
   fi
   say "convert ready"
 }
