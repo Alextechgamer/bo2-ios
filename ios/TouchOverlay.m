@@ -1,4 +1,7 @@
 #import "TouchOverlay.h"
+#import "BO2FrameCap.h"
+#import "BO2TouchSprint.h"
+#import <CoreMotion/CoreMotion.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <math.h>
@@ -35,7 +38,7 @@ static const struct BO2Pad { const char *title; unsigned mask; CGFloat dx, dy, s
     {"L3", 0x40, 0, 0, 40, "L3", kLeftBottom, 24, 24, 20},          {"ESC", 0, 0, 0, 40, "Esc", kCentreTop, -120, 20, 19},
 };
 enum {
-    kFire = 0, kAim = 1, kProne = 4,
+    kFire = 0, kAim = 1, kProne = 4, kReload = 5,
     kRightCluster = 11,  // pads below this index also steer the view while they sit on the right
     kHip = 11, kPause = 12, kScore = 13, kUp = 14, kGamepadOnly = 18, kEscape = 19,
     kPadCount = sizeof(kPads) / sizeof(kPads[0]),
@@ -49,9 +52,8 @@ static const CFTimeInterval kAimLead = 0.18, kTapShot = 0.10;
 static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey = @"BO2TouchLayoutPad";
 
 // Two states. "Menu" lets every touch through to the game as a mouse pointer, so
-// menus are tapped directly. "Play" shows the controls: the left side is a move
-// stick that appears under the thumb, the right side turns the view, and a drag
-// that starts on a right-hand pad keeps turning while the pad is held.
+// menus are tapped directly. Play uses a fixed movement stick and either a fixed
+// look stick or swipe steering. In swipe mode a right-hand action pad can also steer.
 // Multiplayer and Zombies switch to Play when the match starts and back when it ends.
 // MENU opens the game's own pause menu and hands the screen back to the pointer so
 // the menu can be tapped; the Controls button brings the pads back.
@@ -60,6 +62,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     void (*_cursorRead)(double *, double *);
     void (*_cursorSet)(double, double);
     void (*_event)(uint32_t, uint32_t, uint32_t);
+    void (*_frameCap)(int);   // bo2_set_frame_cap in the runtime (absent in older frameworks such as Campaign)
+    void (*_perfSet)(int);    // bo2_perf_mode_set / _take: the Performance Mode row of the game's Graphics menu (Multiplayer, Zombies)
+    int (*_perfTake)(void);
+    int _perfKnown;           // the value both sides agree on (-1 until the runtime has been told)
     uint8_t **_arena;
     uint32_t _stateAddress, _mapAddress, _clientState;
     char _map[32];
@@ -67,23 +73,32 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     BOOL _inMatch;
     NSMutableArray<UILabel *> *_pads;
     NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *_layout;   // title -> x, y (fractions of the safe area), size
-    UIView *_stickBase, *_stickKnob, *_panel, *_editBar;
-    UIButton *_modeButton, *_gear;
+    UIView *_stickBase, *_stickKnob, *_lookBase, *_lookKnob, *_panel, *_editBar;
+    UIButton *_modeButton, *_gear, *_autoSprintButton, *_deviceRumbleButton;
     UISegmentedControl *_lookMode, *_aimMode, *_fireMode, *_menuMode, *_style;
-    CFTimeInterval _downAt[kPadCount], _releaseAt[kPadCount], _fireLead, _menuAt, _lookAt;
+    UISegmentedControl *_gyroSpeed;
+    UISegmentedControl *_fpsChoice;
+    UILabel *_fpsStatus;
+    void (*_fpsCommand)(const char *);
+    BOOL _requestedHighRate;
+    double _resumeSprint;
+    CMMotionManager *_motion;
+    NSTimeInterval _gyroTime;
+    CFTimeInterval _downAt[kPadCount], _releaseAt[kPadCount], _fireLead, _menuAt;
     BOOL _gamepad;
     UISlider *_speed, *_size;
     NSMapTable<UITouch *, NSNumber *> *_roles;
     CADisplayLink *_link;
+    int _rateCap;
     CFTimeInterval _sampleStart;
     NSUInteger _sampleTicks;
     UIImpactFeedbackGenerator *_haptic;
-    CGPoint _moveOrigin, _move, _look, _lookDelta, _lookSmooth, _grab;
+    CGPoint _move, _look, _grab;
     CGFloat _stickRadius, _sensitivity;
     NSInteger _selected;
     unsigned _held, _sentButtons;
     float _sentAxes[4];
-    BOOL _sentAim, _sentFire, _play, _moving, _sprint, _stickLook, _aimToggle, _aimLatched, _editing, _hipFire, _escMenu;
+    BOOL _sentAim, _sentFire, _play, _moving, _looking, _sprint, _stickLook, _aimToggle, _aimLatched, _editing, _hipFire, _escMenu, _autoSprint;
 }
 - (instancetype)initWithFrame:(CGRect)frame handle:(void *)handle mode:(NSString *)mode {
     if (!(self = [super initWithFrame:frame])) return nil;
@@ -91,6 +106,11 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _cursorRead = dlsym(handle, "ios_cursor_read");
     _cursorSet = dlsym(handle, "ios_cursor_set");
     _event = dlsym(handle, "ios_game_event");
+    _frameCap = dlsym(handle, "bo2_set_frame_cap");
+    _fpsCommand = dlsym(handle, "bo2_cmd_queue");
+    _perfSet = dlsym(handle, "bo2_perf_mode_set");
+    _perfTake = dlsym(handle, "bo2_perf_mode_take");
+    _perfKnown = -1;
     _arena = dlsym(handle, "bo2_g_base");
     if (!_pad || !_cursorRead || !_cursorSet) return nil;
     // Guest memory the automatic switch reads. The client connection state is 10
@@ -104,11 +124,14 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _roles = [NSMapTable strongToStrongObjectsMapTable];
     _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
     NSUserDefaults *saved = NSUserDefaults.standardUserDefaults;
+    _motion = [CMMotionManager new];
+    _motion.gyroUpdateInterval = 1.0 / 60.0;
     double speed = [saved doubleForKey:@"BO2LookSensitivity"];
     _sensitivity = speed >= 0.2 && speed <= 5 ? speed : 1;
     _stickLook = [saved boolForKey:@"BO2StickLook"];
     _aimToggle = [saved boolForKey:@"BO2AimToggle"];
     _hipFire = [saved boolForKey:@"BO2HipFire"];
+    _autoSprint = ![saved objectForKey:@"BO2AutoSprint"] || [saved boolForKey:@"BO2AutoSprint"];
     _escMenu = _event && [saved boolForKey:@"BO2EscMenu"];
     _gamepad = ![saved boolForKey:@"BO2ShooterPads"];
     _layout = [([saved dictionaryForKey:[self layoutKey]] ?: @{}) mutableCopy];
@@ -128,6 +151,8 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     }
     _stickBase = [self ring:0.3];
     _stickKnob = [self ring:0.6];
+    _lookBase = [self ring:0.3];
+    _lookKnob = [self ring:0.6];
     _modeButton = [self button:nil action:@selector(toggleMode)];
     _gear = [self button:nil action:@selector(togglePanel)];
     [_gear setImage:[UIImage systemImageNamed:@"gearshape.fill"] forState:UIControlStateNormal];
@@ -166,6 +191,14 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     label.font = [UIFont systemFontOfSize:12];
     return label;
 }
+// The app version from the bundle (CFBundleShortVersionString), small, last row of the settings.
+- (UILabel *)versionCaption {
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    UILabel *label = [self caption:version.length ? [@"BO2 iOS " stringByAppendingString:version] : @""];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.accessibilityIdentifier = @"settings-version";
+    return label;
+}
 - (UIView *)card:(NSArray<UIView *> *)rows axis:(UILayoutConstraintAxis)axis {
     UIView *card = [UIView new];
     card.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
@@ -173,7 +206,7 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     card.hidden = YES;
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     stack.axis = axis;
-    stack.spacing = axis == UILayoutConstraintAxisVertical ? 6 : 10;
+    stack.spacing = axis == UILayoutConstraintAxisVertical ? 4 : 10;
     stack.alignment = axis == UILayoutConstraintAxisVertical ? UIStackViewAlignmentFill : UIStackViewAlignmentCenter;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:stack];
@@ -196,6 +229,9 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _speed.minimumValue = 0.2;
     _speed.maximumValue = 3;
     _speed.value = (float)_sensitivity;
+    _gyroSpeed = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Low", @"Mid", @"High"]];
+    _gyroSpeed.enabled = _motion.gyroAvailable;
+    _gyroSpeed.selectedSegmentIndex = MAX(0, MIN(3, [NSUserDefaults.standardUserDefaults integerForKey:@"BO2GyroSpeed"]));
     // FIRE either raises the sights and then shoots, or only shoots. The HIP pad always only shoots.
     _fireMode = [[UISegmentedControl alloc] initWithItems:@[@"Aim + fire", @"Hip fire"]];
     _fireMode.selectedSegmentIndex = _hipFire ? 1 : 0;
@@ -205,19 +241,70 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _menuMode.enabled = _event != NULL;
     _style = [[UISegmentedControl alloc] initWithItems:@[@"Gamepad", @"Shooter"]];
     _style.selectedSegmentIndex = _gamepad ? 0 : 1;
-    for (UIControl *control in @[_lookMode, _aimMode, _fireMode, _menuMode, _style, _speed])
+    for (UIControl *control in @[_lookMode, _aimMode, _fireMode, _menuMode, _style, _speed, _gyroSpeed])
         [control addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    // Two switches in one row. AUTO SPRINT holds sprint while the move stick is pushed nearly all the way forward
+    // (BO2AutoSprint). PHONE RUMBLE buzzes the phone for the game's rumble while no controller is
+    // connected (BO2DeviceRumble, default off; the runtime reads it, a connected controller rumbles by itself).
+    _autoSprintButton = [self toggleButton:@"Auto sprint" on:_autoSprint];
+    _deviceRumbleButton = [self toggleButton:@"Phone rumble" on:[NSUserDefaults.standardUserDefaults boolForKey:@"BO2DeviceRumble"]];
+    UIStackView *extras = [[UIStackView alloc] initWithArrangedSubviews:@[_autoSprintButton, _deviceRumbleButton]];
+    extras.distribution = UIStackViewDistributionFillEqually;
+    extras.spacing = 6;
     UIButton *edit = [self button:@"Edit layout" action:@selector(beginEditing)];
     UIButton *reset = [self button:@"Reset layout" action:@selector(resetLayout)];
     edit.backgroundColor = reset.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[edit, reset]];
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.spacing = 8;
-    [buttons.heightAnchor constraintEqualToConstant:32].active = YES;
-    _panel = [self card:@[[self row:@"Layout" control:_style],
+    [buttons.heightAnchor constraintEqualToConstant:30].active = YES;
+    _fpsChoice = [[UISegmentedControl alloc] initWithItems:@[@"30",@"40",@"60",@"120"]];
+    _fpsChoice.accessibilityLabel = @"Frame rate target";
+    NSInteger savedFPS = [NSUserDefaults.standardUserDefaults integerForKey:@"BO2TargetFPS"];
+    _fpsChoice.selectedSegmentIndex = savedFPS==30 ? 0 : savedFPS==40 ? 1 : savedFPS==120 ? 3 : 2;
+    [_fpsChoice addTarget:self action:@selector(changeFPS) forControlEvents:UIControlEventValueChanged];
+    _fpsStatus = [self caption:@""];
+    [_fpsStatus.heightAnchor constraintEqualToConstant:18].active = YES;
+    _fpsStatus.adjustsFontSizeToFitWidth = YES;
+    NSMutableArray *rows = [NSMutableArray arrayWithObjects:[self row:@"FPS target" control:_fpsChoice], _fpsStatus, nil];
+    [rows addObjectsFromArray:@[
+                          [self row:@"Layout" control:_style],
                           [self row:@"Look" control:_lookMode], [self row:@"Look speed" control:_speed],
+                          [self row:@"Gyro aim" control:_gyroSpeed],
                           [self row:@"FIRE pad" control:_fireMode], [self row:@"ADS pad" control:_aimMode],
-                          [self row:@"MENU pad" control:_menuMode], buttons] axis:UILayoutConstraintAxisVertical];
+                          [self row:@"MENU pad" control:_menuMode], [self row:@"Extras" control:extras], buttons, [self versionCaption]]];
+    UIView *content = [self card:rows axis:UILayoutConstraintAxisVertical];
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.hidden = YES;
+    scroll.layer.cornerRadius = 14;
+    scroll.delaysContentTouches = NO;
+    content.hidden = NO;
+    content.frame = CGRectMake(0,0,300,396);
+    scroll.contentSize = content.frame.size;
+    [scroll addSubview:content];
+    [self addSubview:scroll];
+    _panel = scroll;
+}
+- (void)changeFPS {
+    NSInteger fps = [[_fpsChoice titleForSegmentAtIndex:_fpsChoice.selectedSegmentIndex] integerValue];
+    [NSUserDefaults.standardUserDefaults setInteger:fps forKey:@"BO2TargetFPS"];
+    [self updateDisplayRate];
+}
+- (UIButton *)toggleButton:(NSString *)title on:(BOOL)on {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.layer.cornerRadius = 8;
+    button.selected = on;
+    button.backgroundColor = on ? [UIColor colorWithRed:0.2 green:0.55 blue:0.3 alpha:1] : [UIColor colorWithWhite:1 alpha:0.14];
+    [button addTarget:self action:@selector(extraToggled:) forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+- (void)extraToggled:(UIButton *)button {
+    button.selected = !button.selected;
+    button.backgroundColor = button.selected ? [UIColor colorWithRed:0.2 green:0.55 blue:0.3 alpha:1] : [UIColor colorWithWhite:1 alpha:0.14];
+    [self settingsChanged];
 }
 - (UIView *)row:(NSString *)title control:(UIView *)control {
     UILabel *caption = [self caption:title];
@@ -225,7 +312,7 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[caption, control]];
     row.spacing = 8;
     row.alignment = UIStackViewAlignmentCenter;
-    [row.heightAnchor constraintEqualToConstant:32].active = YES;
+    [row.heightAnchor constraintEqualToConstant:30].active = YES;
     return row;
 }
 // Shown while editing: drag a pad to move it, use the slider to resize the selected one.
@@ -242,7 +329,9 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _editBar = [self card:@[[self caption:@"Drag to move · Size"], _size, done] axis:UILayoutConstraintAxisHorizontal];
 }
 - (void)settingsChanged {
+    if (_stickLook != (_lookMode.selectedSegmentIndex == 1)) [self resetInput];
     _stickLook = _lookMode.selectedSegmentIndex == 1;
+    [self setNeedsLayout];
     _aimToggle = _aimMode.selectedSegmentIndex == 1;
     _hipFire = _fireMode.selectedSegmentIndex == 1;
     _escMenu = _event && _menuMode.selectedSegmentIndex == 1;
@@ -261,7 +350,11 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     [saved setBool:_aimToggle forKey:@"BO2AimToggle"];
     [saved setBool:_hipFire forKey:@"BO2HipFire"];
     [saved setBool:_escMenu forKey:@"BO2EscMenu"];
+    _autoSprint = _autoSprintButton.selected;
+    [saved setBool:_autoSprint forKey:@"BO2AutoSprint"];
+    [saved setBool:_deviceRumbleButton.selected forKey:@"BO2DeviceRumble"];
     [saved setDouble:_sensitivity forKey:@"BO2LookSensitivity"];
+    [saved setInteger:_gyroSpeed.selectedSegmentIndex forKey:@"BO2GyroSpeed"];
     [self resetInput];
 }
 - (void)togglePanel {
@@ -269,15 +362,56 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _panel.hidden = !_panel.hidden;
     if (!_panel.hidden) [self resetInput];
 }
+// The frame cap: selected target when cool, 40 at fair, 30 at serious or critical heat or in
+// Low Power Mode, 40 in Performance Mode (BO2FrameCap.h). It goes to the display link (when the screen shows frames) and,
+// below the screen's maximum, to the runtime's Present limiter, which stops the engine producing frames above it.
+// This runs every 2 s, so the limiter follows thermal changes mid-match; 0 means no limiter.
+// BO2_FPS_TEST_THERMAL (0-3) and BO2_FPS_TEST_LOWPOWER (0/1) replace the real readings for testing on a cool device.
+- (void)updateDisplayRate {
+    NSProcessInfo *device = NSProcessInfo.processInfo;
+    NSInteger thermal = device.thermalState;
+    BOOL lowPower = device.lowPowerModeEnabled;
+    const char *forcedThermal = getenv("BO2_FPS_TEST_THERMAL"), *forcedPower = getenv("BO2_FPS_TEST_LOWPOWER");
+    if (forcedThermal) thermal = atoi(forcedThermal);
+    if (forcedPower) lowPower = atoi(forcedPower) != 0;
+    BOOL performance = [NSUserDefaults.standardUserDefaults boolForKey:@"BO2PerformanceMode"];
+    // The game's Graphics menu row shows the saved default: tell the runtime when the default is not what it knows.
+    if (_perfSet && _perfKnown != (int)performance) { _perfKnown = (int)performance; _perfSet(_perfKnown); }
+    const char *reason = "screen";
+    const int maximum = (int)self.window.screen.maximumFramesPerSecond;
+    const int target = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"BO2TargetFPS"];
+    // Menus gain nothing above 60.
+    // Menus, lobby and loading use the player's selected cap (60 by default): a 30 fps menu cap felt too laggy (0.8.21).
+    const int wanted = (!_inMatch && target>60) ? 60 : target;
+    const int cap = BO2TargetFrameCap(maximum, thermal, lowPower, performance, wanted, &reason);
+    [_fpsChoice setEnabled:maximum >= 120 forSegmentAtIndex:3];
+    NSString *limit = lowPower ? @"Low Power Mode" : thermal>=2 ? @"High heat" :
+        thermal==1 ? @"Warm" : performance ? @"Performance Mode" : @"Cool";
+    _fpsStatus.text = [NSString stringWithFormat:@"%@  ·  %d fps limit  ·  Auto cooling",limit,cap];
+    // Keep the menu at its normal rate. Only request a higher engine ceiling
+    // once controls are active, and restore the normal ceiling on a downshift.
+    BOOL high = cap>60 && _inMatch;
+    if (_fpsCommand && high!=_requestedHighRate) {
+        _fpsCommand(high ? "set com_maxfps 120" : "set com_maxfps 60");
+        _requestedHighRate=high;
+    }
+    if (_frameCap) _frameCap(cap < (int)self.window.screen.maximumFramesPerSecond ? cap : 0);
+    CAFrameRateRange current = _link.preferredFrameRateRange;
+    if (current.maximum != cap || current.minimum != cap || current.preferred != cap)
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(cap, cap, cap);
+    if (cap != _rateCap) {
+        fprintf(stderr, "[fps-link] cap=%d (was %d) reason=%s thermal=%ld lowPower=%d performance=%d\n",
+                cap, _rateCap, reason, (long)thermal, lowPower, performance);
+        _rateCap = cap;
+    }
+}
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     [_link invalidate];
     _link = nil;
-    if (!self.window) { [self resetInput]; return; }
+    if (!self.window) { [_motion stopGyroUpdates]; _gyroTime = 0; [self resetInput]; return; }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-    // A link that asks for 60 keeps a 120 Hz screen at 60 for the game as well, so ask for the screen's best.
-    float hz = MAX(1, self.window.screen.maximumFramesPerSecond);
-    _link.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+    [self updateDisplayRate];
     _sampleStart = 0;
     _sampleTicks = 0;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -360,11 +494,11 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
         CGFloat mid = CGRectGetMidX(self.bounds), y = CGRectGetMinY([self padArea]) + 3;
         _gear.frame = CGRectMake(mid - 18, y, 36, 34);
         _modeButton.frame = CGRectMake(mid + 100, y, 72, 34);
-        _panel.frame = CGRectMake(mid - 150, y + 40, 300, 282);
+        _panel.frame = CGRectMake(mid - 150, y + 40, 300, MIN(396, CGRectGetMaxY(safe) - y - 40));
     } else {
         _modeButton.frame = CGRectMake(left, top, 72, 34);
         _gear.frame = CGRectMake(left + 80, top, 40, 34);
-        _panel.frame = CGRectMake(left, top + 42, 300, 282);
+        _panel.frame = CGRectMake(left, top + 42, 300, MIN(396, safe.size.height - 46));
     }
     _editBar.frame = CGRectMake(CGRectGetMidX(safe) - 190, top, 380, 46);
     _stickRadius = 60 * [self scale];
@@ -372,14 +506,24 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _stickBase.layer.cornerRadius = _stickRadius;
     _stickKnob.bounds = CGRectMake(0, 0, _stickRadius * 0.9, _stickRadius * 0.9);
     _stickKnob.layer.cornerRadius = _stickRadius * 0.45;
+    _lookBase.bounds = _stickBase.bounds;
+    _lookKnob.bounds = _stickKnob.bounds;
+    _lookBase.layer.cornerRadius = _stickBase.layer.cornerRadius;
+    _lookKnob.layer.cornerRadius = _stickKnob.layer.cornerRadius;
     [self restStick];
 }
 // While no thumb is on it, the move stick waits faintly where the left thumb rests.
 - (void)restStick {
-    if (_moving) return;
-    _stickBase.center = _stickKnob.center = [self stickHome];
-    _stickBase.alpha = _stickKnob.alpha = 0.45;
+    _stickBase.center = [self stickHome];
+    CGRect area = [self safe];
+    _lookBase.center = CGPointMake(CGRectGetMinX(area) + area.size.width * 0.62,
+                                  CGRectGetMaxY(area) - 100 * [self scale]);
+    if (!_moving) _stickKnob.center = _stickBase.center;
+    if (!_looking) _lookKnob.center = _lookBase.center;
+    _stickBase.alpha = _stickKnob.alpha = _moving ? 1 : 0.45;
+    _lookBase.alpha = _lookKnob.alpha = _looking ? 1 : 0.45;
     _stickBase.hidden = _stickKnob.hidden = !_play || _editing;
+    _lookBase.hidden = _lookKnob.hidden = !_play || _editing || !_stickLook;
 }
 - (void)stylePads {
     for (NSUInteger i = 0; i < kPadCount; i++) {
@@ -464,6 +608,7 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     unsigned buttons = _sprint ? kSprint : 0;
     for (unsigned i = 0; i < kPadCount; i++)
         if ([self pressed:i at:now] && !(i == kPause && _escMenu)) buttons |= kPads[i].mask;
+    buttons = BO2ReloadButtons(buttons, [self pressed:kReload at:now], now, &_resumeSprint);
     BOOL firing = [self pressed:kFire at:now];
     BOOL aim = (_aimToggle ? _aimLatched : [self pressed:kAim at:now]) || (firing && !_hipFire);
     BOOL fire = (firing && now >= _downAt[kFire] + _fireLead) || [self pressed:kHip at:now];
@@ -474,11 +619,25 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     memcpy(_sentAxes, axes, sizeof(axes));
     _pad(buttons, aim, fire, axes[0], axes[1], axes[2], axes[3]);
 }
-- (void)showStickAt:(CGPoint)knob {
-    _stickBase.center = _moveOrigin;
-    _stickKnob.center = knob;
-    _stickBase.alpha = _stickKnob.alpha = 1;
-    _stickBase.hidden = _stickKnob.hidden = NO;
+- (void)updateStickAt:(CGPoint)point movement:(BOOL)movement {
+    UIView *base = movement ? _stickBase : _lookBase;
+    UIView *knob = movement ? _stickKnob : _lookKnob;
+    CGPoint home = base.center;
+    CGFloat dx = point.x - home.x, dy = point.y - home.y;
+    CGFloat length = hypot(dx, dy), radius = MAX(1, _stickRadius);
+    CGFloat scale = radius / MAX(radius, length);
+    knob.center = CGPointMake(home.x + dx * scale, home.y + dy * scale);
+    base.alpha = knob.alpha = 1;
+    CGFloat tilt = MIN(1, length / radius);
+    CGFloat amount = MAX(0, (tilt - 0.12) / 0.88);
+    if (!movement) amount = MIN(1, amount * _sensitivity);
+    CGPoint axes = length > 0 ? CGPointMake(dx / length * amount, -dy / length * amount) : CGPointZero;
+    if (movement) {
+        _move = axes;
+        _sprint = BO2StickSprint(_autoSprint, _sprint, tilt, axes.y);
+    } else {
+        _look = axes;
+    }
 }
 // The closest pad whose enlarged outline contains the point.
 - (NSInteger)padAt:(CGPoint)p {
@@ -523,15 +682,19 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
             if (role == kAim && _aimToggle) _aimLatched = !_aimLatched;
             [_haptic impactOccurred];
         } else if (p.x < CGRectGetWidth(self.bounds) * 0.45) {
-            if (_moving) continue;   // one move stick; extra fingers on the left do nothing
+            CGPoint home = _stickBase.center;
+            if (_moving || hypot(p.x-home.x, p.y-home.y) > _stickRadius + 12) continue;
             role = kRoleMove;
             _moving = YES;
-            // On the resting stick the stick stays put; anywhere else it starts under the thumb.
-            CGPoint home = [self stickHome];
-            _moveOrigin = hypot(p.x - home.x, p.y - home.y) <= 85 ? home : p;
-            [self showStickAt:p];
+            [self updateStickAt:p movement:YES];
         } else {
             role = kRoleLook;
+            if (_stickLook) {
+                CGPoint home = _lookBase.center;
+                if (_looking || hypot(p.x-home.x, p.y-home.y) > _stickRadius + 12) continue;
+                _looking = YES;
+                [self updateStickAt:p movement:NO];
+            }
         }
         [_roles setObject:@(role) forKey:touch];
     }
@@ -550,38 +713,18 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
                                                   MAX(20, MIN(CGRectGetMaxY(bounds) - 20, p.y - _grab.y)));
             [self storePad:_selected];
         } else if (role == kRoleMove) {
-            CGFloat dx = p.x - _moveOrigin.x, dy = p.y - _moveOrigin.y, length = hypot(dx, dy);
-            if (length > _stickRadius && _gamepad) {
-                // The gamepad's stick stays where it is and the knob stops at its rim.
-                p = CGPointMake(_moveOrigin.x + dx / length * _stickRadius, _moveOrigin.y + dy / length * _stickRadius);
-                dx = p.x - _moveOrigin.x; dy = p.y - _moveOrigin.y;
-            } else if (length > _stickRadius) {
-                // Drag the base along so the thumb never runs off the stick.
-                _moveOrigin.x = p.x - dx / length * _stickRadius;
-                _moveOrigin.y = p.y - dy / length * _stickRadius;
-                dx = p.x - _moveOrigin.x; dy = p.y - _moveOrigin.y;
-            }
-            // A small dead zone keeps a resting thumb from creeping.
-            CGFloat tilt = hypot(dx, dy) / _stickRadius;
-            CGFloat gain = tilt < 0.12 ? 0 : (tilt - 0.12) / 0.88 / tilt;
-            _move = CGPointMake(dx / _stickRadius * gain, -dy / _stickRadius * gain);
-            _sprint = tilt > 0.94 && _move.y > 0.75;
-            [self showStickAt:p];
-        } else if (role == kRoleLook || (role < kRightCluster && _pads[role].center.x > CGRectGetWidth(self.bounds) * 0.45)) {
+            [self updateStickAt:p movement:YES];
+        } else if (role == kRoleLook && _stickLook) {
+            [self updateStickAt:p movement:NO];
+        } else if (!_stickLook && (role == kRoleLook || (role >= 0 && role < kRightCluster && _pads[role].center.x > CGRectGetWidth(self.bounds) * 0.45))) {
             CGPoint before = [touch previousLocationInView:self];
             CGFloat dx = p.x - before.x, dy = p.y - before.y;
-            if (_stickLook) {
-                _lookDelta.x += dx;
-                _lookDelta.y += dy;
-                _lookAt = CACurrentMediaTime();
-            } else {
-                // Swipe look: the game reads pointer travel exactly as it reads a mouse.
-                // Faster swipes turn a little further, as mouse acceleration does.
-                CGFloat boost = 1 + MIN(1.0, hypot(dx, dy) / 40);
-                double x, y;
-                _cursorRead(&x, &y);
-                _cursorSet(x + dx * 3.2 * _sensitivity * boost, y + dy * 3.2 * _sensitivity * boost);
-            }
+            // Swipe look: the game reads pointer travel exactly as it reads a mouse.
+            // Faster swipes turn a little further, as mouse acceleration does.
+            CGFloat boost = 1 + MIN(1.0, hypot(dx, dy) / 40);
+            double x, y;
+            _cursorRead(&x, &y);
+            _cursorSet(x + dx * 3.2 * _sensitivity * boost, y + dy * 3.2 * _sensitivity * boost);
         }
     }
     if (!_editing) [self publish];
@@ -595,6 +738,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
         if (role == kRoleMove) {
             _moving = _sprint = NO;
             _move = CGPointZero;
+            [self restStick];
+        } else if (role == kRoleLook && _stickLook) {
+            _looking = NO;
+            _look = CGPointZero;
             [self restStick];
         } else if (role >= 0 && (_held & (1u << role))) {
             _held &= ~(1u << role);
@@ -610,11 +757,43 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [self touchesEnded:touches withEvent:event];
 }
+- (void)updateGyro {
+    NSInteger speed = _gyroSpeed.selectedSegmentIndex;
+    if (!_play || _editing || !_panel.hidden || speed <= 0 || !_motion.gyroAvailable ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        if (_motion.gyroActive) [_motion stopGyroUpdates];
+        _gyroTime = 0;
+        return;
+    }
+    if (!_motion.gyroActive) { [_motion startGyroUpdates]; return; }
+    CMGyroData *sample = _motion.gyroData;
+    if (!sample || sample.timestamp == _gyroTime) return;
+    NSTimeInterval delta = sample.timestamp - _gyroTime;
+    _gyroTime = sample.timestamp;
+    if (delta <= 0 || delta > 0.06) return;
+    double orientation = self.window.windowScene.interfaceOrientation == UIInterfaceOrientationLandscapeLeft ? 1 : -1;
+    double gain = orientation * delta * speed * 160;
+    double x, y;
+    _cursorRead(&x, &y);
+    _cursorSet(x + sample.rotationRate.x * gain, y - sample.rotationRate.y * gain);
+}
+// A change made in the game's Graphics menu becomes the saved default and the 40 fps cap follows at once. The lower
+// resolution is read at game start (BO2_RES_SCALE), so it applies the next time the game starts.
+- (void)takePerformanceChoice {
+    const int chosen = _perfTake ? _perfTake() : -1;
+    if (chosen < 0) return;
+    _perfKnown = chosen;
+    [NSUserDefaults.standardUserDefaults setBool:chosen != 0 forKey:@"BO2PerformanceMode"];
+    fprintf(stderr, "[perf-menu] Performance Mode %s from the Graphics menu (saved); resolution applies at the next game start\n", chosen ? "on" : "off");
+    [self updateDisplayRate];
+}
 - (void)tick:(CADisplayLink *)link {
+    [self takePerformanceChoice];
     if (!_sampleStart) _sampleStart = link.timestamp;
     else ++_sampleTicks;
     CFTimeInterval elapsed = link.timestamp - _sampleStart;
     if (elapsed >= 2) {
+        [self updateDisplayRate];
         double interval = link.targetTimestamp - link.timestamp;
         NSProcessInfo *device = NSProcessInfo.processInfo;
         fprintf(stderr, "[fps-link] max=%d callbacks=%.2f target=%.2f lowPower=%d thermal=%d\n",
@@ -625,31 +804,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     }
     // Show the controls when a match starts and give the pointer back when it ends.
     if (++_frame % 6 == 0 && _arena && *_arena) [self followGame:*_arena];
+    [self updateGyro];
     if (!_play || _editing) return;
     if (_menuAt && CACurrentMediaTime() >= _menuAt) { [self setPlay:NO]; return; }
     // Timed presses end between touches, so the pad state is refreshed every frame.
-    if (!_stickLook) { [self publish]; return; }
-    // Stick look, after CyPort's MSLookFlushStick: finger speed over the last frame becomes the right stick,
-    // full at about 650 points a second at speed 1, lightly smoothed, with a curve so slow swipes still turn
-    // and a quick ease back to centre once the finger rests or lifts.
-    CFTimeInterval dt = MAX(1 / 240.0, MIN(0.1, link.targetTimestamp - link.timestamp));
-    CGFloat full = 650 / _sensitivity, rx = _lookDelta.x / dt / full, ry = -_lookDelta.y / dt / full;
-    BOOL fingerMoving = _lookAt && CACurrentMediaTime() - _lookAt < 0.06;
-    if (fingerMoving || _lookDelta.x || _lookDelta.y) {
-        _lookSmooth = CGPointMake(_lookSmooth.x * 0.2 + rx * 0.8, _lookSmooth.y * 0.2 + ry * 0.8);
-    } else {
-        _lookSmooth = CGPointMake(_lookSmooth.x * 0.35, _lookSmooth.y * 0.35);
-        if (fabs(_lookSmooth.x) < 0.03 && fabs(_lookSmooth.y) < 0.03) _lookSmooth = CGPointZero;
-    }
-    _lookDelta = CGPointZero;
-    CGFloat length = hypot(_lookSmooth.x, _lookSmooth.y);
-    if (length < 0.001) {
-        _look = CGPointZero;
-    } else {
-        // The curve starts above the game's own stick dead zone.
-        CGFloat out = 0.2 + 0.8 * pow(MIN(1.0, length), 0.6);
-        _look = CGPointMake(_lookSmooth.x / length * out, _lookSmooth.y / length * out);
-    }
     [self publish];
 }
 // A match is a running map that is not the menu map. Campaign has no known
@@ -670,17 +828,19 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     }
     if (inMatch != _inMatch) {
         _inMatch = inMatch;
+        [self updateDisplayRate];
         [self setPlay:inMatch];
     }
 }
 - (void)resetInput {
     [_roles removeAllObjects];
     _held = 0;
-    _moving = _sprint = _aimLatched = NO;
-    _move = _look = _lookDelta = _lookSmooth = CGPointZero;
+    _moving = _looking = _sprint = _aimLatched = NO;
+    _resumeSprint = 0;
+    _move = _look = CGPointZero;
     memset(_downAt, 0, sizeof(_downAt));
     memset(_releaseAt, 0, sizeof(_releaseAt));
-    _fireLead = _menuAt = _lookAt = 0;
+    _fireLead = _menuAt = 0;
     [self restStick];
     [self stylePads];
     _sentButtons = ~0u;   // force one publish so the game always sees the release

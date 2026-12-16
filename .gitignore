@@ -39,6 +39,10 @@
 !/ios/SteamGuestCallbacks.h
 !/ios/TouchOverlay.h
 !/ios/TouchOverlay.m
+!/ios/BO2FrameCap.h
+!/ios/BO2TouchSprint.h
+!/ios/RunLogs.h
+!/ios/RunMemory.h
 !/ios/assemble_full.py
 !/ios/build_shader_library.py
 !/ios/convert_modes.py
