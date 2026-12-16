@@ -213,7 +213,7 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     cmd = clang+["-dynamiclib","-install_name",f"@rpath/{mode}.framework/{mode}","-o",str(binary),
         *map(str,[host,bridge,*inputs,*runtime,*shader_objects,*transport,vpx,unicorn]),
         "-lz","-lc++",*[a for f in ("Foundation","UIKit","Metal","QuartzCore","GameController",
-        "AudioToolbox","CoreGraphics","ImageIO","CoreFoundation") for a in ("-framework",f)]]
+        "AudioToolbox","CoreGraphics","ImageIO","CoreFoundation","CoreHaptics") for a in ("-framework",f)]]
     attempt=subprocess.run(cmd,capture_output=True,text=True)
     (output/"first-link.log").write_text(attempt.stderr)
     if attempt.returncode:

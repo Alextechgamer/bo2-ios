@@ -54,7 +54,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                   GENERATE_INFOPLIST_FILE="YES",
                   INFOPLIST_KEY_UILaunchScreen_Generation="YES",INFOPLIST_KEY_UIRequiresFullScreen="YES",
                   INFOPLIST_KEY_UISupportedInterfaceOrientations="UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
-                  CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.1",IPHONEOS_DEPLOYMENT_TARGET="16.0",
+                  CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.8.21",IPHONEOS_DEPLOYMENT_TARGET="16.0",
                   SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h",
                   # The session logs (Documents/Logs) show up in the Files app, so a player can send one in.
                   INFOPLIST_KEY_UIFileSharingEnabled="YES",INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace="YES")
