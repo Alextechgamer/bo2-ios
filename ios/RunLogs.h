@@ -1148,7 +1148,7 @@ static void BO2RL_SelfTest(void) {
             BO2RL_ModeStart(@"mps");
             fprintf(stderr, "[fps-session] build=%s mode=mps\n", gRLBuild.UTF8String);
         }
-        BO2RL_Event(@"selftest", @"redaction token=abc123 ticket: 999 pin=4444 steam 76561198012345678 mail a@b.com hex 0123456789abcdef0123456789abcdef0123");
+        BO2RL_Event(@"selftest", @"redaction token=abc123 ticket: 999 pin=4444 steam 76561190000000000 mail a@b.com hex 0123456789abcdef0123456789abcdef0123");
         __block int tick = 0;
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
             ++tick;
