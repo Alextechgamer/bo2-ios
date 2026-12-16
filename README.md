@@ -5,7 +5,7 @@
 **Call of Duty: Black Ops II on an iPhone, as native ARM64 code.**<br>
 The statically recompiled game from [bo2-mac](https://github.com/adrbn/bo2-mac), carried to iOS: a UIKit launcher, a Metal surface, touch controls, native Steam sign-in and online multiplayer, built from your own Steam copy.
 
-<a href="#install">Install</a> · <a href="#results">Results</a> · <a href="#how-it-works">How it works</a> · <a href="#limits">Limits</a> · <a href="#roadmap">Roadmap</a>
+<a href="#install">Install</a> · <a href="#whats-new-in-0821">What is new</a> · <a href="#results">Results</a> · <a href="#how-it-works">How it works</a> · <a href="#limits">Limits</a> · <a href="#roadmap">Roadmap</a>
 
 ![source: x86-32 Windows](https://img.shields.io/badge/source-x86--32%20Windows-ff6a00?style=flat-square&labelColor=0b0b0c)
 ![target: ARM64 iOS 16+](https://img.shields.io/badge/target-ARM64%20iOS%2016%2B-ff6a00?style=flat-square&labelColor=0b0b0c)
@@ -17,7 +17,7 @@ The statically recompiled game from [bo2-mac](https://github.com/adrbn/bo2-mac),
 ![status: experimental](https://img.shields.io/badge/status-experimental-f4f1ea?style=flat-square&labelColor=0b0b0c)
 
 <sub>[Abstract](#abstract) · [Controls](#controls) · [Repository](#repository) · [Legal](#legal)</sub><br>
-<sub>Experimental, updated 2026-11-15 · tried on one iPhone 17 Pro Max and the iOS 26 simulator</sub>
+<sub>Experimental, kit release 0.8.21, updated 2026-12-16 · tried on one iPhone 17 Pro Max and the iOS 26 simulator</sub>
 
 </div>
 
@@ -31,10 +31,10 @@ The statically recompiled game from [bo2-mac](https://github.com/adrbn/bo2-mac),
 > with Activision, Treyarch, Valve or Apple. To play, buy the game.
 
 > [!TIP]
-> **Not technical? An AI assistant can do the build for you.** Give ChatGPT or Claude a link to this repository and
-> ask it to follow [Without a Mac](docs/INSTALL.md#without-a-mac): it can set up the private copy on GitHub and run the
-> build there. You supply your own unpacked game executables. Signing the app, installing it on your phone and signing
-> in to Steam are still yours to do.
+> **No Mac? Build on GitHub in four steps** with [the short guide](docs/BUILD-ON-GITHUB.md): import this repository into your own
+> private copy, upload your own unpacked game executables once, press Run workflow, download your app. A first check tells you in
+> plain words if a file is missing or the wrong version. An AI assistant (ChatGPT, Claude) can walk you through it. Signing the app,
+> installing it on your phone and signing in to Steam are still yours to do.
 
 ---
 
@@ -52,6 +52,20 @@ second transport joins LAN-mode private servers by address, over Wi-Fi or throug
 
 Because iOS forbids JIT, the static translation is what makes this possible at all: the app is ordinary signed
 ARM64 code.
+
+## What's new in 0.8.21
+
+The kit now carries the fixes and improvements of the project's 0.8.x line that can be built from **your own** executables. The
+full list, with what is left out and why, is in [CHANGELOG.md](CHANGELOG.md). In short:
+
+- readable small text (a broken mip chain of the game's font atlases is fixed), smoother Multiplayer kill cams, the interpreter's slow
+  stretches translated ahead of time, native sound reverb, DLC maps by Steam ownership with the DLC download;
+- new touch controls (look stick, gyro aim, auto sprint, rumble), a frame-rate target with automatic cooling, one log per session in the Files app;
+- a GitHub build that checks your files first and a [one-page guide](docs/BUILD-ON-GITHUB.md).
+
+Not in the kit: the UNC crossplay network (host and guest, directory, relay), the live Steam switch, the screens around them, custom
+maps and mods. They need a third-party kit and game-derived script data, so they cannot be rebuilt from your own executables alone.
+Credit for four of the fixes goes to [adrbn and the bo2-mac contributors](CHANGELOG.md#credits).
 
 ## Results
 
@@ -155,7 +169,7 @@ when a match starts and back when it ends. The top-left button switches by hand,
 | FIRE, ADS | Shoot and aim. A swipe that starts on either keeps turning the view. |
 | JUMP, CROUCH, RELOAD, SWAP, KNIFE, FRAG, TAC | As labelled. RELOAD is also Use. |
 | II, SCORE, arrows | Pause, scoreboard, scorestreaks and in-match menus. JUMP confirms. |
-| Gear | Look method and speed, ADS **Hold** or **Tap**, **Edit layout**, **Reset layout**. |
+| Gear | Look method and speed, gyro aim, FPS target, auto sprint, phone rumble, ADS **Hold** or **Tap**, **Edit layout**, **Reset layout**. |
 
 **Edit layout** lets you drag any pad anywhere and resize the selected one with the slider. The layout is saved on
 the phone. A hardware controller works at the same time.
@@ -167,7 +181,7 @@ Mac to the game on your phone, with what to do when a step fails.
 
 **No Mac?** The same build runs on GitHub's Macs from a private copy of this repository: see [Without a Mac](docs/INSTALL.md#without-a-mac). One build took 84 minutes there, inside GitHub's free monthly allowance, and its app played a public match on the test phone.
 
-You need an Apple silicon Mac with Xcode, a Steam account that owns the game, [bo2-mac](https://github.com/adrbn/bo2-mac)'s
+(Without a Mac, use [the GitHub build](docs/BUILD-ON-GITHUB.md).) You need an Apple silicon Mac with Xcode, a Steam account that owns the game, [bo2-mac](https://github.com/adrbn/bo2-mac)'s
 app (`v0.2.0-test.4`) and your three unpacked executables in `~/.bo2-native/steam/`. Then:
 
 ```sh
@@ -223,6 +237,8 @@ Hosting and joining private servers, the Mac relay, the USB fallback and the mat
   offers it; no session has been played), progress after a finished
   public match, any iPhone other than the one named above.
 - **Free Apple IDs** sign an app for 7 days.
+- **Known issues of 0.8.21:** the Zombies main menu occasionally froze (rare, in testing of the full app; the app had to be reopened) and
+  direct joins behind routers that cannot loop traffic back to their own network were not tested; see [CHANGELOG.md](CHANGELOG.md#known-issues).
 
 ## Repository
 
@@ -236,7 +252,11 @@ Hosting and joining private servers, the Mac relay, the USB fallback and the mat
 | [ios/SteamServices/](ios/SteamServices/) | Shared Steam session, library, tickets, game-server session, save folders |
 | [ios/SteamRuntimeProvider.mm](ios/SteamRuntimeProvider.mm) | The provider table the game's Steam interface reads |
 | [ios/setup.sh](ios/setup.sh) | The build from a Steam copy to an IPA, in resumable stages |
-| [ios/runtime.patch](ios/runtime.patch) | The iOS changes to bo2-mac's runtime, against v0.2.0-test.4 |
+| [ios/runtime.patch](ios/runtime.patch), [ios/release-0.8.21.patch](ios/release-0.8.21.patch) | The iOS changes to bo2-mac's runtime, against v0.2.0-test.4; the second holds the 0.8.21 changes and is applied last |
+| [ios/interp_lift.py](ios/interp_lift.py), `ios/interp_vas_*.txt` | Translate the code stretches the game would run through the interpreter ahead of time, from your executable |
+| [ios/check_inputs.py](ios/check_inputs.py) | Checks your unpacked executables in seconds and says what is wrong |
+| [ios/RunLogs.h](ios/RunLogs.h) | One log file per app session, in the Files app |
+| [CHANGELOG.md](CHANGELOG.md), [docs/BUILD-ON-GITHUB.md](docs/BUILD-ON-GITHUB.md) | What changed, and the four-step GitHub build |
 | [docs/FPS.md](docs/FPS.md) | Phone FPS captures, timing definitions and simulator profiling findings |
 | [ios/frame-prep.patch](ios/frame-prep.patch), [ios/render-pump.patch](ios/render-pump.patch) | Frame-production, synchronization and Metal-encoding diagnostics |
 | [ios/convert_modes.py](ios/convert_modes.py), [ios/link_mode.py](ios/link_mode.py) | Translate the three executables; link one framework per mode, with the network transports |

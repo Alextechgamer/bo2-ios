@@ -94,7 +94,7 @@ The setup prints one line starting with `setup:` that says what went wrong.
 
 GitHub rents out Apple silicon Macs by the minute for automated builds. The workflow in [.github/workflows/build-ipa.yml](../.github/workflows/build-ipa.yml) runs the quick start's build on one of them and hands you the unsigned IPA, which you then sign and install from Windows or Linux.
 
-Know these three things before you start:
+The short version of everything below is [BUILD-ON-GITHUB.md](BUILD-ON-GITHUB.md). Know these three things before you start:
 
 - **It must be a private repository.** In a public repository, and a fork of this one is always public, other people can download what a build produces. That would publish an app containing your game's code. The workflow refuses to build in a public repository.
 - **One build fits in GitHub's free allowance; several may not.** GitHub gives a free personal account about $12 of build time a month for private repositories, and its Macs cost about $0.06 a minute. The build above took 84 minutes, about $5, so two builds a month are free if you use the allowance for nothing else. Past the free amount GitHub stops the build unless you have set a spending limit and a payment method.
@@ -104,7 +104,7 @@ Steps:
 
 1. On GitHub, choose **+** → **Import repository**, give it `https://github.com/Alextechgamer/bo2-ios` as the source, and set the new repository to **Private**. Do not use Fork.
 2. In your private repository, open **Releases** → **Draft a new release**. Type `inputs` as the tag, attach your unpacked executables (`t6sp.exe.unpacked.exe`, `t6mp.exe.unpacked.exe`, `t6zm.exe.unpacked.exe`) and publish it. The files straight from your Steam folder will not work; see step 3 of the quick start. With all three you get the full game. With fewer, the workflow builds an app with only those modes. The release is only visible to you because the repository is private.
-3. Open **Actions** → **Build IPA** → **Run workflow**. Enter a bundle identifier of your own and start it. To test the machine first without any game files, tick **preflight**; that takes a few minutes.
+3. Open **Actions** → **Build IPA** → **Run workflow**. The bundle identifier has a default; enter one of your own if you want. A first job (a few minutes, on a cheap machine) checks the bundle identifier and your uploaded files and stops with a plain-language message if a file is missing, still wrapped in Steam's protection, renamed, zipped, damaged or from a different game version; only then does the Mac build start. To test the machine first without any game files, tick **preflight**; that takes a few minutes.
 4. When the run finishes, download **BlackOpsII-unsigned** from the run's page. It is kept for one day.
 5. Delete the `inputs` release and the downloaded artifact from the repository.
 6. Sign and install the IPA with SideStore, Sideloadly or a signing service, then carry on from step 8 of the quick start.
@@ -148,6 +148,9 @@ This is the fuller version of the quick start, with the optional ownership recei
    - **Online play:** the Steam network transport is linked into Multiplayer and Zombies by default, and the launcher offers online play for both. `ONLINE=0` leaves it out.
    - **Private servers:** linked into Zombies by default. Multiplayer also needs `PLUTO_LUA_ZIP=<zip>`, your own capture of the nine interface scripts an r5369 server sends; without it Multiplayer is built without the private-server transport and the setup says so. `PRIVATE_SERVER=0` leaves it out of both.
    - **Game files downloaded afterwards:** without `GAME_ZIP` the app starts with no game files and says so. Sign in to Steam in the app and tap **Game Files**; see [Download the game files](#download-the-game-files). The private library installer in [PRIVATE-SERVERS.md](PRIVATE-SERVERS.md) is still there: pass its address as `LIBRARY_ORIGIN=<https origin>` and **Game Files** offers both.
+
+   - **Faster or safer variants** (0.8.21): `NO_INTERP_LIFT=1` skips the ahead-of-time translation of the code stretches the game would interpret (link time, about a minute per mode, only the first time); `NO_NATIVE_REVERB=1` keeps the translated sound reverb.
+   - The `check` stage now reads your executables and says in plain words if one is missing, packed, renamed or from another game version (`ios/check_inputs.py`).
 
    To run one stage at a time, name it: `ios/setup.sh "$WORK" check`, then `source`, `deps`, `convert`, `fold`, `link`, `package`.
 
@@ -200,9 +203,9 @@ Installing over an existing copy keeps its game data and saves. Deleting the app
 If the app was built without `GAME_ZIP`, it has no game files yet.
 
 1. Sign in to Steam (above).
-2. Tap **Game Files**. The app asks Steam for the Campaign, Multiplayer and Zombies files your account owns and downloads them from Steam's content servers into its own storage: the base game in English, without DLC. Allow well over 10 GB; the size has not been measured. The line under the cards shows the mode, the percentage and the speed.
+2. Tap **Game Files**. The app asks Steam for the Campaign, Multiplayer and Zombies files your account owns and downloads them from Steam's content servers into its own storage: the base game in English, plus the DLC your account owns (0.8.21; the Windows installer files are skipped). Allow well over 10 GB, more with DLC; the size has not been measured. The line under the cards shows the mode, the percentage and the speed.
 3. Keep the app open and the phone on Wi-Fi and power. Tapping **Game Files** again pauses; so does leaving the app. Tap it once more to carry on: finished parts are kept and checked, not downloaded again.
-4. When it says **Game files installed**, pick a mode.
+4. When it says **Game files and owned DLC installed**, pick a mode.
 
 Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs.
 
@@ -212,20 +215,20 @@ The game starts in **Menu**, where a tap is a mouse click. When a Multiplayer or
 
 | Control | Action |
 |---|---|
-| Left side of the screen | Move stick, appears under the thumb. Push fully forward to sprint. |
-| Right side of the screen | Swipe to look. |
+| Left side of the screen | Move stick, appears under the thumb. Push fully forward to sprint (or hold it there with **Auto sprint**). |
+| Right side of the screen | Swipe to look, or use the look stick if you chose it. |
 | FIRE, ADS | Shoot and aim. A swipe that starts on either keeps turning the view. |
 | JUMP, CROUCH, RELOAD, SWAP, KNIFE, FRAG, TAC | As labelled. RELOAD is also Use. |
 | II, SCORE | Pause menu and scoreboard. |
 | Arrows | Scorestreaks, and moving through in-match menus. JUMP confirms. |
-| Gear | Look method and speed, ADS **Hold** or **Tap**, **Edit layout**, **Reset layout**. |
+| Gear | Look method and speed, **Gyro aim**, **FPS target** (30, 40, 60, 120), **Auto sprint**, **Phone rumble**, ADS **Hold** or **Tap**, **Edit layout**, **Reset layout**. |
 
-**Swipe** look is the default: the view follows your finger the way it follows a mouse. **Stick** turns at a speed set by how fast you swipe. With ADS set to **Tap**, one tap aims and the next stops. **Edit layout** lets you drag any pad anywhere and resize the selected one with the slider; tap **Done** to save. A hardware controller works at the same time as the touch controls.
+The frame-rate target is a ceiling: the app lowers it by itself to 40 when the phone is warm and to 30 when it is hot or Low Power Mode is on, and the line under it says which limit applies. **Swipe** look is the default: the view follows your finger the way it follows a mouse. **Stick** turns at a speed set by how fast you swipe. With ADS set to **Tap**, one tap aims and the next stops. **Edit layout** lets you drag any pad anywhere and resize the selected one with the slider; tap **Done** to save. A hardware controller works at the same time as the touch controls.
 
 ## If something goes wrong
 
 - **No sound:** raise the volume and check the ring switch. The app asks iOS to play through the silent switch; this has not been confirmed on a phone yet.
-- **The app closes during a match:** reopen it. The first screen says so, and the log of that session is kept in the app's Caches folder as `last-run.log` (`previous-run.log` for the one before). Copy it off with Xcode's Devices window → the app → Download Container.
+- **The app closes during a match:** reopen it. The first screen says so, and the log of that session is kept (0.8.21: one file per session in the app's `Logs` folder, visible in the Files app under On My iPhone; the newest is also linked as `last-run.log` in Caches). Send the newest one when you ask for help; it holds no password, ticket or account identifier. Older builds kept only `last-run.log` and `previous-run.log` in Caches, which Xcode's Devices window → the app → Download Container shows.
 - **"Game networking requires an active Steam session":** sign in again, then retry.
 - **The app will not open after a week:** the signing profile expired. Rebuild and install over the top.
 
