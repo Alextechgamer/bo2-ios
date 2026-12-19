@@ -425,3 +425,4 @@ enum VDFParser {
         return (str, end + 1)
     }
 }
+

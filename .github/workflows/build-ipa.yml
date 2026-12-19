@@ -1,8 +1,10 @@
 # Builds your own unsigned IPA on one of GitHub's Apple silicon Macs, for people without a Mac.
-# Read docs/INSTALL.md, "Without a Mac", before using it. In short:
-#   - Run it only in a PRIVATE copy of this repository. In a public one, anyone could download the result.
+# The short guide is docs/BUILD-ON-GITHUB.md; the details are in docs/INSTALL.md, "Without a Mac". In short:
+#   - Run it only in a PRIVATE copy of this repository (Import, not Fork: a fork is always public). In a public one,
+#     anyone could download the result.
 #   - Put your unpacked executables on a release tagged "inputs" in that private copy. All three build the full game;
 #     with fewer, the app has only the modes whose executables are there.
+#   - The first job checks the files in a few minutes on a cheap machine and says in plain words what is wrong.
 #   - Private repositories pay for macOS minutes beyond a small free amount.
 name: Build IPA
 
@@ -10,8 +12,8 @@ on:
   workflow_dispatch:
     inputs:
       bundle_id:
-        description: Your own bundle identifier, for example com.yourname.bo2
-        required: true
+        description: Your own bundle identifier, for example com.yourname.bo2. The default is fine if a signing service gives the app its own.
+        required: false
         default: com.example.bo2
       preflight:
         description: Only test the build machine (tools, source, libraries). Needs no game files.
@@ -28,18 +30,61 @@ env:
   BO2MAC_SHA256: 53c58797e61d2ed834d8642cd880c8114c384bbb3da7a55c3ac43c5885d4a584
 
 jobs:
-  build:
-    # macOS 26 carries Xcode 26, which this build was made with. Xcode 16 (on macos-15) fails in the translation stage.
-    runs-on: macos-26
-    timeout-minutes: 355
+  check:
+    # Cheap machine, a few minutes: everything that can be wrong with the inputs is found before the long Mac build starts.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      modes: ${{ steps.inputs.outputs.modes }}
     steps:
       - name: Refuse to build game code in a public repository
         if: ${{ !inputs.preflight && !github.event.repository.private }}
         run: |
-          echo "::error::This repository is public. A build here would let anyone download an app that contains your game's code."
-          echo "Import this repository into a new PRIVATE one (docs/INSTALL.md, 'Without a Mac') and run the workflow there."
+          echo "::error title=This repository is public::A build here would let anyone download an app that contains your game's code. Import this repository into a new PRIVATE one (Import, not Fork) and run the workflow there. See docs/BUILD-ON-GITHUB.md."
           exit 1
 
+      - uses: actions/checkout@v4
+
+      - name: Check the bundle identifier
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          id="$BUNDLE_ID"
+          if ! printf '%s' "$id" | grep -Eq '^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'; then
+            echo "::error title=Bundle identifier::'$id' is not a valid bundle identifier. Use letters, digits and hyphens in at least two parts separated by dots, for example com.yourname.bo2."
+            exit 1
+          fi
+
+      - name: Check your game executables
+        id: inputs
+        if: ${{ !inputs.preflight }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/exe"
+          if ! gh release view inputs --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error title=No 'inputs' release::Your game files are not uploaded yet. In this repository open Releases, then Draft a new release, type inputs as the tag, drag your t6sp.exe.unpacked.exe, t6mp.exe.unpacked.exe and t6zm.exe.unpacked.exe into it, and Publish. Then run this workflow again. See docs/BUILD-ON-GITHUB.md, step 2."
+            exit 1
+          fi
+          gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/exe" || {
+            echo "::error title=The 'inputs' release is empty::It has no files. Edit the release and attach your .unpacked.exe files (docs/BUILD-ON-GITHUB.md, step 2)."
+            exit 1
+          }
+          ls -l "$RUNNER_TEMP/exe"
+          python3 ios/check_inputs.py "$RUNNER_TEMP/exe" --allow-missing --github
+          modes=""
+          for pair in sps:t6sp mps:t6mp zms:t6zm; do
+            [ -f "$RUNNER_TEMP/exe/${pair#*:}.exe.unpacked.exe" ] && modes="$modes ${pair%%:*}"
+          done
+          echo "modes=${modes# }" >> "$GITHUB_OUTPUT"
+          echo "Checked: the app will have:${modes}"
+
+  build:
+    needs: check
+    # macOS 26 carries Xcode 26, which this build was made with. Xcode 16 (on macos-15) fails in the translation stage.
+    runs-on: macos-26
+    timeout-minutes: 355
+    steps:
       - uses: actions/checkout@v4
 
       - name: Describe the build machine
@@ -85,15 +130,11 @@ jobs:
             echo "::error::No release tagged 'inputs' with your .unpacked.exe files was found in this repository."
             exit 1
           }
-          # Build the modes whose executables are in the release.
-          modes=""
-          for pair in sps:t6sp mps:t6mp zms:t6zm; do
-            if [ -f "$HOME/.bo2-native/steam/${pair#*:}.exe.unpacked.exe" ]; then modes="$modes ${pair%%:*}"
-            else echo "::warning::${pair#*:}.exe.unpacked.exe is not in the 'inputs' release; the app will be built without that mode."; fi
-          done
-          [ -n "$modes" ] || { echo "::error::The 'inputs' release holds none of t6sp, t6mp or t6zm .exe.unpacked.exe."; exit 1; }
-          echo "Building:$modes"
-          echo "MODES=${modes# }" >> "$GITHUB_ENV"
+          # Build the modes the first job checked.
+          modes='${{ needs.check.outputs.modes }}'
+          [ -n "$modes" ] || { echo "::error title=No game executables::The 'inputs' release holds none of t6sp, t6mp or t6zm .exe.unpacked.exe."; exit 1; }
+          echo "Building: $modes"
+          echo "MODES=$modes" >> "$GITHUB_ENV"
 
       - name: Build
         env:
@@ -105,7 +146,20 @@ jobs:
           if [ "${{ inputs.preflight }}" = true ]; then stages="source deps"; else stages="check source deps convert fold link package"; fi
           for stage in $stages; do
             echo "::group::$stage"
-            ios/setup.sh "$WORK" "$stage"
+            if ! ios/setup.sh "$WORK" "$stage"; then
+              echo "::endgroup::"
+              case $stage in
+                check)   what="The machine or your game files did not pass the check. The messages above say which." ;;
+                source)  what="bo2-mac's source could not be fetched or patched. This is usually a short GitHub or network problem: run the workflow again." ;;
+                deps)    what="A support library did not build. Run the workflow again; if it stops here twice, open the build-logs download and report it." ;;
+                convert) what="Translating your executables stopped. If the log says 'Unsupported executable', the files are not the supported game version. Otherwise open the build-logs download." ;;
+                fold)    what="Compiling the translated game stopped (out of disk space or time are the usual causes). Open the build-logs download." ;;
+                link)    what="Linking a game mode stopped. Open the build-logs download (link-*.log)." ;;
+                *)       what="Packaging the IPA stopped. Open the build-logs download." ;;
+              esac
+              echo "::error title=The '$stage' step stopped::$what Every run on GitHub starts from scratch, so fix the cause before you run it again. See docs/BUILD-ON-GITHUB.md, 'If it stops'."
+              exit 1
+            fi
             df -g /Users/runner | tail -1
             echo "::endgroup::"
           done
@@ -119,6 +173,21 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+
+      - name: Say what to do next
+        if: ${{ !inputs.preflight }}
+        run: |
+          {
+            echo "### Your IPA is ready"
+            echo
+            echo "Scroll up to **Artifacts** on this page and download **BlackOpsII-unsigned**. It is kept for one day."
+            echo
+            echo "1. Delete the **inputs** release (Releases, then the release, then Delete) and the artifact once you have the IPA."
+            echo "2. Sign and install it with SideStore, Sideloadly or a signing service."
+            echo "3. Open the app, sign in to Steam and choose **Game Files**."
+            echo
+            echo "Modes in this app: ${MODES}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the build logs after a failure
         if: ${{ failure() && !inputs.preflight }}

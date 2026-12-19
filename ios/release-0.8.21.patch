@@ -1,0 +1,1091 @@
+diff --git a/runtime/gfx/metal_backend.mm b/runtime/gfx/metal_backend.mm
+index d768831..a845734 100644
+--- a/runtime/gfx/metal_backend.mm
++++ b/runtime/gfx/metal_backend.mm
+@@ -20,6 +20,7 @@
+ // capture (BO2_GEO_DUMP) already decodes correctly out of guest memory.
+ 
+ #import <UIKit/UIKit.h>
++#include "BO2Diag.h"
+ #import <ImageIO/ImageIO.h>
+ #import <Metal/Metal.h>
+ #include <sys/stat.h>
+@@ -118,6 +119,12 @@ std::atomic<bool>          g_open{false};
+ // P773 : rafraîchissement de l'écran de la fenêtre, pour Present(SyncInterval) (remaining_dlls_impl.cpp).
+ static std::atomic<double> g_refresh_hz{60.0};
+ extern "C" double gfx_refresh_hz() { return g_refresh_hz.load(); }
++// The frame cap the host asks for (BO2FrameCap.h: heat, Low Power Mode, Performance Mode). 0 = no limiter. Present waits
++// for it (remaining_dlls_impl.cpp), so the engine itself stops producing frames above it; the display link alone only
++// changes when the screen shows them. The host sets it from its 2 s tick, so it follows the thermal state mid-match.
++static std::atomic<int> g_frame_cap{0};
++extern "C" void bo2_set_frame_cap(int fps) { g_frame_cap.store(fps > 0 && fps < 1000 ? fps : 0); }
++extern "C" int gfx_frame_cap() { return g_frame_cap.load(); }
+ std::atomic<uint64_t>      g_frames{0};
+ 
+ // Textures arrive on the GUEST thread (from the stubbed CreateTexture2D), but
+@@ -158,6 +165,16 @@ bool is_block_compressed(MTLPixelFormat f) {
+            f == MTLPixelFormatBC5_RGUnorm;
+ }
+ 
++// FONT-102: can Metal build a mip chain for this format with generateMipmapsForTexture? It needs a colour-renderable AND
++// filterable format. A8Unorm (DXGI 65: the glyph atlases of the fonts and the video planes) is filterable but NOT
++// renderable: the blit then writes levels 1.. that are not a box filter of level 0 (measured: atlas L0 mean 86.8, L1 103.7,
++// L2 108.2) and small text samples them. Such a texture stays one level, as the game declared it (MipLevels 1).
++// BO2_A8MIPS=1 brings back the old pyramid for an A/B.
++static bool bo2_pf_genmips_ok(MTLPixelFormat f) {
++    static const bool a8 = [] { const char* e = bo2_getenv("BO2_A8MIPS"); return e && e[0] && e[0] != '0'; }();
++    return !is_block_compressed(f) && (a8 || f != MTLPixelFormatA8Unorm);
++}
++
+ // Fullscreen textured quad. Aspect-fit via a scale pushed from the CPU, so a
+ // portrait atlas (2048x3072) is shown undistorted rather than stretched.
+ const char* kShaderSrc = R"(
+@@ -1684,6 +1701,10 @@ std::mutex g_rd_mu; RdFrame g_rd, g_rd_frame;
+ uint64_t g_rd_seq = 0, g_rd_frame_seq = 0;
+ // Published and consumed with the draw list under g_rd_mu.
+ static double g_ready_time = 0;
++static bool traceMetalFrame(uint64_t sequence) {
++    static const bool full = bo2_env_on("BO2_FULL_FRAME_TRACE");
++    return full || sequence == 1 || (sequence && sequence % 600 == 0);
++}
+ std::atomic<uint64_t> g_draws_seq{0};
+ // A PER-FRAME RECORD CAP IS A HEAD CUT, NOT A THROTTLE. This list was bounded at
+ // 1024 records while the frontend submits several thousand draws per frame AND
+@@ -2747,16 +2768,17 @@ extern "C" void gfx_real_frame_end() {
+         double drawMs = 0, deviceWaitMs = 0;
+         uint64_t drawCalls = 0;
+         bo2_draw_timing_take(&drawMs, &deviceWaitMs, &drawCalls);
+-        fprintf(stderr, "[frame-prep] %llu %.3f %.3f %.3f %.3f %.3f %.3f %llu %llu\n",
+-                (unsigned long long)g_rd_frame_seq,
+-                prepFirstDraw ? (now - prepFirstDraw) * 1000 : 0,
+-                drawMs, prepRecordSeconds * 1000, prepLockSeconds * 1000,
+-                (publishEntered - publishRequested) * 1000, deviceWaitMs,
+-                (unsigned long long)drawCalls, (unsigned long long)prepDrawCalls);
++        if (traceMetalFrame(g_rd_frame_seq)) {
++            fprintf(stderr, "[frame-prep] %llu %.3f %.3f %.3f %.3f %.3f %.3f %llu %llu\n",
++                    (unsigned long long)g_rd_frame_seq,
++                    prepFirstDraw ? (now - prepFirstDraw) * 1000 : 0,
++                    drawMs, prepRecordSeconds * 1000, prepLockSeconds * 1000,
++                    (publishEntered - publishRequested) * 1000, deviceWaitMs,
++                    (unsigned long long)drawCalls, (unsigned long long)prepDrawCalls);
++            fprintf(stderr, "[frame-ready] %llu %.3f\n", (unsigned long long)g_rd_frame_seq, interval);
++        }
+         prepFirstDraw = prepRecordSeconds = prepLockSeconds = 0;
+         prepDrawCalls = 0;
+-
+-        fprintf(stderr, "[frame-ready] %llu %.3f\n", (unsigned long long)g_rd_frame_seq, interval);
+     } else {
+         static uint64_t skipped = 0;
+         if (++skipped == 1 || (skipped % 500) == 0)
+@@ -3844,6 +3866,19 @@ extern "C" int gfx_input_pop(uint32_t* msg, uint32_t* wp, uint32_t* lp) {
+ //             la fenetre est devant : c'est le temoin du calage, pas le debit.
+ // Les intervalles sont pris a la SOUMISSION des images neuves (horloge hote),
+ // donc disponibles fenetre cachee aussi.
++// PERF-099: why a pump submitted a drawable that shows nothing new ([REPEAT] line, one per [PRESENT] window).
++// Bits of g_rp_why: 1 surface refresh, 2 layer/window/size change, 4 visibility/key/orientation, 8 UI frame counter moved,
++// 16 pipeline built, 32 command-buffer error/screenshot, 64 resources pending, 128 more than 100 ms since the last new
++// frame, 256 hidden/no first frame, 512 the 1-in-16 stale re-encode.
++static struct RepeatStats {
++    std::mutex mu;
++    uint32_t fresh = 0, stale = 0;
++    double cpu_fresh = 0, cpu_stale = 0;   // ms from the drawable to the commit
++    uint32_t why[1024] = {0};
++} g_rp;
++static std::atomic<uint32_t> g_rp_early{0}, g_rp_skip16{0}, g_rp_light{0};
++static std::atomic<uint64_t> g_rp_gpu_us[2], g_rp_gpu_n[2];   // [0] repeat, [1] new frame
++static uint32_t g_rp_why = 0;
+ static bool g_present_fresh = false;
+ // [PRESENT] visible=/actif= : la fenetre est-elle composee par macOS (occlusionState) et l'app au premier plan ?
+ // Sans eux, aff/s=0 ne distingue pas une fenetre cachee d'un vrai defaut de presentation (Z-NATIF-18a). -1 = pas encore lu.
+@@ -3935,6 +3970,19 @@ static void present_report() {
+             (unsigned long long)g_texrel_tard, ivmax, g_win_pipes, g_win_pipe_ms, g_win_msl_ms,
+             (unsigned long long)g_cb_vides, g_smc_cpu_c, g_smc_ventilo, g_fen_visible.load(), g_app_active.load());
+     g_win_pipes = 0; g_win_pipe_ms = g_win_msl_ms = 0;
++    {   // PERF-099 [REPEAT]: what the submitted drawables of this window cost, new frames against repeats
++        uint32_t fr, st; double cf, cs; std::string why;
++        {   std::lock_guard<std::mutex> lk(g_rp.mu);
++            fr = g_rp.fresh; st = g_rp.stale; cf = g_rp.cpu_fresh; cs = g_rp.cpu_stale;
++            for (int i = 0; i < 1024; i++) if (g_rp.why[i]) { why += " " + std::to_string(i) + ":" + std::to_string(g_rp.why[i]); g_rp.why[i] = 0; }
++            g_rp.fresh = g_rp.stale = 0; g_rp.cpu_fresh = g_rp.cpu_stale = 0; }
++        const uint64_t gf = g_rp_gpu_us[1].exchange(0), gs = g_rp_gpu_us[0].exchange(0);
++        const uint64_t nf = g_rp_gpu_n[1].exchange(0), ns = g_rp_gpu_n[0].exchange(0);
++        fprintf(stderr, "[REPEAT] fen=%.3fs new=%u repeats=%u per_s new=%.2f repeats=%.2f cpu_ms_s new=%.1f repeats=%.1f "
++                        "gpu_ms_s new=%.1f repeats=%.1f (gpu_n new=%llu repeats=%llu) early_skips=%u skip16=%u light=%u why:%s\n",
++                fen, fr, st, fr / fen, st / fen, cf / fen, cs / fen, gf / 1000.0 / fen, gs / 1000.0 / fen,
++                (unsigned long long)nf, (unsigned long long)ns, g_rp_early.exchange(0), g_rp_skip16.exchange(0), g_rp_light.exchange(0), why.c_str());
++    }
+     {   // Z-NATIF-20 : pochoir et ciseau de la fenetre. Les fenetres 1, 2, 4, 8… sortent meme a zero.
+         static uint64_t nfen = 0;
+         ++nfen;
+@@ -4013,13 +4061,24 @@ struct PumpTiming {
+     bool submitted = false;
+ };
+ 
++// Resource and UI updates can arrive between two guest Presents.
++static bool pending_render_resources() {
++    { std::lock_guard<std::mutex> lock(g_texreg_mu);
++      if (!g_texreg_pending.empty()) return true; }
++    { std::lock_guard<std::mutex> lock(g_rt_mu);
++      if (!g_rt_pending.empty() || !g_rtv_pending.empty() || !g_rtv_mip_pending.empty()) return true; }
++    { std::lock_guard<std::mutex> lock(g_shader_mu);
++      return !g_shader_pending.empty() || !g_texslot_pending.empty() || !g_cbslot_pending.empty()
++          || !g_texdim_pending.empty() || !g_smpslot_pending.empty() || !g_sampler_pending.empty(); }
++}
++
+ static bool pump_on_main(PumpTiming& timing);
+ 
+ extern "C" bool gfx_pump_once() {
+     if (NSThread.isMainThread) {
+         PumpTiming timing;
+         bool result = pump_on_main(timing);
+-        if (timing.submitted)
++        if (timing.submitted && traceMetalFrame(timing.frame))
+             fprintf(stderr, "[render-pump] %llu 0 0 %.3f\n",
+                     (unsigned long long)timing.frame, timing.encodeSeconds * 1000);
+         return result;
+@@ -4033,7 +4092,7 @@ extern "C" bool gfx_pump_once() {
+         result = pump_on_main(timing);
+     });
+     double resumed = CACurrentMediaTime();
+-    if (timing.submitted)
++    if (timing.submitted && traceMetalFrame(timing.frame))
+         fprintf(stderr, "[render-pump] %llu %.3f %.3f %.3f\n",
+                 (unsigned long long)timing.frame, (entered - dispatched) * 1000,
+                 (resumed - dispatched) * 1000, timing.encodeSeconds * 1000);
+@@ -4042,7 +4101,11 @@ extern "C" bool gfx_pump_once() {
+ 
+ static bool pump_on_main(PumpTiming& timing) {
+     if (!g_open.load()) return false;
+-    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return true;
++    static bool refreshSurface = true;
++    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
++        refreshSurface = true;
++        return true;
++    }
+     collect_pipelines();
+     keypipe_start_once();
+     clickpipe_start_once();
+@@ -4153,6 +4216,7 @@ static bool pump_on_main(PumpTiming& timing) {
+                                withBytes:g_pending.bytes.data()
+                              bytesPerRow:bpr];
+                         g_show = t;
++                        refreshSurface = true;
+                         fprintf(stderr, "[gfx] displaying %ux%u texture\n",
+                                 g_pending.w, g_pending.h);
+                     }
+@@ -4169,7 +4233,8 @@ static bool pump_on_main(PumpTiming& timing) {
+         // added alongside this could never fire, because it compares against a
+         // drawableSize that never changed. Re-sync it here, once per frame, which is
+         // also the only place guaranteed to run on the render thread.
+-        if (UIView *v = ios_game_view()) {
++        UIView *v = ios_game_view();
++        if (v) {
+             const CGFloat sc = g_layer.contentsScale > 0 ? g_layer.contentsScale : 1;
+             // 10-21 : l'image a la taille du tampon arriere du JEU, pas celle de la fenetre ; CoreAnimation
+             // l'agrandit en gardant les proportions. A la taille de la fenetre (2560x1440 Retina pour un jeu
+@@ -4191,14 +4256,69 @@ static bool pump_on_main(PumpTiming& timing) {
+                 (fabs(want.width  - g_layer.drawableSize.width)  > 0.5 ||
+                  fabs(want.height - g_layer.drawableSize.height) > 0.5)) {
+                 g_layer.drawableSize = want;
++                refreshSurface = true;
+                 fprintf(stderr, "[gfx] drawable resized to %.0fx%.0f\n",
+                         want.width, want.height);
+             }
+         }
+-        id<CAMetalDrawable> drawable = [g_layer nextDrawable];
+-        if (!drawable) { g_drawables_nil++; return true; }   // transient; try again next pump
++        // The compositor retains the last presented image. During normal game
++        // cadence, leave it there until a guest frame or an independent input
++        // changes. A rotating drawable is only acquired for an actual repaint.
++        static const bool coalesce = !bo2_getenv("BO2_REPUMP_EVERY") &&
++                                      bo2_env_on("BO2_COALESCE_PRESENT", false);
++        static __weak CAMetalLayer *lastLayer;
++        static __weak UIWindow *lastWindow;
++        static CGRect lastBounds;
++        static CGSize lastSize;
++        static CGFloat lastScale;
++        static bool lastVisible, lastKey;
++        static UIInterfaceOrientation lastOrientation;
++        static uint64_t lastSeq, lastUI, lastPipeline, lastErrors;
++        static double lastFreshAt;
++        static const bool rpFix = [] { const char* e = bo2_getenv("BO2_REPEAT_FIX"); return !(e && e[0] == '0'); }();
++        static double uiSince = 0;
++        bool light = false;      // PERF-099: resource-only pump, no drawable, no present
++        UIWindow *window = nil;
++        bool visible = false, key = false, repaint = false;
++        UIInterfaceOrientation orientation = UIInterfaceOrientationUnknown;
++        uint64_t errors = 0, ui = 0;
++        if (coalesce) {
++            window = v.window;
++            visible = window && !window.hidden && !v.hidden && !g_layer.hidden;
++            key = window.isKeyWindow;
++            orientation = window.windowScene.interfaceOrientation;
++            errors = g_cb_erreurs.load();
++            { std::lock_guard<std::mutex> lock(g_ui_mu); ui = g_ui_frames; }
++            g_rp_why = 0;
++            if (refreshSurface) g_rp_why |= 1;
++            if (v.layer != g_layer || g_layer != lastLayer || window != lastWindow ||
++                !CGRectEqualToRect(v.bounds, lastBounds) ||
++                !CGSizeEqualToSize(g_layer.drawableSize, lastSize) || g_layer.contentsScale != lastScale) g_rp_why |= 2;
++            if (visible != lastVisible || key != lastKey || orientation != lastOrientation) g_rp_why |= 4;
++            if (lastUI != ui) {
++                const double nowUi = CACurrentMediaTime();
++                if (!uiSince) uiSince = nowUi;
++                if (!rpFix || nowUi - uiSince >= 0.010) g_rp_why |= 8;   // the draw list follows the UI frame within microseconds
++            } else uiSince = 0;
++            if (lastPipeline != g_pipe_built) g_rp_why |= 16;
++            if (errors != lastErrors || g_shot_req.load() || (g_rt_dump_prefix && g_rt_dump_req.load())) g_rp_why |= 32;
++            repaint = g_rp_why != 0;
++            if (!repaint && visible && lastSeq && !g_shot_every &&
++                CACurrentMediaTime() - lastFreshAt < 0.100) {
++                bool same;
++                { std::lock_guard<std::mutex> lock(g_rd_mu);
++                  same = g_rd_frame_seq == lastSeq && g_rd_frame.recs.empty(); }
++                if (same) {
++                    if (!pending_render_resources()) { g_rp_early.fetch_add(1, std::memory_order_relaxed); return true; }
++                    if (rpFix) light = true;
++                }
++            }
++        }
++        id<CAMetalDrawable> drawable = light ? nil : [g_layer nextDrawable];
++        if (!drawable && !light) { g_drawables_nil++; refreshSurface = true; return true; }   // transient; try again next pump
+ 
+-        g_frames.fetch_add(1);
++        if (!light) g_frames.fetch_add(1);
++        const double rpStart = CACurrentMediaTime();
+         uint64_t timed_seq = 0;
+         double timed_ready = 0, timed_pickup = 0;
+         g_present_fresh = false;      // [PRESENT] : pose a vrai plus bas seulement si l'image est neuve
+@@ -4216,7 +4336,7 @@ static bool pump_on_main(PumpTiming& timing) {
+         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+ 
+         id<MTLCommandBuffer>        cb  = [g_queue commandBuffer];
+-        {   // Initial clear of the drawable, first thing in the command buffer.
++        if (!light) {   // Initial clear of the drawable, first thing in the command buffer.
+             MTLRenderPassDescriptor* c0 = [MTLRenderPassDescriptor renderPassDescriptor];
+             c0.colorAttachments[0].texture     = [drawable texture];
+             c0.colorAttachments[0].loadAction  = MTLLoadActionClear;
+@@ -4296,9 +4416,15 @@ static bool pump_on_main(PumpTiming& timing) {
+                 const char* e = bo2_getenv("BO2_REPUMP_EVERY");
+                 return e ? atol(e) : 16L;     // 0 or 1 = old behaviour ; 8 jusqu'au 26/10, 16 depuis P944 (+5 %, 3/3)
+             }();
+-            if (!fresh && repump > 1) {
++            if (!fresh && coalesce && !repaint) {   // PERF-099: which test let this stale pump through
++                if (!visible || !lastSeq || g_shot_every) g_rp_why |= 256;
++                else if (CACurrentMediaTime() - lastFreshAt >= 0.100) g_rp_why |= 128;
++                if (pending_render_resources()) g_rp_why |= 64;
++            }
++            if (!fresh && repump > 1 && !(coalesce && repaint) && !light) {
+                 static long skip = 0;
+                 if (++skip % repump) {
++                    g_rp_skip16.fetch_add(1, std::memory_order_relaxed);
+                     static uint64_t nskip = 0;
+                     if (++nskip == 1 || (nskip % 20000) == 0)
+                         fprintf(stderr, "[REPUMP] stale frame: skipped %llu re-encodes "
+@@ -4306,6 +4432,7 @@ static bool pump_on_main(PumpTiming& timing) {
+                                 (unsigned long long)nskip, repump);
+                     return true;    // the pump ran; it simply had nothing new to draw
+                 }
++                g_rp_why |= 512;
+             }
+         // P777 : ressources AVANT l'encodage. Ces trois blocs tournaient apres la boucle des dessins :
+         // une texture, un shader ou une cible crees pour l'image N n'existaient pas quand N etait
+@@ -4411,7 +4538,7 @@ static bool pump_on_main(PumpTiming& timing) {
+                     td = [MTLTextureDescriptor
+                         textureCubeDescriptorWithPixelFormat:pf
+                                                         size:ts.w
+-                                                   mipmapped:!is_block_compressed(pf)];
++                                                   mipmapped:bo2_pf_genmips_ok(pf)];
+                 } else if (ts.mips > 1 && ts.faces == 1 &&
+                            ts.mip_off.size() == ts.mips) {
+                     // We have the guest's own chain — build a real mipmapped
+@@ -4424,7 +4551,7 @@ static bool pump_on_main(PumpTiming& timing) {
+                                                     height:ts.h
+                                                  mipmapped:YES];
+                     td.mipmapLevelCount = ts.mips;
+-                } else if (!is_block_compressed(pf) && ts.faces == 1 && ts.depth <= 1 &&
++                } else if (bo2_pf_genmips_ok(pf) && ts.faces == 1 && ts.depth <= 1 &&
+                            ts.w >= 8 && ts.h >= 8 && bo2_genmips_on()) {
+                     // 🎯 NO TEXTURE IN THIS GAME ARRIVES WITH A MIP CHAIN, so
+                     // build one. Measured on afghanistan: every one of ~2000
+@@ -4717,6 +4844,22 @@ static bool pump_on_main(PumpTiming& timing) {
+                             fprintf(stderr, "[GENMIPS] %08x %ux%u → %u levels generated (#%llu)\n",
+                                     kv.first, kv.second.w, kv.second.h,
+                                     (unsigned)[t mipmapLevelCount], (unsigned long long)ngen);
++                        // BO2_MIPDIAG=1 (FONT-102 diagnostic): read levels 0..3 back after the blit and print their mean.
++                        if (bo2_getenv("BO2_MIPDIAG") && [t pixelFormat] != MTLPixelFormatRGBA8Unorm) {
++                            [mb waitUntilCompleted];
++                            fprintf(stderr, "[MIPDIAG] %08x %ux%u fmt=%u pf=%lu usage=%lu levels=%lu status=%ld:",
++                                    kv.first, kv.second.w, kv.second.h, kv.second.fmt, (unsigned long)[t pixelFormat],
++                                    (unsigned long)[t usage], (unsigned long)[t mipmapLevelCount], (long)[mb status]);
++                            const size_t bpp = ([t pixelFormat] == MTLPixelFormatA8Unorm || [t pixelFormat] == MTLPixelFormatR8Unorm) ? 1 : 4;
++                            for (NSUInteger lv = 0; lv < 4 && lv < [t mipmapLevelCount]; ++lv) {
++                                const NSUInteger lw = std::max<NSUInteger>(1, kv.second.w >> lv), lh = std::max<NSUInteger>(1, kv.second.h >> lv);
++                                std::vector<uint8_t> px(lw * lh * bpp);
++                                [t getBytes:px.data() bytesPerRow:lw * bpp fromRegion:MTLRegionMake2D(0, 0, lw, lh) mipmapLevel:lv];
++                                uint64_t sum = 0; for (uint8_t b : px) sum += b;
++                                fprintf(stderr, " L%lu mean=%.2f", (unsigned long)lv, (double)sum / px.size());
++                            }
++                            fprintf(stderr, "\n");
++                        }
+                     }
+                     g_texreg[kv.first] = t;
+                     g_img_uploaded++;
+@@ -4912,6 +5055,11 @@ static bool pump_on_main(PumpTiming& timing) {
+                 [[cb renderCommandEncoderWithDescriptor:z] endEncoding];
+                 timing.encodeSeconds += CACurrentMediaTime() - encoderStart;
+             }
++            if (light) {   // PERF-099: nothing new to draw: the resources are promoted, the compositor keeps the last image
++                g_rp_light.fetch_add(1, std::memory_order_relaxed);
++                [cb commit];
++                return true;
++            }
+             ring_next();   // P785 : le jeu de tampons que le GPU a fini de lire
+             g_idx_pool_off = 0;
+             g_upl_pool_off = 0;
+@@ -5941,7 +6089,11 @@ static bool pump_on_main(PumpTiming& timing) {
+                 fprintf(stderr, "[gfx] pipelines rejected: %llu for a layout element the"
+                                 " VS does not declare, %llu for an unmapped format\n",
+                         (unsigned long long)g_rej_attr, (unsigned long long)g_rej_fmt);
+-            if (n && (rep2 % 200) == 1) {
++            if (n && (rep2 % 200) == 1 && !bo2_diag_on()) {
++                g_screen_ps.clear();          // the statistics below are only printed with BO2_DIAG
++                g_screen_ps_masks.clear();
++            }
++            if (n && (rep2 % 200) == 1 && bo2_diag_on()) {
+                 // Rank the resources the shaders ask for and we have no pixels
+                 // for: that list names the path that is not being tracked.
+                 std::vector<std::pair<uint64_t,uint32_t>> top;
+@@ -6021,6 +6173,7 @@ static bool pump_on_main(PumpTiming& timing) {
+             float vw, vh;
+             {
+                 std::lock_guard<std::mutex> lk(g_ui_mu);
++                if (coalesce) ui = g_ui_frames;
+                 if (g_ui_ready) { verts = g_ui_verts; batches = g_ui_batches; }
+                 vw = g_ui_vw; vh = g_ui_vh;
+             }
+@@ -6458,19 +6611,46 @@ static bool pump_on_main(PumpTiming& timing) {
+             if (last_change == 0.0) last_change = now_t;
+         }
+         present_track(drawable, g_present_fresh);
++        const bool rpFresh = g_present_fresh;
+         if (g_ring_n) g_ring[g_ring_cur].cb = cb;   // P785 : ce CB lit le jeu courant
+         [cb presentDrawable:drawable];
+         // Nothing read a command buffer's error: a pass Metal rejects would only show as a missing image.
+         [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
++            if (b.GPUEndTime > b.GPUStartTime) {
++                g_rp_gpu_us[rpFresh].fetch_add((uint64_t)((b.GPUEndTime - b.GPUStartTime) * 1e6), std::memory_order_relaxed);
++                g_rp_gpu_n[rpFresh].fetch_add(1, std::memory_order_relaxed);
++            }
+             if (b.status == MTLCommandBufferStatusError && ++g_cb_erreurs <= 8)
+                 fprintf(stderr, "[gfx] tampon de commandes EN ERREUR : %s\n",
+                         b.error ? b.error.localizedDescription.UTF8String : "?");
+         }];
+         double commitStart = timed_seq ? CACurrentMediaTime() : 0;
+         [cb commit];
++        {   const double ms = (CACurrentMediaTime() - rpStart) * 1000;
++            std::lock_guard<std::mutex> lk(g_rp.mu);
++            if (rpFresh) { g_rp.fresh++; g_rp.cpu_fresh += ms; }
++            else { g_rp.stale++; g_rp.cpu_stale += ms; g_rp.why[g_rp_why & 1023]++; } }
++        if (cb && coalesce) {
++            lastLayer = g_layer;
++            lastWindow = window;
++            lastBounds = v.bounds;
++            lastSize = g_layer.drawableSize;
++            lastScale = g_layer.contentsScale;
++            lastVisible = visible;
++            lastKey = key;
++            lastOrientation = orientation;
++            lastUI = ui;
++            lastPipeline = g_pipe_built;
++            lastErrors = errors;
++            refreshSurface = false;
++            if (timed_seq) {
++                lastSeq = timed_seq;
++                lastFreshAt = CACurrentMediaTime();
++            }
++        }
+         timing.frame = timed_seq;
+         timing.submitted = true;
+-        if (timed_seq) {
++        if (timed_seq && traceMetalFrame(timed_seq)) {
+             fprintf(stderr, "[frame-submit] %llu %.3f %.3f %.3f\n",
+                     (unsigned long long)timed_seq, (timed_pickup - timed_ready) * 1000,
+                     (commitStart - timed_pickup) * 1000, (commitStart - timed_ready) * 1000);
+diff --git a/runtime/input/pad_gc.mm b/runtime/input/pad_gc.mm
+index 6dca628..6108aa0 100644
+--- a/runtime/input/pad_gc.mm
++++ b/runtime/input/pad_gc.mm
+@@ -21,6 +21,7 @@
+ // lit. Rien ici ne bloque le fil invite plus que le temps d'une copie de 16 octets.
+ #import <Foundation/Foundation.h>
+ #import <GameController/GameController.h>
++#import <CoreHaptics/CoreHaptics.h>
+ #include <chrono>
+ #include <atomic>
+ #include <cmath>
+@@ -56,6 +57,7 @@ struct Gamepad {   // la disposition exacte de XINPUT_GAMEPAD (12 octets, sans b
+ };
+ static_assert(sizeof(Gamepad) == 12, "XINPUT_GAMEPAD fait 12 octets");
+ 
++void rm_stop_all();
+ struct Etape { double t; Gamepad g; };   // BO2_PAD_SCRIPT : a partir de t secondes, l'etat g
+ 
+ std::mutex g_mu;
+@@ -126,6 +128,7 @@ void debrancher(GCController* c) {
+     if (c != g_ctl) return;
+     g_ctl = nil; g_branchee = false; g_etat = Gamepad{}; ++g_paquet;
+     fprintf(stderr, "[PAD] manette debranchee\n");
++    rm_stop_all();
+ }
+ 
+ // Une ligne par etape : `<secondes> <boutons hex> <lt> <rt> <lx> <ly> <rx> <ry>` ; `#` commente.
+@@ -200,6 +203,137 @@ void initialiser() {
+ 
+ }  // namespace
+ 
++// ── Rumble (PERF-2) ─────────────────────────────────────────────────────────────────────────────────────────────
++// XInputSetState(0, {left, right}) -> the connected controller's handles (GCDeviceHaptics, one CHHapticEngine per
++// handle) or, when NO controller is connected and the user default BO2DeviceRumble is on, the phone's own haptics.
++//   BO2ControllerRumble  default ON   (user default; absent = on)
++//   BO2DeviceRumble      default OFF  (the toggle in the touch settings panel)
++// The game thread only compares two numbers and, when they changed (or the running pattern is about to run out),
++// posts to one serial queue; all CoreHaptics work happens there. A pattern lasts 3 s at most and is renewed while the
++// game keeps asking, so a rumble the game forgets to switch off ends by itself.
++namespace {
++struct Motor {
++    CHHapticEngine* engine = nil;
++    id<CHHapticPatternPlayer> player = nil;
++    float level = 0, sharp = 0.5f;
++    double expires = 0, retry = 0;
++    const char* name = "";
++};
++Motor g_rm[3];                       // 0 left handle, 1 right handle, 2 phone ; only touched on g_rq
++dispatch_queue_t g_rq = nullptr;
++GCController* g_rm_owner = nil;      // the controller the two handle engines belong to
++std::atomic<uint32_t> g_rm_last{0};
++std::atomic<double> g_rm_last_t{0.0};
++uint64_t g_rm_posts = 0;
++const char* g_rm_target = "";
++
++double rm_now() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++bool rm_default(NSString* key, bool fallback) {
++    id v = [NSUserDefaults.standardUserDefaults objectForKey:key];
++    return v ? [v boolValue] : fallback;
++}
++void rm_stop(Motor& m) {
++    if (m.player) [m.player stopAtTime:CHHapticTimeImmediate error:nil];
++    m.player = nil; m.level = 0; m.expires = 0;
++}
++void rm_reset(Motor& m) {
++    rm_stop(m);
++    if (m.engine) [m.engine stopWithCompletionHandler:^(NSError*) {}];
++    m.engine = nil;
++}
++CHHapticDynamicParameter* rm_intensity(float level) {
++    return [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
++                                                           value:level relativeTime:0];
++}
++void rm_drive(Motor& m, CHHapticEngine* (^make)(void), float level, double now) {
++    if (level < 0.02f) { if (m.player) rm_stop(m); return; }
++    if (!m.engine) {
++        if (now < m.retry) return;
++        m.engine = make();
++        if (!m.engine) { m.retry = now + 5.0; return; }
++        m.engine.autoShutdownEnabled = YES;
++        Motor* mp = &m;
++        m.engine.stoppedHandler = ^(CHHapticEngineStoppedReason) { dispatch_async(g_rq, ^{ mp->player = nil; mp->expires = 0; }); };
++        m.engine.resetHandler = ^{ dispatch_async(g_rq, ^{ mp->player = nil; mp->expires = 0; }); };
++    }
++    NSError* err = nil;
++    if (m.player && now < m.expires - 1.0) {   // running: only the strength changes
++        if (fabsf(level - m.level) > 0.01f) {
++            [m.player sendParameters:@[rm_intensity(level)] atTime:CHHapticTimeImmediate error:&err];
++            m.level = level;
++        }
++        return;
++    }
++    rm_stop(m);                                // new or about to run out: a fresh 3 s pattern at the current strength
++    if (![m.engine startAndReturnError:&err]) { m.retry = now + 5.0; return; }
++    CHHapticEvent* event = [[CHHapticEvent alloc]
++        initWithEventType:CHHapticEventTypeHapticContinuous
++               parameters:@[[[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f],
++                            [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:m.sharp]]
++             relativeTime:0 duration:3.0];
++    CHHapticPattern* pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[rm_intensity(level)] error:&err];
++    id<CHHapticPatternPlayer> player = pattern ? [m.engine createPlayerWithPattern:pattern error:&err] : nil;
++    if (!player || ![player startAtTime:CHHapticTimeImmediate error:&err]) { m.retry = now + 5.0; return; }
++    m.player = player; m.level = level; m.expires = now + 3.0;
++}
++void rm_apply(GCController* ctl, uint16_t left, uint16_t right) {
++    const double now = rm_now();
++    const float l = left / 65535.0f, r = right / 65535.0f;
++    const bool pad = ctl != nil && ctl.haptics != nil && rm_default(@"BO2ControllerRumble", true);
++    const bool phone = ctl == nil && rm_default(@"BO2DeviceRumble", false);
++    const char* target = pad ? "controller" : phone ? "phone" : "none";
++    if (strcmp(target, g_rm_target) != 0) {
++        g_rm_target = target;
++        fprintf(stderr, "[rumble] target=%s (controller %s, BO2ControllerRumble=%d BO2DeviceRumble=%d)\n", target,
++                ctl ? "connected" : "absent", rm_default(@"BO2ControllerRumble", true), rm_default(@"BO2DeviceRumble", false));
++    }
++    if (ctl != g_rm_owner) { rm_reset(g_rm[0]); rm_reset(g_rm[1]); g_rm_owner = ctl; }
++    if (pad) {
++        GCDeviceHaptics* h = ctl.haptics;
++        g_rm[0].name = "left"; g_rm[0].sharp = 0.25f; g_rm[1].name = "right"; g_rm[1].sharp = 0.75f;
++        const bool split = [h.supportedLocalities containsObject:GCHapticsLocalityLeftHandle] &&
++                           [h.supportedLocalities containsObject:GCHapticsLocalityRightHandle];
++        if (split) {
++            rm_drive(g_rm[0], ^CHHapticEngine*{ return [h createEngineWithLocality:GCHapticsLocalityLeftHandle]; }, l, now);
++            rm_drive(g_rm[1], ^CHHapticEngine*{ return [h createEngineWithLocality:GCHapticsLocalityRightHandle]; }, r, now);
++        } else {   // one actuator: the stronger motor
++            rm_drive(g_rm[0], ^CHHapticEngine*{ return [h createEngineWithLocality:GCHapticsLocalityDefault]; }, l > r ? l : r, now);
++            rm_stop(g_rm[1]);
++        }
++    } else { rm_stop(g_rm[0]); rm_stop(g_rm[1]); }
++    if (phone) {
++        g_rm[2].name = "phone"; g_rm[2].sharp = 0.5f;
++        rm_drive(g_rm[2], ^CHHapticEngine*{
++            if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics) {
++                fprintf(stderr, "[rumble] this device has no haptics (simulator or iPad)\n");
++                return nil;
++            }
++            NSError* e = nil;
++            return [[CHHapticEngine alloc] initAndReturnError:&e];
++        }, l > r ? l : r, now);
++    } else rm_stop(g_rm[2]);
++    const uint64_t k = ++g_rm_posts;
++    if ((k & (k - 1)) == 0)
++        fprintf(stderr, "[rumble] #%llu target=%s left=%u right=%u\n", (unsigned long long)k, target, left, right);
++}
++void rm_stop_all() {   // controller removed, or the game stopped asking
++    if (!g_rq) return;
++    dispatch_async(g_rq, ^{ rm_reset(g_rm[0]); rm_reset(g_rm[1]); g_rm_owner = nil; });
++}
++// Game thread: cheap unless the request changed or the 3 s pattern needs renewing.
++void rm_request(GCController* ctl, uint16_t left, uint16_t right) {
++    static std::once_flag once;
++    std::call_once(once, [] { g_rq = dispatch_queue_create("bo2.rumble", DISPATCH_QUEUE_SERIAL); });
++    const uint32_t packed = (uint32_t)left | ((uint32_t)right << 16);
++    const double now = rm_now();
++    if (packed == g_rm_last.load() && (packed == 0 || now - g_rm_last_t.load() < 1.0)) return;
++    g_rm_last.store(packed); g_rm_last_t.store(now);
++    dispatch_async(g_rq, ^{ rm_apply(ctl, left, right); });
++}
++}  // namespace
++
+ extern "C" void ios_touch_pad(unsigned buttons, bool aim, bool fire, float lx, float ly, float rx, float ry) {
+     Gamepad sample{(uint16_t)buttons, (uint8_t)(aim ? 255 : 0), (uint8_t)(fire ? 255 : 0),
+                    axe(lx), axe(ly), axe(rx), axe(ry)};
+@@ -212,10 +346,20 @@ extern "C" uint64_t bo2_pace_clock() {
+     return std::chrono::duration_cast<std::chrono::nanoseconds>(
+         std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
++static bool fullInputTrace() {
++    static const bool full = bo2_env_on("BO2_FULL_FRAME_TRACE");
++    return full;
++}
+ extern "C" void bo2_pace_report(int user, int mode, int picked, int calls, uint64_t ns) {
+     static uint64_t frame = 0;
+-    fprintf(stderr, "[pace] %llu %d %d %d %d %.3f\n",
+-            (unsigned long long)++frame, user, mode, picked, calls, double(ns) / 1000000.);
++    ++frame;
++    if (!fullInputTrace() && frame != 1 && frame % 600 != 0) return;
++    static uint64_t lastFrame = 0, lastClock = 0;   // PERF-099: passes per second since the previous line
++    const uint64_t clock = bo2_pace_clock();
++    const double rate = lastClock && clock > lastClock ? double(frame - lastFrame) * 1e9 / double(clock - lastClock) : 0;
++    lastFrame = frame; lastClock = clock;
++    fprintf(stderr, "[pace] %llu %d %d %d %d %.3f rate=%.1f/s\n",
++            (unsigned long long)frame, user, mode, picked, calls, double(ns) / 1000000., rate);
+ }
+ 
+ // The counters use guest frame-loop iterations, which can differ from rendered frames.
+@@ -295,7 +439,7 @@ static bool pullRightStick(Gamepad& pad) {
+     if (!std::isfinite(distance) || distance > 0.19 || hand >= 32767) return false;
+     static uint64_t lastRangeLog = 0;
+     uint64_t sampleTime = bo2_pace_clock()/1000000;
+-    if (sampleTime - lastRangeLog >= 200) {
++    if (fullInputTrace() && sampleTime - lastRangeLog >= 200) {
+         fprintf(stderr, "[assist-range] %llu %d %.1f %.5f\n",
+                 (unsigned long long)sampleTime, int(fromNative), view[0], distance);
+         lastRangeLog = sampleTime;
+@@ -343,14 +487,14 @@ extern "C" uint32_t bo2_pad_etat(uint32_t idx, uint8_t out[16]) {
+     bool active = physical && (combined.lt > 30 || steering) && pullRightStick(combined);
+     if (active != wasActive) {
+         ++g_paquet;
+-        fprintf(stderr, "[pad-friction] active=%d\n", active);
++        if (fullInputTrace()) fprintf(stderr, "[pad-friction] active=%d\n", active);
+         wasActive = active;
+     }
+     static int lastOutX = 0, lastOutY = 0;
+     if (combined.rx != lastOutX || combined.ry != lastOutY) ++g_paquet;
+     lastOutX = combined.rx;
+     lastOutY = combined.ry;
+-    if (enabled && g_ctl && !g_script_actif) {
++    if (enabled && g_ctl && !g_script_actif && fullInputTrace()) {
+         static int previous[] = {65536, 65536, 65536, 65536, -1, -1};
+         int sample[] = {rawX, rawY, combined.rx, combined.ry, active, combined.lt};
+         if (std::memcmp(previous, sample, sizeof sample)) {
+@@ -390,16 +534,20 @@ extern "C" uint32_t bo2_pad_capacites(uint32_t idx, uint8_t out[20]) {
+     return kSucces;
+ }
+ 
+-// XInputSetState : la vibration. Pas encore rendue (CHHapticEngine) ; comptee pour le temoin.
++// XInputSetState : la vibration (PERF-2). Rendue par rm_request ci-dessus : poignees de la manette, ou le telephone
++// quand aucune manette n'est branchee et que BO2DeviceRumble est active. Comptee pour le temoin.
+ extern "C" uint32_t bo2_pad_vibrer(uint32_t idx, uint16_t gauche, uint16_t droite) {
+     initialiser();
+     static uint64_t n = 0;
+     const uint64_t k = (gauche || droite) ? ++n : 0;
+     if (k && (k & (k - 1)) == 0)
+-        fprintf(stderr, "[PAD] vibration #%llu demandee (%u, %u), pas encore rendue\n",
+-                (unsigned long long)n, gauche, droite);
+-    std::lock_guard<std::mutex> lk(g_mu);
+-    return (idx == 0 && g_branchee) ? kSucces : kNonBranchee;
++        fprintf(stderr, "[PAD] vibration #%llu demandee (%u, %u)\n", (unsigned long long)n, gauche, droite);
++    GCController* ctl = nil;
++    bool connected;
++    { std::lock_guard<std::mutex> lk(g_mu);
++      ctl = g_ctl; connected = idx == 0 && g_branchee; }
++    if (idx == 0) rm_request(ctl, gauche, droite);
++    return connected ? kSucces : kNonBranchee;
+ }
+ 
+ // Le top du script : appele par le runtime au [DB-LOADXFILE] de la carte mesuree.
+diff --git a/runtime/win32/BO2Diag.h b/runtime/win32/BO2Diag.h
+new file mode 100644
+index 0000000..c93255d
+--- /dev/null
++++ b/runtime/win32/BO2Diag.h
+@@ -0,0 +1,84 @@
++#pragma once
++// BO2_DIAG: one switch for the runtime's diagnostic chatter.
++//
++// Release default (BO2_DIAG unset or 0): hot-path and periodic diagnostic lines are not formatted or written, and the
++// stack watch thread is not started. BO2_DIAG=1 restores the full output. On a phone the host turns the environment
++// variable on when the NSUserDefaults key BO2_DIAG is set (launch argument "-BO2_DIAG YES" does that).
++//
++// Error reporting is not touched: lines whose tag is not in the list below always print, and so does every
++// OutputDebugString text the game itself raises as an error. This header is included first in each runtime
++// translation unit that opts in; it redefines fprintf for them so that the many call sites need no edit.
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++static inline bool bo2_diag_on() {
++    static const bool on = [] { const char *e = getenv("BO2_DIAG"); return e && atoi(e) != 0; }();
++    return on;
++}
++
++// Tags that are written per frame, per import or on a timer. [PRESENT], [FPS], [fps-link], [touch], [EXIT], [CRASH],
++// [JOURNAL], [unc-*] and every error line stay out of this list on purpose, and so do the already sampled [pace],
++// [stick], [frame-prep], [frame-ready], [frame-submit] and [render-pump] lines that the launcher's Share FPS Log reads.
++static inline bool bo2_log_hot_tag(const char *fmt) {
++    static const char *const kHot[] = {
++        "IMPORT", "IMP-HASH", "CADENCE", "FRAME-HANDSHAKE", "D3D-DRAW", "SRV", "SRV4", "ReadFile", "SetEvent", "WFSO", "GSC-RATE",
++        "VM-ENTER", "TICK-RATE", "SHADER-BOUND", "NODELINK", "VB-COPIE", "XAUDIO", "POCHOIR",
++        "CISEAU", "DEPTH-DSV", "SCREEN-CLEAR", "SKIP-WHY", "LAST", "D3D-PRESENT", "SetThreadPriority",
++        "CreateThread", "thread", "CFN", "HS", "REPUMP", "ORPHTREND", "REGTETE", "REGKIDS", "HORLOGE",
++        "SNDPOOL", "SAMPLER", "DSV-TAILLE", "BI-TRACE", "RSQRTPS"};
++    // [gfx] also carries real errors, so only these periodic statistics are named in full.
++    static const char *const kHotPrefix[] = {"[gfx] real draws", "[gfx] textures:", "[gfx] screen painters",
++                                             "[gfx] CopyResource", "[gfx] REAL IMAGE"};
++    if (!fmt || fmt[0] != '[') return false;
++    for (const char *prefix : kHotPrefix)
++        if (!strncmp(fmt, prefix, strlen(prefix))) return true;
++    size_t n = 0;
++    while (fmt[1 + n] && fmt[1 + n] != ']' && fmt[1 + n] != ' ' && fmt[1 + n] != '#') ++n;
++    for (const char *tag : kHot)
++        if (strlen(tag) == n && memcmp(tag, fmt + 1, n) == 0) return true;
++    return false;
++}
++
++#ifdef __GNUC__
++__attribute__((format(printf, 2, 3)))
++#endif
++static inline int bo2_fprintf(FILE *f, const char *fmt, ...) {
++    if (f == stderr && !bo2_diag_on() && bo2_log_hot_tag(fmt)) return 0;
++    va_list ap;
++    va_start(ap, fmt);
++    const int r = vfprintf(f, fmt, ap);
++    va_end(ap);
++    return r;
++}
++#define fprintf bo2_fprintf
++
++// OutputDebugString text from the game. With BO2_DIAG off, known per-frame noise is dropped and any other text that
++// repeats is shown 20 times and then once per 100 repeats, so real errors still surface.
++static inline bool bo2_dbgstr_wanted(const char *text) {
++    if (bo2_diag_on()) return true;
++    const char *t = text;
++    while (*t == ' ' || *t == '\t') ++t;
++    if (!strncmp(t, "QQTECH:", 7) || !strncmp(t, "Redundant asset while loading", 29) ||
++        !strncmp(t, "Found the MTX content", 21) || !strncmp(t, "GUMP(", 5) ||
++        (!strncmp(t, "used ", 5) && strstr(t, " MB memory in DB alloc")))
++        return false;
++    // Nothing but digits and white space (the game prints bare counters), or the bare words UNK and APK.
++    bool digits = true;
++    for (const char *p = t; *p; ++p)
++        if ((*p < '0' || *p > '9') && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') { digits = false; break; }
++    if (digits || !strcmp(t, "UNK") || !strcmp(t, "APK")) return false;
++    uint64_t h = 1469598103934665603ull;
++    for (const char *p = t; *p; ++p) h = (h ^ (unsigned char)*p) * 1099511628211ull;
++    struct Slot { uint64_t hash; uint32_t count; };
++    static Slot slots[256];
++    static std::mutex lock;
++    std::lock_guard<std::mutex> guard(lock);
++    Slot &s = slots[h & 255];
++    if (s.hash != h) { s.hash = h; s.count = 0; }
++    const uint32_t n = ++s.count;
++    return n <= 20 || (n % 100) == 0;
++}
+diff --git a/runtime/win32/guest_monitor.h b/runtime/win32/guest_monitor.h
+index da58246..dd87393 100644
+--- a/runtime/win32/guest_monitor.h
++++ b/runtime/win32/guest_monitor.h
+@@ -12,6 +12,25 @@
+ // Le moniteur invite est celui que la presentation Metal reproduit : 16:9 a pixels
+ // carres (metal_backend.mm met l'image de l'invite a l'echelle UNIFORMEMENT, bandes
+ // en plein ecran 16:10), c'est-a-dire le seul mode que DXGI annonce.
++//
++// BO2_RES_SCALE (default 1.0) shrinks that one monitor, and with it the game's backbuffer, every render target the game
++// sizes from it, and the Metal drawable (which follows the guest backbuffer). The launcher's Performance Mode sets 0.85,
++// which gives 1088x612. The engine drops every display mode under 800x600 (the filter at 0x428177 in all three
++// executables compares width < 800 or height < 600), so 16:9 cannot go below height 600; with 960x540 (0.75) the game
++// stops in R_Init with "DirectX returned an unrecoverable error". The scale is therefore clamped to 0.84 (1076x604).
++// The value is read once, on first use.
++#include <cmath>
+ #include <cstdint>
+-constexpr uint32_t kGuestMonitorW = 1280;
+-constexpr uint32_t kGuestMonitorH = 720;
++#include <cstdlib>
++static inline double bo2_guest_scale() {
++    static const double s = [] {
++        const char *e = getenv("BO2_RES_SCALE");
++        const double v = e ? atof(e) : 1.0;
++        return v > 1.0 || v <= 0.0 ? 1.0 : (v < 0.84 ? 0.84 : v);
++    }();
++    return s;
++}
++static inline uint32_t bo2_guest_monitor_w() { static const uint32_t w = (uint32_t)(std::lround(1280 * bo2_guest_scale() / 2) * 2); return w; }
++static inline uint32_t bo2_guest_monitor_h() { static const uint32_t h = (uint32_t)(std::lround(720 * bo2_guest_scale() / 2) * 2); return h; }
++#define kGuestMonitorW bo2_guest_monitor_w()
++#define kGuestMonitorH bo2_guest_monitor_h()
+diff --git a/runtime/win32/kernel32_impl.cpp b/runtime/win32/kernel32_impl.cpp
+index 00b32b2..18fb0e2 100644
+--- a/runtime/win32/kernel32_impl.cpp
++++ b/runtime/win32/kernel32_impl.cpp
+@@ -20,6 +20,7 @@
+ #define _XOPEN_SOURCE 700          // macOS: enable the ucontext coroutine routines
+ #define _DARWIN_C_SOURCE           // ...while keeping the Darwin malloc/extensions
+ #include "win32_shim.h"
++#include "BO2Diag.h"
+ #include "bo2_getenv.h"
+ #include "bo2_hot.h"
+ #include "diag_counter.h"      // P660/C14 : compteurs de diagnostic sans verrou
+@@ -4301,9 +4302,11 @@ static void impl_PulseEvent(State& s) {
+         // et `wake_at`, eux, sont ecrases par la passe de reveil.
+         //
+         // Rayon d'action MESURE, pas suppose : sur tout un run, un seul handle a
+-        // Pulse > 0 -- 0x10028, le pool d'ouvriers de rendu. Opt-in tant qu'un
+-        // A/B n'a pas parle, meme discipline que BO2_PULSE_SEQ et BO2_WFSO_REALMS.
+-        static const bool inwait = bo2_env_on("BO2_PULSE_INWAIT");
++        // Pulse > 0 -- 0x10028, le pool d'ouvriers de rendu.
++        // A/B 2026-12-10 (multi, killcams forcees, M1) : sans, 8-15 img/s des la
++        // premiere killcam et jusqu'a la fin ; avec, 50-55 tout du long. Actif par
++        // defaut ; BO2_PULSE_INWAIT=0 rend l'ancien comportement. (adrbn/bo2-mac 15287da)
++        static const bool inwait = bo2_env_on("BO2_PULSE_INWAIT", true);
+         GThread* self = (g_cur >= 0 && g_cur < (int)sched_nthreads())
+                       ? g_threads[g_cur] : nullptr;
+         for (size_t i = 0, n = sched_nthreads(); i < n; i++) {   // P651/C6 : jamais la fin du vecteur
+@@ -4671,6 +4674,24 @@ static void impl_WaitForSingleObject(State& s) {
+ 
+ static void impl_ExitThread(State& s) {
+     uint32_t code = win32_arg(s, 0);
++#if defined(BO2_TARGET_MPS) || defined(BO2_TARGET_ZMS)
++    // TOWN-1: a CRT thread (_beginthreadex -> _callthreadstartex -> _endthreadex) ends through ExitThread. The
++    // guest threads are coroutines that run ON THE SCHEDULER'S HOST THREAD, so the old bare pthread_exit() below
++    // ended the scheduler thread itself: every guest thread froze for good ("[SPIN] pthread_kill -> No such
++    // process ... le thread hote de l'ordonnanceur a FINI", tid 17 = the 0xa74eb0 resolver thread of the Town
++    // freeze on the phone). Retire the coroutine the way thread_trampoline retires one whose proc returned
++    // (status DONE, never resumed; the slot is recycled once the guest closes the handle).
++    // BO2_EXITTHREAD_LEGACY=1 brings the old behaviour back. The main thread (tid 0) keeps it too.
++    static const bool legacy = bo2_getenv("BO2_EXITTHREAD_LEGACY") != nullptr;
++    if (!legacy && g_cur != 0) {
++        GThread* t = g_threads[g_cur];
++        win32_report_orphaned_events(g_cur);
++        fprintf(stderr, "[thread] DONE proc=0x%08x (tid %d) via ExitThread(%u)\n", t->proc, (int)g_cur, code);
++        t->status = T_DONE;
++        if (t->hosted) pthread_exit((void*)(uintptr_t)code);   // its own host thread: that one may end
++        for (;;) coop_yield();                                  // never resumes (status DONE)
++    }
++#endif
+     pthread_exit((void*)(uintptr_t)code);
+     // never reached
+ }
+@@ -6052,7 +6073,7 @@ static void impl_OutputDebugStringA(State& s) {
+         if (buf[i] == 0) break;
+     }
+     buf[1023] = 0;
+-    fprintf(stderr, "[OutputDebugString] %s\n", buf);
++    if (bo2_dbgstr_wanted(buf)) fprintf(stderr, "[OutputDebugString] %s\n", buf);
+     // 🎯 The GSC pool-exhaustion errors arrive here as ONE multi-line string
+     // ("server script runtime error\nexceeded maximum …\nTerminal script error").
+     // This is the only point guaranteed to be on the failing path — the
+@@ -7710,7 +7731,8 @@ static void bo2_start_stack_watch(void) {
+     bool expected = false;
+     if (!started.compare_exchange_strong(expected, true)) return;
+     const char* e = bo2_getenv("BO2_STACK_WATCH");
+-    const int secs = e ? atoi(e) : 20;
++    // Off unless BO2_DIAG is set (or BO2_STACK_WATCH names an interval): it only reports.
++    const int secs = e ? atoi(e) : (bo2_diag_on() ? 20 : 0);
+     if (secs <= 0) return;
+     std::thread([secs] {
+         for (;;) {
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+index 9846418..0d73f6c 100644
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -10,6 +10,7 @@
+ //   - WSOCK32/WS2_32: → BSD sockets (if online ever matters)
+ //   - GDI32/ADVAPI32/ole32/SHELL32/etc: → mostly stubbable
+ #include "win32_shim.h"
++#include "BO2Diag.h"
+ #include "bo2_getenv.h"
+ #include "guest_monitor.h"
+ #include "diag_counter.h"      // P661/C15
+@@ -25,6 +26,7 @@
+ #include <chrono>
+ #include <mutex>               // g_d3d_mu, the D3D11 device lock (P651)
+ #include <sys/stat.h>          // mkdir, for BO2_MSL_DUMP
++#include <dirent.h>            // steam_dlc_zone_present
+ 
+ extern "C" {
+     uint32_t win32_mem_read32(uint32_t a);
+@@ -727,6 +729,7 @@ extern "C" void gfx_real_draw(const GfxDraw* d);
+ // Declared at FILE scope: a block-scope extern inside an extern "C"
+ // function inherits C linkage and silently fails to link.
+ extern "C" void gfx_real_frame_end();
++extern "C" int gfx_frame_cap();                         // PERF-2 : plafond d'images demande par l'hote, 0 = aucun
+ extern "C" double gfx_refresh_hz();                     // P773 : rafraîchissement de l'écran (metal_backend.mm)
+ extern "C" void bo2_attendre_jusqua_ns(uint64_t echeance); // P773 : attente réelle (kernel32_impl.cpp)
+ extern "C" void gfx_register_rendertarget(uint32_t obj, uint32_t w, uint32_t h,
+@@ -774,7 +777,7 @@ extern "C" uint32_t gfx_draw_record_size(void) { return (uint32_t)sizeof(GfxDraw
+ // Last PSSetShaderResources seen, so a draw with no texture can be attributed to the
+ // bind rather than to the lookup.
+ static uint32_t g_last_srv_start = 0, g_last_srv_num = 0, g_last_srv_obj = 0;
+-static float g_vp_now[6] = {0.f, 0.f, kGuestMonitorW, kGuestMonitorH, 0.f, 1.f};
++static float g_vp_now[6] = {0.f, 0.f, (float)kGuestMonitorW, (float)kGuestMonitorH, 0.f, 1.f};
+ static uint32_t g_ui_vscb0 = 0;
+ static uint32_t g_ui_topo = 4;     // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+ static uint32_t g_ui_ring_off = 0;
+@@ -2265,6 +2268,48 @@ static void impl_SteamGameServer_Shutdown(State& s) {
+ 
+ // Decode a Steam vtable-method sentinel and answer it. Returns false if `addr`
+ // is not a Steam sentinel (caller continues normal dispatch).
++// ISteamApps::BIsDlcInstalled (adrbn/bo2-mac 2e4edd7, UPSTREAM-103). "Installed" here used to mean what the sealed receipt or the
++// launcher listed, and the launcher lists only Nuketown (219091, and only with its files present, InstalledContent.h): an owned
++// pack of the other four stayed unauthorised although the in-app download installs the depots of every owned DLC. The game asks
++// about 219097 / 219098 / 219101 / 219103 in MP and 219096 / 219099 / 219102 / 219104 in ZM (219092 the Zombies Nuketown pack) = content packs 16 / 32 / 64 / 128 = zones dlc1 .. dlc4 (simulator log: "ContentPack
++// initialized: pack '16' MENU_DLC1_MAPS", then "Could not find zone ...\dlc1_load_mp.ff"). A pack is installed when the account owns it
++// AND its load zone is in the game folder (zone/ or a folder below it, as InstalledContent.h looks): an owned pack without its files
++// stays unauthorised, as before, so the menus never offer maps that cannot load. Nuketown keeps its own check; any other owned id
++// follows ownership (upstream's rule). Logged once per app id: [STEAM-DLC] <id> owned <o> installed <i> files <f> -> <answer>.
++static bool steam_dlc_zone_present(const char* name) {
++    const char* root = getenv("BO2_GAME_DIR");
++    if (!root || !*root) return false;
++    auto regular = [](const std::string& f) { struct stat st; return stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0; };
++    const std::string zone = std::string(root) + "/zone";
++    if (regular(zone + "/" + name)) return true;
++    if (DIR* d = opendir(zone.c_str())) {
++        int n = 0; bool found = false;
++        while (dirent* e = readdir(d)) {
++            if (e->d_name[0] == '.' || ++n > 64) continue;
++            if (regular(zone + "/" + e->d_name + "/" + name)) { found = true; break; }
++        }
++        closedir(d);
++        return found;
++    }
++    return false;
++}
++static bool steam_dlc_answer(uint32_t id, bool owned, bool installed) {
++    static const struct { uint32_t id; const char* mp; const char* zm; } kPacks[] = {
++        {219097u, "dlc1_load_mp.ff", "dlc1_load_zm.ff"}, {219098u, "dlc2_load_mp.ff", "dlc2_load_zm.ff"},
++        {219101u, "dlc3_load_mp.ff", "dlc3_load_zm.ff"}, {219103u, "dlc4_load_mp.ff", "dlc4_load_zm.ff"},
++        // Zombies asks its own five ids (simulator, ZM start): the packs in the same order, dlc0 = 219092 (the Nuketown pack)
++        {219092u, "dlc0_load_mp.ff", "dlc0_load_zm.ff"}, {219096u, "dlc1_load_mp.ff", "dlc1_load_zm.ff"},
++        {219099u, "dlc2_load_mp.ff", "dlc2_load_zm.ff"}, {219102u, "dlc3_load_mp.ff", "dlc3_load_zm.ff"},
++        {219104u, "dlc4_load_mp.ff", "dlc4_load_zm.ff"}};
++    bool files = false, pack = false;
++    for (const auto& k : kPacks) if (k.id == id) { pack = true; files = steam_dlc_zone_present(k.mp) || steam_dlc_zone_present(k.zm); }
++    const bool by_ownership = owned && id != 219091u && !bo2_env_on("BO2_DLC_INSTALLED_ONLY") && (!pack || files);
++    const bool answer = installed || by_ownership;
++    static DiagCounter<6> seen;   // 64 app ids, no lock (can be called from a hosted thread)
++    if (seen.bump(id) == 0) fprintf(stderr, "[STEAM-DLC] %u owned %d installed %d files %d -> %d\n", id, (int)owned, (int)installed, (int)files, (int)answer);
++    return answer;
++}
++
+ extern "C" bool steam_vtbl_dispatch(State& s, uint32_t addr) {
+     if ((addr & 0xFF000000u) != STEAM_VTBL_BASE) return false;
+     int iface = (int)((addr >> 8) & 0xFF);
+@@ -2301,7 +2346,10 @@ extern "C" bool steam_vtbl_dispatch(State& s, uint32_t addr) {
+         }
+         if (iface==IF_APPS && slot==0) { ret(provider.ownsApp(provider.context,kSteamAppId),0); return true; }
+         if (iface==IF_APPS && slot==6) { ret(provider.ownsApp(provider.context,win32_mem_read32(esp+4)),1); return true; }
+-        if (iface==IF_APPS && slot==7) { ret(provider.dlcInstalled(provider.context,win32_mem_read32(esp+4)),1); return true; }
++        if (iface==IF_APPS && slot==7) {   // UPSTREAM-103 (adrbn/bo2-mac 2e4edd7): DLC follows ownership, see steam_dlc_answer
++            const uint32_t id=win32_mem_read32(esp+4);
++            ret(steam_dlc_answer(id,provider.ownsApp(provider.context,id),provider.dlcInstalled(provider.context,id)),1); return true;
++        }
+         if (iface==IF_UTILS && slot==9) { ret(kSteamAppId,0); return true; }
+         if (iface==IF_USER && slot==20) {
+             const uint32_t data=win32_mem_read32(esp+4),size=win32_mem_read32(esp+8);
+@@ -2378,7 +2426,10 @@ extern "C" bool steam_vtbl_dispatch(State& s, uint32_t addr) {
+         }
+         if (iface == IF_APPS && slot == 0) { ret(r.sub(r.apps, kSteamAppId), 0); return true; }
+         if (iface == IF_APPS && slot == 6) { ret(r.sub(r.apps, win32_mem_read32(esp + 4)), 1); return true; }
+-        if (iface == IF_APPS && slot == 7) { ret(r.dlc(r.apps, win32_mem_read32(esp + 4)), 1); return true; }
++        if (iface == IF_APPS && slot == 7) {   // UPSTREAM-103 (adrbn/bo2-mac 2e4edd7)
++            const uint32_t id = win32_mem_read32(esp + 4);
++            ret(steam_dlc_answer(id, r.sub(r.apps, id), r.dlc(r.apps, id)), 1); return true;
++        }
+     }
+ 
+     // Arity (the ABI of the interface) of every method, from Valve's public Steamworks headers by
+@@ -4017,10 +4068,24 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+         // écran à 60 Hz, du CPU pour des images jamais vues, donc de la chaleur et le bridage du Mac. Intervalle
+         // minimal entre deux Present = SyncInterval / rafraîchissement : l'effet d'une file DXGI pleine, sans
+         // en imiter la grille (une image en retard ne fait pas attendre la trame suivante).
+-        if (const uint32_t sync = arg(1)) {
++        // PERF-2 : le plafond de l'hote (chaleur, economie d'energie, mode Performance) agit ici aussi : l'intervalle entre
++        // deux Present est le plus grand de SyncInterval / rafraichissement et 1 / plafond, meme quand SyncInterval vaut 0.
++        // L'attente cede aux autres coroutines et le fil ordonnanceur dort (P796) : le jeu ne tourne pas dans le vide.
++        const uint32_t sync = arg(1);
++        const int plafond = gfx_frame_cap();
++        {
++            static int dernier_plafond = 0;
++            if (plafond != dernier_plafond) {
++                fprintf(stderr, "[frame-limit] plafond=%d (avant %d) SyncInterval=%u\n", plafond, dernier_plafond, sync);
++                dernier_plafond = plafond;
++            }
++        }
++        if (sync || plafond > 0) {
+             static uint64_t prochaine = 0, attendu_ns = 0, n = 0;
+             const double hz = gfx_refresh_hz();
+-            const uint64_t periode = (uint64_t)(1e9 * (sync < 4 ? sync : 4) / hz);
++            const uint64_t periode_sync = sync ? (uint64_t)(1e9 * (sync < 4 ? sync : 4) / hz) : 0;
++            const uint64_t periode_cap = plafond > 0 ? 1000000000ull / (uint64_t)plafond : 0;
++            const uint64_t periode = periode_sync > periode_cap ? periode_sync : periode_cap;
+             const uint64_t avant = bo2_mono_ns(), echeance = prochaine;
+             const uint64_t now = echeance > avant ? echeance : avant;   // fin de l'attente ci-dessous
+             attendu_ns += now - avant;
+@@ -5031,7 +5096,8 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+             static uint32_t draws = 0;
+             // First 40 in full, then every 1000: the cap alone made the total
+             // unreadable (it looked pinned at 40 once draws finally started).
+-            if (draws < 40 || draws % 1000 == 0)
++            static const bool traceDraws = bo2_env_on("BO2_FULL_FRAME_TRACE");
++            if (traceDraws && (draws < 40 || draws % 1000 == 0))
+                 // [esp] = guest return address of the vtbl call — identifies WHICH
+                 // backend function issues this draw (the working example to trace
+                 // backwards from: only the bg quad is ever drawn, LUI never emits).
+@@ -5764,7 +5830,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 if (!so) break;
+                 static const int dump = bo2_getenv("BO2_SHADER_DUMP") ? 1 : 0;
+                 static std::unordered_map<uint32_t,int> bound;
+-                if (!bound[so]++ && dump)
++                if (dump && !bound[so]++)
+                     fprintf(stderr, "[SHADER-BOUND] %s obj=%08x distinct bound=%zu"
+                                     " (created=%zu)\n",
+                             slot == 9 ? "PS" : "VS", so, bound.size(), g_sh_obj.size());
+@@ -5807,7 +5873,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         // already cost this project three bugs. Printing the SRV
+                         // ids NEXT TO the resources they resolve to separates them
+                         // in one line; the resolved ids alone cannot. BO2_WEBM=1.
+-                        if (bo2_getenv("BO2_WEBM") && nn >= 4 && st0 == 0) {
++                        if (nn >= 4 && st0 == 0 && bo2_getenv("BO2_WEBM")) {
+                             static uint32_t nsrv = 0;
+                             if (++nsrv <= 6 || (nsrv % 4000) == 0) {
+                                 fprintf(stderr, "[SRV4 #%u] start=%u num=%u |", nsrv, st0, nn);
+@@ -5821,22 +5887,18 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                             }
+                         }
+                      }
+-                     if (g_track && arg(1) == 0) {
+-                        uint32_t pp = arg(3);
+-                        uint32_t srv = pp ? win32_mem_read32(pp) : 0;
+-                        auto s = g_geo_srv.find(srv);
+-                        g_geo_ps_tex = (s != g_geo_srv.end()) ? s->second : 0;
+-                        // (the slot array itself is filled above, for EVERY StartSlot)
+-                        // The text draws reported tex=0, i.e. this lookup misses.
+-                        // Distinguish the three possible causes instead of guessing:
+-                        // no SRV bound at all, an SRV we never saw created, or an
+-                        // SRV whose resource is a texture we have no pixels for.
+-                        static uint32_t nmiss = 0, nhit = 0, nnull = 0;
+-                        if (!srv) nnull++; else if (g_geo_ps_tex) nhit++; else nmiss++;
+-                        if (((nmiss + nhit + nnull) % 2000) == 1)
+-                            fprintf(stderr, "[SRV] bind hits=%u misses(unknown SRV)=%u "
+-                                            "null=%u (srv objs known=%zu)\n",
+-                                    nhit, nmiss, nnull, g_geo_srv.size());
++                     if (g_track && g_last_srv_start == 0 && g_last_srv_num != 0) {
++                        // PSSetShaderResources already resolved slot zero above.
++                        g_geo_ps_tex = g_pstex[0];
++                        static const bool trace = bo2_env_on("BO2_FULL_FRAME_TRACE");
++                        if (trace) {
++                            static uint32_t misses = 0, hits = 0, nulls = 0;
++                            if (!g_last_srv_obj) ++nulls;
++                            else if (g_geo_ps_tex) ++hits;
++                            else ++misses;
++                            if ((misses + hits + nulls) % 2000 == 1)
++                                fprintf(stderr, "[SRV] bind hits=%u misses=%u null=%u\n", hits, misses, nulls);
++                        }
+                      } break;
+             case 18: if (g_track) {              // IASetVertexBuffers(Start,Num,ppVB,pStrides,pOffsets)
+                         // ⚠️ THIS IGNORED StartSlot AND ONLY EVER READ ppVB[0].
+diff --git a/runtime/win32/win32_runtime.cpp b/runtime/win32/win32_runtime.cpp
+index 75a2539..4f1fc86 100644
+--- a/runtime/win32/win32_runtime.cpp
++++ b/runtime/win32/win32_runtime.cpp
+@@ -9,6 +9,7 @@
+ // This is the runtime that the real port uses. It replaces the per-tranche
+ // runtimes with a single, extensible framework.
+ #include "remill/Arch/X86/Runtime/State.h"
++#include "BO2Diag.h"
+ #include "bo2_getenv.h"
+ #include "bo2_hot.h"
+ #include "win32_shim.h"
+@@ -15664,6 +15665,11 @@ void register_jump_target(uint32_t va, BlockFn fn) {
+ // [RUNAWAY] ; detail dans tools/extra_lifted_vas_wave52.txt.
+ #include "extra_lifted_vas_wave52.inc"
+ #endif
++#ifdef BO2_INTERP_LIFTED
++// UPSTREAM-103 (adrbn/bo2-mac a578881): blocks the game ran through the interpreter, translated ahead of time by
++// tools/lift-fold/interp-lift.sh; the generated list sits beside the object the link adds (tools/link/link.py).
++#include "interp_lifted_vas.inc"
++#endif
+ #undef BO2_EXTRA_LIFTED
+ 
+ // Forward declarations at FILE scope — the WNDPROC probe and the indirect-call
+@@ -15815,6 +15821,9 @@ static void register_extra_lifted() {
+ #include "extra_lifted_vas_wave51.inc"
+ #include "extra_lifted_vas_wave52.inc"
+ #endif
++#ifdef BO2_INTERP_LIFTED
++#include "interp_lifted_vas.inc"
++#endif
+ #undef BO2_EXTRA_LIFTED
+ }
+ 
+@@ -16402,7 +16411,7 @@ static void win32_dispatch_import_corps(State& state, uint32_t iat_va) {
+                    win32_mem_read32(state.gpr.rsp.dword + 4u),
+                    win32_mem_read32(state.gpr.rsp.dword + 8u));
+     // log the call (find the import name)
+-    if (g_import_call_count < MAX_IMPORT_LOG) {
++    if (g_import_call_count < MAX_IMPORT_LOG && bo2_diag_on()) {
+         const char* name = "?";
+         const char* dll = "?";
+         for (int i = 0; iat_table[i].iat_va != 0; i++) {

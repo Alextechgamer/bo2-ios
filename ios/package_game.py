@@ -83,7 +83,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                   GENERATE_INFOPLIST_FILE="YES",
                   INFOPLIST_KEY_UILaunchScreen_Generation="YES",INFOPLIST_KEY_UIRequiresFullScreen="YES",
                   INFOPLIST_KEY_UISupportedInterfaceOrientations="UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
-                  CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.1",IPHONEOS_DEPLOYMENT_TARGET="16.0",
+                  CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.8.21",IPHONEOS_DEPLOYMENT_TARGET="16.0",
                   SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h",
                   CLANG_CXX_LANGUAGE_STANDARD="c++17")
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
@@ -114,6 +114,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         for name in ("RunMemory.h","UNCMatchHost.h","UNCHost.h","UNCHostLAN.h","UNCHostForm.h","UNCJoin.h","UNCMatchMenu.inc","UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCQuickJoin.h","UNCFlow.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
         for name in ("GameFileImport.h","GameFileImport.m"): shutil.copyfile(src/name,stage/name)
         for name in ("LocalContent.h","LocalContent.m","BO2CustomMap.h","BO2CustomMap.m","BO2HijackedMap.h"): shutil.copyfile(src/name,stage/name)
+        for name in ("BO2FrameCap.h","BO2TouchSprint.h","RunLogs.h"): shutil.copyfile(src/name,stage/name)
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")
         shutil.copyfile(src/"SteamRuntimeProvider.h",stage/"SteamRuntimeProvider.h")
         shutil.copyfile(src/"SwiftBridge.h",stage/"SwiftBridge.h")
@@ -146,6 +147,9 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(artwork / "Launcher.jpg", app / "Artwork" / "Launcher.jpg")
         for name in ("Campaign", "Multiplayer", "Zombies"):
             shutil.copyfile(artwork / f"{name}.png", app / "Artwork" / f"{name}.png")
+        # The session logs (Documents/Logs) show up in the Files app, so a player can send one in.
+        info["UIFileSharingEnabled"] = True
+        info["LSSupportsOpeningDocumentsInPlace"] = True
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
         info["NSMotionUsageDescription"] = "Use device rotation to aim when gyro aiming is enabled."
         info["BO2UNCJoiningEnabled"] = unc_joining

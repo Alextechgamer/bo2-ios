@@ -418,3 +418,4 @@ struct SteamLaunchOption: Codable, Hashable, Sendable {
         return options
     }
 }
+

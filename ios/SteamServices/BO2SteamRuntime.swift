@@ -114,6 +114,7 @@ final class BO2SteamRuntime: NSObject {
         try Task.checkCancellation()
         guard SteamSignIn.revision == revision, case .ready(let snapshot) = services.state,
               snapshot.steamID == services.session.steamID else { throw SteamError.disconnected }
+        // The full ownership list, including DLC the games browser hides: the game asks about each pack.
         let owned = try await SteamLibraryFetcher(session: services.session).fetchOwnedAppIDs()
         guard SteamSignIn.revision == revision, services.session.steamID == snapshot.steamID else {
             throw SteamError.disconnected

@@ -74,8 +74,9 @@ final class BO2GameDownload: NSObject {
         let account = session.steamID, revision = SteamSignIn.revision
         let fetcher = SteamLibraryFetcher(session: session)
         let downloader = DepotDownloader(session: session)
+        // DLC the account owns is installed with the game; the runtime then authorises a pack by ownership.
         status("Checking owned games and DLC with Steam…")
-        let owned = try await fetcher.fetchOwnedAppIDs()
+        let owned = (try? await fetcher.fetchOwnedAppIDs()) ?? []
         var done = 0
         for (index, app) in apps.enumerated() {
             try Task.checkCancellation()
@@ -83,8 +84,27 @@ final class BO2GameDownload: NSObject {
             guard owned.contains(app.id) else { continue }
             let label = "\(app.name) (\(index + 1) of \(apps.count))"
             status("Reading \(label) from Steam…")
-            guard let info = try await fetcher.fetchInstallInfo(appID: app.id, ownedDLC: owned) else {
-                throw SteamError.depotNotFound(app.id)
+            guard let info = try await fetcher.fetchInstallInfo(appID: app.id, ownedDLC: owned) else { continue }
+            do {
+                try await downloader.install(info, into: target, journals: journals,
+                    ownedDLC: owned,
+                    ownedDepots: { try? await fetcher.ownedDepotIDs() },
+                    progress: { progress in
+                        switch progress.phase {
+                        case .preparing: status("Checking \(label)…")
+                        case .finishing: status("Finishing \(label)…")
+                        case .downloading:
+                            status(String(format: "Downloading %@ · %.0f%% of %.1f GB · %.1f MB/s", label,
+                                          progress.fraction * 100, Double(progress.totalBytes) / 1e9,
+                                          progress.bytesPerSecond / 1e6))
+                        }
+                    })
+                done += 1
+            } catch SteamError.depotKeyNotFound(let depot) {
+                // A mode this account does not own is left out.
+                refused = SteamError.depotKeyNotFound(depot)
+            } catch SteamError.depotNotFound(let id) {
+                refused = SteamError.depotNotFound(id)
             }
             guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
             try await downloader.install(info, into: target, journals: journals,

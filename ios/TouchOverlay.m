@@ -199,6 +199,14 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     label.font = [UIFont systemFontOfSize:12];
     return label;
 }
+// The app version from the bundle (CFBundleShortVersionString), small, last row of the settings.
+- (UILabel *)versionCaption {
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    UILabel *label = [self caption:version.length ? [@"BO2 iOS " stringByAppendingString:version] : @""];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.accessibilityIdentifier = @"settings-version";
+    return label;
+}
 - (UIView *)card:(NSArray<UIView *> *)rows axis:(UILayoutConstraintAxis)axis {
     UIView *card = [UIView new];
     card.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
@@ -283,14 +291,14 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
                           [self row:@"Look" control:_lookMode], [self row:@"Look speed" control:_speed],
                           [self row:@"Gyro aim" control:_gyroSpeed],
                           [self row:@"FIRE pad" control:_fireMode], [self row:@"ADS pad" control:_aimMode],
-                          [self row:@"MENU pad" control:_menuMode], [self row:@"Extras" control:extras], buttons]];
+                          [self row:@"MENU pad" control:_menuMode], [self row:@"Extras" control:extras], buttons, [self versionCaption]]];
     UIView *content = [self card:rows axis:UILayoutConstraintAxisVertical];
     UIScrollView *scroll = [UIScrollView new];
     scroll.hidden = YES;
     scroll.layer.cornerRadius = 14;
     scroll.delaysContentTouches = NO;
     content.hidden = NO;
-    content.frame = CGRectMake(0,0,300,_onlineGraphics ? 408 : 374);
+    content.frame = CGRectMake(0,0,300,_onlineGraphics ? 430 : 396);
     scroll.contentSize = content.frame.size;
     [scroll addSubview:content];
     [self addSubview:scroll];
@@ -419,7 +427,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     const char *reason = "screen";
     const int maximum = (int)self.window.screen.maximumFramesPerSecond;
     const int target = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"BO2TargetFPS"];
-    const int cap = BO2TargetFrameCap(maximum, thermal, lowPower, performance, (!_inMatch && target>60)?60:target, &reason);
+    // Menus gain nothing above 60.
+    // Menus, lobby and loading use the player's selected cap (60 by default): a 30 fps menu cap felt too laggy (0.8.21).
+    const int wanted = (!_inMatch && target>60) ? 60 : target;
+    const int cap = BO2TargetFrameCap(maximum, thermal, lowPower, performance, wanted, &reason);
     [_fpsChoice setEnabled:maximum >= 120 forSegmentAtIndex:3];
     NSString *limit = lowPower ? @"Low Power Mode" : thermal>=2 ? @"High heat" :
         thermal==1 ? @"Warm" : performance ? @"Performance Mode" : @"Cool";
@@ -530,11 +541,11 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
         CGFloat mid = CGRectGetMidX(self.bounds), y = CGRectGetMinY([self padArea]) + 3;
         _gear.frame = CGRectMake(mid - 18, y, 36, 34);
         _modeButton.frame = CGRectMake(mid + 100, y, 72, 34);
-        _panel.frame = CGRectMake(mid - 150, y + 40, 300, MIN(374, CGRectGetMaxY(safe) - y - 40));
+        _panel.frame = CGRectMake(mid - 150, y + 40, 300, MIN(396, CGRectGetMaxY(safe) - y - 40));
     } else {
         _modeButton.frame = CGRectMake(left, top, 72, 34);
         _gear.frame = CGRectMake(left + 80, top, 40, 34);
-        _panel.frame = CGRectMake(left, top + 42, 300, MIN(374, safe.size.height - 46));
+        _panel.frame = CGRectMake(left, top + 42, 300, MIN(396, safe.size.height - 46));
     }
     _editBar.frame = CGRectMake(CGRectGetMidX(safe) - 190, top, 380, 46);
     _stickRadius = 60 * [self scale];

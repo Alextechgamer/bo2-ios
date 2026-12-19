@@ -82,7 +82,7 @@ def prepare_mp_lua(archive, compiler, out):
             f'_bo2_mp_lua_bytes:\n.incbin {json.dumps(str(blob))}\n')
 
 
-def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None):
+def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None, interp_lift=True, native_reverb=True):
     src = root/"conversion"
     tc = root/"tc"
     work = src/"boot_cache"/mode
@@ -108,6 +108,18 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
             *["-I"+str(p) for p in includes],"-O1","-c",str(path),"-o",str(obj)])
         return obj
 
+    # Blocks the game would run through the interpreter, translated ahead of time from your executable (ios/interp_lift.py).
+    interp_dir = output/"interp"
+    interp_list = Path(__file__).resolve().parent/f"interp_vas_{mode}.txt"
+    interp_object = None
+    if interp_lift and interp_list.is_file():
+        interp_object = interp_dir/f"interp-lifted-{mode}.o"
+        # The object is reused after an interrupted run; delete <root>/device/<mode>/interp after changing the list.
+        if not (interp_object.is_file() and (interp_dir/"interp_lifted_vas.inc").is_file()):
+            run([sys.executable, str(Path(__file__).resolve().parent/"interp_lift.py"), str(root), mode, str(interp_list), str(interp_dir)])
+        if not interp_object.is_file():
+            raise RuntimeError("The ahead-of-time translation of the interpreted blocks produced no object")
+
     extra = [] if mode=="sps" else ["win32/cull_native.cpp","win32/match_rules.cpp"]
     sources = [src/"runtime"/name for name in (*RUNTIME,*extra)]
     sources.append(root/"ios/SteamRuntimeProvider.mm")
@@ -117,8 +129,13 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     if online: sources.append(root/"ios/dw_online.cpp")
     # The Steam transport replaces the guest's Winsock imports when the launcher asks for it at startup.
     switches = {"remaining_dlls_impl.cpp": ["-DBO2_NATIVE_WINSOCK"], "dw_online.cpp": ["-DBO2_DW_ACCOUNT_SESSION"]}
+    if interp_object:
+        # win32_runtime.cpp registers the translated blocks (BO2_INTERP_LIFTED) from the list the translation wrote.
+        switches["win32_runtime.cpp"] = ["-DBO2_INTERP_LIFTED","-I"+str(interp_dir)]
+    def switches_for(path):
+        return switches.get(path.name, ()) if online or path.name == "win32_runtime.cpp" else ()
     with ThreadPoolExecutor(2) as pool:
-        runtime = list(pool.map(lambda path: compile_file(path, switches.get(path.name, ()) if online else ()),sources))
+        runtime = list(pool.map(lambda path: compile_file(path, switches_for(path)),sources))
     bridge = compile_file(root/"ios/GameSurface.mm")
     entry = output/"guest-entry.cpp"
     generated = (work/"main.cpp").read_text()
@@ -171,6 +188,8 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         renamed = output/f"fallback-{va}-impl.o"
         run([str(tc/"llvm@17/bin/llvm-objcopy"),"--redefine-sym",f"_sub_{va}=_sub_{va}_impl",str(obj),str(renamed)])
         inputs.append(renamed)
+    if interp_object:
+        inputs.append(interp_object)
     overrides = {f"_sub_{n:x}" for n in boot.SHIM_DEFINED}
     for i,obj in enumerate(runtime):
         overlap = sorted((defined([obj]) & guest_symbols)-overrides)
@@ -239,6 +258,11 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         run(cmd+[str(compile_file(diagnostics))])
     target = boot._T
     redirects = {target["longjmp"]: "_bo2_longjmp", **target["redirects"]}
+    # adrbn/bo2-mac 67c26bc: the Sound Mix reverb runs as native code (snd_reverb_gen.inc, written by the convert stage
+    # from your executable) instead of the translated one. Multiplayer and Zombies only; --no-native-reverb leaves it out.
+    reverb = {"mps": (0x83b1a0, "_bo2_snd_reverb_mp"), "zms": (0x83c170, "_bo2_snd_reverb_zm")}
+    if native_reverb and mode in reverb:
+        redirects[reverb[mode][0]] = reverb[mode][1]
     patched = subprocess.run([sys.executable, str(src/"tools/patch_redirect.py"), str(binary),
          *[f"_sub_{address:x}={symbol}" for address, symbol in redirects.items()]],
          check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
@@ -283,6 +307,9 @@ if __name__=="__main__":
     p.add_argument("--unicorn",required=True,type=Path)
     p.add_argument("--online",action="store_true",help="add the Steam network transport")
     p.add_argument("--private-server",action="store_true",help="add the LAN-mode server transport")
+    p.add_argument("--rev",help="release label, only written to the link options file by setup.sh")
+    p.add_argument("--no-interp-lift",action="store_true",help="leave the interpreted blocks to the interpreter (old behaviour)")
+    p.add_argument("--no-native-reverb",action="store_true",help="keep the translated Sound Mix reverb")
     p.add_argument("--lua-zip",type=Path,help="your r5369 Multiplayer interface scripts (Multiplayer private server)")
     p.add_argument("--hksc",type=Path,help="the Hksc compiler built for T6 (Multiplayer private server)")
     a=p.parse_args()
@@ -290,4 +317,4 @@ if __name__=="__main__":
     if a.private_server and a.mode=="mps" and not (a.lua_zip and a.hksc):
         p.error("a Multiplayer private-server link needs --lua-zip and --hksc")
     link(a.root.resolve(),a.mode,a.vpx.resolve(),a.unicorn.resolve(),a.online,a.private_server,
-         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve())
+         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb)

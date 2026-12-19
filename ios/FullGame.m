@@ -14,6 +14,7 @@
 #import "GameFileImport.h"
 #import "LocalContent.h"
 #import "BO2CustomMap.h"
+#import "RunLogs.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -265,6 +266,8 @@ static UIButton *Chip(NSString *title, NSString *symbol) {
 // opened from the Home Screen. Keep the current and previous run in Caches so a
 // crash can be read afterwards. A marker file tells the next launch about it.
 static NSURL *RunFile(NSString *name) {
+    // RunLogs.h keeps each session in Documents/Logs and links Caches/last-run.log to the live one.
+    if ([name isEqual:@"last-run.log"] && BO2RL_LivePath()) return [NSURL fileURLWithFileSystemRepresentation:BO2RL_LivePath() isDirectory:NO relativeToURL:nil];
     NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
     return [caches URLByAppendingPathComponent:name];
 }
@@ -278,10 +281,19 @@ static void MarkRun(BOOL active) {
     if (active) [NSFileManager.defaultManager createFileAtPath:RunFile(@"run-active").path contents:nil attributes:nil];
     else [NSFileManager.defaultManager removeItemAtURL:RunFile(@"run-active") error:nil];
 }
-static void BeginRunLog(void) {
+static void BeginRunLog(NSString *mode) {
     NSFileManager *files = NSFileManager.defaultManager;
     gRunning = YES;
     MarkRun(YES);
+    if (BO2RL_ModeStart(mode)) {
+        // BO2RL_Launch already redirected stderr to this session's file and flushes it every second.
+        static dispatch_source_t memory;
+        memory = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(memory, DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC, NSEC_PER_SEC);
+        dispatch_source_set_event_handler(memory, ^{ if (gRunning) BO2ReportMemory(); });
+        dispatch_resume(memory);
+        return;
+    }
     // Redirect only when the output would be discarded. A console, pipe or
     // file set up by a test harness keeps receiving it.
     struct stat out, null;
@@ -2078,7 +2090,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         message:nil preferredStyle:UIAlertControllerStyleAlert];
     for (NSString *mode in @[@"mps", @"zms"]) {
         if (!Modes()[mode]) continue;
-        NSString *title = [mode isEqualToString:@"mps"] ? @"Aftermath Â· Multiplayer" : @"TranZit Â· Zombies";
+        NSString *title = [mode isEqualToString:@"mps"] ? @"Aftermath · Multiplayer" : @"TranZit · Zombies";
         [list addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
             UIAlertController *edit = [UIAlertController alertControllerWithTitle:title
                 message:@"Enter the private serverâ€™s IPv4 address and port." preferredStyle:UIAlertControllerStyleAlert];
@@ -2460,7 +2472,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     // Show only whether a session exists. The account name stays off the screen.
     BOOL signedIn = [BO2SteamSignIn accountName].length > 0;
     _steamAccount.configuration = signedIn
-        ? ChipLook(@"Steam Â· Signed in", @"checkmark.circle.fill", [UIColor colorWithRed:0.45 green:0.85 blue:0.5 alpha:1])
+        ? ChipLook(@"Steam · Signed in", @"checkmark.circle.fill", [UIColor colorWithRed:0.45 green:0.85 blue:0.5 alpha:1])
         : ChipLook(@"Sign in to Steam", @"person.crop.circle", nil);
 }
 - (void)steamAccount {
@@ -2761,7 +2773,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     if (_steamLaunch.personaName.length) setenv("BO2_NAME",_steamLaunch.personaName.UTF8String,1);
     if (_uncPlayerName.length) setenv("BO2_NAME",_uncPlayerName.UTF8String,1);
     if (_steamLaunch) setenv("BO2_DW_TRACE","0",1);   // keep network payloads out of the saved log
-    BeginRunLog();
+    BeginRunLog(mode);
     BO2InstallTerminationLog();
     if(hostLAN)fprintf(stderr,"[unc-host] unlisted LAN transport ready for the stock Local lobby\n");
     fprintf(stderr, "[fps-session] build=%s mode=%s\n",
@@ -2870,6 +2882,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         if(uncStop)uncStop();
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
+        BO2RL_ModeStop(result);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_gameEnded=YES;
             [self endUNCMatch];
@@ -2896,6 +2909,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 @end
 @implementation GameApp
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
+    BO2RL_Launch();   // this session's own log file, lifecycle, thermal state, network, heartbeat
     // Game audio should play with the ring switch on silent, as other games do.
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];
