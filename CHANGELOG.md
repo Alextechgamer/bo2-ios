@@ -20,8 +20,8 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
 - **A copy that is still running is left alone.** A set being copied into is shown as "still copying" and is not used or changed until it
   settles. A copy one folder too deep, or with the wrong letter case, is fixed by renaming inside the set.
 - **DLC lines.** Each set shows one line per DLC pack: files here, owned, playable. A pack unlocks when you **own it and its files are
-  there**. Outside a Steam session only Nuketown 2025 is offered. Zombies packs are recognised by `dlczmN_load_zm.ff` and, when the
-  game's runtime accepts it, the older name `dlcN_load_zm.ff` (see the next section).
+  there**. Outside a Steam session only Nuketown 2025 is offered. Zombies packs are recognised by `dlczmN_load_zm.ff` and the older
+  name `dlcN_load_zm.ff` (see the next section).
 - **Launcher chips.** **Sign in to Steam** and **Game Files** sit at the top right of the launcher.
 
 ### For people who build
@@ -31,9 +31,13 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
   them. `ios/package_game.py` builds and stages all of them and sets the app version to 0.8.23.
 - `ios/tests/GameFileSetsTests.m` and `ios/tests/run_gamefilesets_tests.sh` test the sets on fake files in a temporary folder (macOS,
   Foundation only); the runner also builds `GameFileImportTests.m`.
-- `BO2_RUNTIME_DLCZM_NAMES` (`ios/InstalledContent.h`, default 0) says whether the game's runtime also accepts `dlcN_load_zm.ff`
-  for Zombies packs. It is 0 here because this kit's runtime patch does not change the DLC table; build the launcher with
-  `-DBO2_RUNTIME_DLCZM_NAMES=1` once the runtime does, so the screen and the game agree.
+- `ios/release-0.8.23.patch` (applied by `setup.sh` after `release-0.8.21.patch`) adds the runtime's DLC table,
+  `runtime/win32/steam_dlc_table.h`: Multiplayer packs count on `dlcN_load_mp.ff`, Zombies packs on `dlczmN_load_zm.ff` or the older
+  `dlcN_load_zm.ff`, each mode only on its own files. `ios/tests/steam_dlc_table_test.cpp` (run with
+  `sh ios/tests/run_steam_dlc_table_test.sh <conversion folder>`) checks it against the launcher's pack table.
+- `BO2_RUNTIME_DLCZM_NAMES` (`ios/InstalledContent.h`, default 1) says whether the game's runtime also accepts `dlczmN_load_zm.ff`
+  for Zombies packs. It is 1 because the runtime patch above adds that; build the launcher with `-DBO2_RUNTIME_DLCZM_NAMES=0` if you
+  link game frameworks without the patch, so the screen and the game agree.
 - The kit has no `GameFileCatalog.json` (a list of file names, sizes and checksums made from Steam's depot data), so a set is judged by
   the older rule: a `zone` folder with at least one non-empty `.ff` file. With such a list the screen would also name the missing files.
 

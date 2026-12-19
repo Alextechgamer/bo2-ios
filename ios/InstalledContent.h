@@ -13,11 +13,11 @@ typedef struct {
     const char *zmAltZone;   // the old guess dlcN_load_zm.ff, which the rebuilt runtime also accepts for the Zombies id
 } BO2DLCPack;
 // Game frameworks built before the sets of game files (0.8.21 and older) unlock a Zombies pack id only on dlcN_load_mp.ff or
-// dlcN_load_zm.ff, never on dlczmN_load_zm.ff. 0 = this app carries such frameworks, so the launcher's lines follow that
-// rule (the default in this kit, whose runtime patch does not change the DLC table); 1 = frameworks whose DLC table also
-// accepts dlczmN_load_zm.ff (build with -DBO2_RUNTIME_DLCZM_NAMES=1 once the runtime has it).
+// dlcN_load_zm.ff, never on dlczmN_load_zm.ff. 1 (the default) = frameworks whose DLC table also accepts dlczmN_load_zm.ff,
+// as the runtime patch ios/release-0.8.23.patch makes them; 0 = this app carries older frameworks, so the launcher's lines
+// follow the older rule (build with -DBO2_RUNTIME_DLCZM_NAMES=0 if you link frameworks without that patch).
 #ifndef BO2_RUNTIME_DLCZM_NAMES
-#define BO2_RUNTIME_DLCZM_NAMES 0
+#define BO2_RUNTIME_DLCZM_NAMES 1
 #endif
 static const BO2DLCPack kBO2DLCPacks[] = {
     {"Revolution", 219097u, 219096u, "dlc1_load_mp.ff", "dlczm1_load_zm.ff", "dlc1_load_mp.ff", "dlc1_load_zm.ff"},

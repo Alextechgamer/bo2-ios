@@ -1,7 +1,7 @@
 #!/bin/sh
 # Unit tests for the game files (macOS, Foundation only): the sets of game files and the import layout check.
 # Run from anywhere: sh ios/tests/run_gamefilesets_tests.sh [out dir]
-# CFLAGS=-DBO2_RUNTIME_DLCZM_NAMES=1 tests the rule of a runtime that also accepts dlczmN_load_zm.ff.
+# CFLAGS=-DBO2_RUNTIME_DLCZM_NAMES=0 tests the rule of game frameworks that do not accept dlczmN_load_zm.ff (the default is 1).
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$(mktemp -d /tmp/gamefilesets.XXXXXX)}
