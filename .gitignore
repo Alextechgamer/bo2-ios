@@ -157,6 +157,8 @@
 !/ios/tests/GameFileImportTests.m
 !/ios/tests/GameFileSetsTests.m
 !/ios/tests/run_gamefilesets_tests.sh
+!/ios/tests/steam_dlc_table_test.cpp
+!/ios/tests/run_steam_dlc_table_test.sh
 !/ios/tests/GameAssetLinksTests.swift
 
 !ios/UNCPunch.h
@@ -170,6 +172,7 @@
 !/ios/RunLogs.h
 !/ios/check_inputs.py
 !/ios/release-0.8.21.patch
+!/ios/release-0.8.23.patch
 !/ios/interp_lift.py
 !/ios/interp_vas_mps.txt
 !/ios/interp_vas_zms.txt

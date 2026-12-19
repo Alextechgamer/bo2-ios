@@ -1,0 +1,85 @@
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+index 0d73f6c..ada8cea 100644
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -2276,6 +2276,7 @@ static void impl_SteamGameServer_Shutdown(State& s) {
+ // AND its load zone is in the game folder (zone/ or a folder below it, as InstalledContent.h looks): an owned pack without its files
+ // stays unauthorised, as before, so the menus never offer maps that cannot load. Nuketown keeps its own check; any other owned id
+ // follows ownership (upstream's rule). Logged once per app id: [STEAM-DLC] <id> owned <o> installed <i> files <f> -> <answer>.
++#include "steam_dlc_table.h"
+ static bool steam_dlc_zone_present(const char* name) {
+     const char* root = getenv("BO2_GAME_DIR");
+     if (!root || !*root) return false;
+@@ -2294,17 +2295,10 @@ static bool steam_dlc_zone_present(const char* name) {
+     return false;
+ }
+ static bool steam_dlc_answer(uint32_t id, bool owned, bool installed) {
+-    static const struct { uint32_t id; const char* mp; const char* zm; } kPacks[] = {
+-        {219097u, "dlc1_load_mp.ff", "dlc1_load_zm.ff"}, {219098u, "dlc2_load_mp.ff", "dlc2_load_zm.ff"},
+-        {219101u, "dlc3_load_mp.ff", "dlc3_load_zm.ff"}, {219103u, "dlc4_load_mp.ff", "dlc4_load_zm.ff"},
+-        // Zombies asks its own five ids (simulator, ZM start): the packs in the same order, dlc0 = 219092 (the Nuketown pack)
+-        {219092u, "dlc0_load_mp.ff", "dlc0_load_zm.ff"}, {219096u, "dlc1_load_mp.ff", "dlc1_load_zm.ff"},
+-        {219099u, "dlc2_load_mp.ff", "dlc2_load_zm.ff"}, {219102u, "dlc3_load_mp.ff", "dlc3_load_zm.ff"},
+-        {219104u, "dlc4_load_mp.ff", "dlc4_load_zm.ff"}};
+-    bool files = false, pack = false;
+-    for (const auto& k : kPacks) if (k.id == id) { pack = true; files = steam_dlc_zone_present(k.mp) || steam_dlc_zone_present(k.zm); }
+-    const bool by_ownership = owned && id != 219091u && !bo2_env_on("BO2_DLC_INSTALLED_ONLY") && (!pack || files);
+-    const bool answer = installed || by_ownership;
++    // The pack table and the rule live in steam_dlc_table.h (Zombies packs also count on dlczmN_load_zm.ff).
++    bool pack = false;
++    const bool files = steam_dlc_pack_files(id, pack, [](const char* name) { return steam_dlc_zone_present(name); });
++    const bool answer = steam_dlc_rule(id, owned, installed, pack, files, bo2_env_on("BO2_DLC_INSTALLED_ONLY"));
+     static DiagCounter<6> seen;   // 64 app ids, no lock (can be called from a hosted thread)
+     if (seen.bump(id) == 0) fprintf(stderr, "[STEAM-DLC] %u owned %d installed %d files %d -> %d\n", id, (int)owned, (int)installed, (int)files, (int)answer);
+     return answer;
+diff --git a/runtime/win32/steam_dlc_table.h b/runtime/win32/steam_dlc_table.h
+new file mode 100644
+index 0000000..7ecf0b8
+--- /dev/null
++++ b/runtime/win32/steam_dlc_table.h
+@@ -0,0 +1,45 @@
++// ISteamApps::BIsDlcInstalled: which load zones show that a DLC pack's files are in the game folder.
++// Header only and free of the runtime, so a test can check it on a Mac (ios/tests/steam_dlc_table_test.cpp).
++//
++// The game asks about 219097 / 219098 / 219101 / 219103 in MP and 219096 / 219099 / 219102 / 219104 in ZM (219092 is the
++// Zombies Nuketown pack) = content packs 16 / 32 / 64 / 128 = zones dlc1 .. dlc4. Multiplayer loads dlcN_load_mp.ff.
++// Zombies loads dlczmN_load_zm.ff: t6zm.exe holds the literal "dlczm0" and the format "%s_load%s", and a stock PC copy
++// has dlczm0..4_load_zm.ff. Earlier runtimes passed each id on dlcN_load_mp.ff or dlcN_load_zm.ff, so a Zombies-only
++// copy left its owned packs locked and an MP-only copy unlocked Zombies maps it could not load. Now each mode's id counts
++// only its own mode's files: MP ids dlcN_load_mp.ff; ZM ids dlczmN_load_zm.ff and the old guess dlcN_load_zm.ff.
++// The launcher's table (ios/InstalledContent.h kBO2DLCPacks) names the same files.
++#pragma once
++#include <cstdint>
++
++struct SteamDlcPackFiles { uint32_t id; const char* names[3]; };
++static const SteamDlcPackFiles kSteamDlcPackFiles[] = {
++    {219097u, {"dlc1_load_mp.ff", nullptr, nullptr}},
++    {219098u, {"dlc2_load_mp.ff", nullptr, nullptr}},
++    {219101u, {"dlc3_load_mp.ff", nullptr, nullptr}},
++    {219103u, {"dlc4_load_mp.ff", nullptr, nullptr}},
++    // Zombies asks its own five ids: the packs in the same order, dlc0 = 219092 (the Nuketown pack).
++    {219092u, {"dlc0_load_zm.ff", "dlczm0_load_zm.ff", nullptr}},
++    {219096u, {"dlc1_load_zm.ff", "dlczm1_load_zm.ff", nullptr}},
++    {219099u, {"dlc2_load_zm.ff", "dlczm2_load_zm.ff", nullptr}},
++    {219102u, {"dlc3_load_zm.ff", "dlczm3_load_zm.ff", nullptr}},
++    {219104u, {"dlc4_load_zm.ff", "dlczm4_load_zm.ff", nullptr}},
++};
++
++// `pack`: id is one of the packs above. Returns whether one of its load zones is present (`present(name)`).
++template <typename Present>
++static bool steam_dlc_pack_files(uint32_t id, bool& pack, Present present) {
++    pack = false;
++    for (const auto& k : kSteamDlcPackFiles) {
++        if (k.id != id) continue;
++        pack = true;
++        for (const char* name : k.names) if (name && present(name)) return true;
++        return false;
++    }
++    return false;
++}
++
++// installed OR (owned AND id != 219091 AND not BO2_DLC_INSTALLED_ONLY AND (not a pack OR its files are here)).
++static inline bool steam_dlc_rule(uint32_t id, bool owned, bool installed, bool pack, bool files, bool installedOnly) {
++    const bool by_ownership = owned && id != 219091u && !installedOnly && (!pack || files);
++    return installed || by_ownership;
++}

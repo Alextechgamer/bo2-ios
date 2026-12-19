@@ -120,6 +120,11 @@ stage_source() {
     git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.21.patch"
     touch "$ROOT/conversion/.ios-release-0.8.21"
   fi
+  # 0.8.23: the Steam DLC table (Zombies packs are recognised by dlczmN_load_zm.ff).
+  if [ ! -f "$ROOT/conversion/.ios-release-0.8.23" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.23.patch"
+    touch "$ROOT/conversion/.ios-release-0.8.23"
+  fi
   cp "$HERE/LocalZombiesScript.h" "$HERE/LocalZombiesRuntime.inc" "$ROOT/conversion/runtime/win32/"
   if [ ! -f "$ROOT/conversion/.ios-local-zombies" ]; then
     git -C "$ROOT/conversion" apply -p1 "$HERE/local-zombies.patch"
