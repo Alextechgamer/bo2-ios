@@ -42,6 +42,17 @@ HOOKS = {
     "client_memory": (0x554df0,0x556dd0), "server_id": (0x558320,0x5592f0), "packet_event": (0x553800,0x5557a0),
     "lua_init": (0x938090,0x935060), "lua_read": (0x9386b0,None),
 }
+UNC_MP_HOOKS = {
+    "incoming_address": 0x59fec0, "cbuf": 0x6bad90, "lua_lookup": 0x938710,
+    "disconnect": 0x554450, "usercmd_byte": 0x6cddc0, "read_usercmd_byte": 0x6cde10,
+    "convert": 0x77fa10, "conn_status": 0x59fe40, "dw_register": 0x5a0ac0,
+    "session_mode": 0x6bf6b0, "session_bit2": 0x6bf810, "session_online": 0x6bf800,
+}
+UNC_ZM_HOOKS = {
+    "lua_read": 0x935680, "lua_lookup": 0x9356e0, "usercmd_byte": 0x6cedd0,
+    "incoming_address": 0x5a15d0, "conn_status": 0x5a1550, "convert": 0x780ac0,
+    "session_online": 0x6c0770, "read_usercmd_byte": 0x6cee20,
+}
 
 
 def prepare_mp_lua(archive, compiler, out):
@@ -74,7 +85,8 @@ def prepare_mp_lua(archive, compiler, out):
             f'_bo2_mp_lua_bytes:\n.incbin {json.dumps(str(blob))}\n')
 
 
-def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None, interp_lift=True, native_reverb=True):
+def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None,
+         interp_lift=True, native_reverb=True, unc=False):
     src = root/"conversion"
     tc = root/"tc"
     work = src/"boot_cache"/mode
@@ -101,12 +113,13 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         return obj
 
     # Blocks the game would run through the interpreter, translated ahead of time from your executable (ios/interp_lift.py).
-    interp_dir = output/"interp"
     interp_list = Path(__file__).resolve().parent/f"interp_vas_{mode}.txt"
     interp_object = None
     if interp_lift and interp_list.is_file():
+        interp_revision = hashlib.sha256(interp_list.read_bytes()).hexdigest()[:16]
+        interp_dir = output/"interp"/interp_revision
         interp_object = interp_dir/f"interp-lifted-{mode}.o"
-        # The object is reused after an interrupted run; delete <root>/device/<mode>/interp after changing the list.
+        # Reuse a completed lift only for the same address list.
         if not (interp_object.is_file() and (interp_dir/"interp_lifted_vas.inc").is_file()):
             run([sys.executable, str(Path(__file__).resolve().parent/"interp_lift.py"), str(root), mode, str(interp_list), str(interp_dir)])
         if not interp_object.is_file():
@@ -115,9 +128,12 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     extra = [] if mode=="sps" else ["win32/cull_native.cpp","win32/match_rules.cpp"]
     sources = [src/"runtime"/name for name in (*RUNTIME,*extra)]
     sources.append(root/"ios/SteamRuntimeProvider.mm")
-    if online: sources.append(root/"ios/dw_online.cpp")
+    unc_runtime = root/"ios/unc/runtime"
+    if online: sources.append((unc_runtime if unc else root/"ios")/"dw_online.cpp")
     # The Steam transport replaces the guest's Winsock imports when the launcher asks for it at startup.
     switches = {"remaining_dlls_impl.cpp": ["-DBO2_NATIVE_WINSOCK"], "dw_online.cpp": ["-DBO2_DW_ACCOUNT_SESSION"]}
+    if unc:
+        switches["remaining_dlls_impl.cpp"].append("-DBO2_UNC_SWITCH")
     if interp_object:
         # win32_runtime.cpp registers the translated blocks (BO2_INTERP_LIFTED) from the list the translation wrote.
         switches["win32_runtime.cpp"] = ["-DBO2_INTERP_LIFTED","-I"+str(interp_dir)]
@@ -195,11 +211,12 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     sections.unlink(missing_ok=True)
     if private_server:
         targets = {name: va[mode=="zms"] for name,va in HOOKS.items() if va[mode=="zms"] is not None}
+        if unc: targets.update(UNC_MP_HOOKS if mode=="mps" else UNC_ZM_HOOKS)
         lua_asm = prepare_mp_lua(lua_zip,hksc,output) if mode=="mps" else ""
         shim = output/"lan.o"
         run(clang+["-std=c++17","-O2","-DADDRESS_SIZE_BITS=32","-DBO2_PLUTONIUM_ZOMBIES="+str(int(mode=="zms")),
             "-I"+str(tc/"remill/include"),"-I"+str(src/"runtime/win32"),"-I"+str(output),
-            "-c",str(root/"ios/PlutoniumLAN.cpp"),"-o",str(shim)])
+            "-c",str(unc_runtime/"LAN.cpp" if unc else root/"ios/PlutoniumLAN.cpp"),"-o",str(shim)])
         # Room for each taken-over entry's first three instructions and a branch back.
         asm = output/"entry.S"
         asm.write_text(".text\n.p2align 2\n"+"".join(
@@ -207,6 +224,7 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         trampoline = output/"entry.o"
         run(clang+["-c",str(asm),"-o",str(trampoline)])
         transport = [shim,trampoline]
+        if unc: transport.append(compile_file(unc_runtime/"UNCTransport.cpp"))
     framework = output/(mode+".framework")
     framework.mkdir(exist_ok=True)
     binary=framework/mode
@@ -279,6 +297,7 @@ if __name__=="__main__":
     p.add_argument("--unicorn",required=True,type=Path)
     p.add_argument("--online",action="store_true",help="add the Steam network transport")
     p.add_argument("--private-server",action="store_true",help="add the LAN-mode server transport")
+    p.add_argument("--unc",action="store_true",help="add UNC and live Steam switching to Multiplayer or Zombies")
     p.add_argument("--rev",help="release label, only written to the link options file by setup.sh")
     p.add_argument("--no-interp-lift",action="store_true",help="leave the interpreted blocks to the interpreter (old behaviour)")
     p.add_argument("--no-native-reverb",action="store_true",help="keep the translated Sound Mix reverb")
@@ -288,5 +307,7 @@ if __name__=="__main__":
     if a.mode=="sps" and (a.online or a.private_server): p.error("Campaign has no network transport")
     if a.private_server and a.mode=="mps" and not (a.lua_zip and a.hksc):
         p.error("a Multiplayer private-server link needs --lua-zip and --hksc")
+    if a.unc and not (a.private_server and a.online):
+        p.error("--unc requires --private-server and --online")
     link(a.root.resolve(),a.mode,a.vpx.resolve(),a.unicorn.resolve(),a.online,a.private_server,
-         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb)
+         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb,a.unc)

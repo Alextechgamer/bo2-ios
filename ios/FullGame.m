@@ -2,6 +2,13 @@
 #import <AVFAudio/AVFAudio.h>
 #import "GameFileCheck.h"
 #import "GameFileCheckView.h"
+#if BO2_WITH_UNC
+#import <QuartzCore/QuartzCore.h>
+#import "unc/launcher/UNCDirectory.h"
+#import "unc/launcher/UNCServerBrowser.h"
+#import "unc/launcher/UNCSession.h"
+#import "unc/launcher/UNCZombiesPolicy.h"
+#endif
 #import "SteamInstaller.h"
 #import "SteamSignInBridge.h"
 #import "TouchOverlay.h"
@@ -81,6 +88,24 @@ static NSTimeInterval Delay(NSString *key, NSTimeInterval fallback) {
     return value>=5 && value<=600 ? value : fallback;
 }
 
+#if BO2_WITH_UNC
+static BOOL UNCEnabled(void) { return [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue]; }
+static BOOL UNCModeEnabled(NSString *mode) {
+    NSArray *modes = [NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCModes"];
+    return [mode isKindOfClass:NSString.class] && UNCEnabled() && [modes containsObject:mode];
+}
+static NSTimeInterval UNCConnectDelay(void) { return Delay(@"BO2ConnectDelay",10); }
+
+// The UNC main menu of the game: Multiplayer's (mainmenu.luac) or Zombies' (mainmenu_zm.luac).
+static BOOL PrepareGuestFrontend(void *handle, BOOL zombies) {
+    bool (*prepare)(const uint8_t*,size_t,const uint8_t*,size_t)=dlsym(handle,"bo2_unc_frontend_prepare");
+    NSURL *ui=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"UNC/ui"];
+    NSData *main=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:zombies?@"mainmenu_zm.luac":@"mainmenu.luac"]];
+    NSData *directory=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"directory.luac"]];
+    return prepare && prepare(main.bytes,main.length,directory.bytes,directory.length);
+}
+
+#endif
 static uint32_t ClientState(void *handle, BOOL mp) {
     uint8_t **arena=dlsym(handle,"bo2_g_base");
     const uint8_t *base=arena ? *arena : NULL;
@@ -89,6 +114,21 @@ static uint32_t ClientState(void *handle, BOOL mp) {
     return value;
 }
 
+#if BO2_WITH_UNC
+// The multiplayer lobby this game hosts: bit 0 it is the host, bit 1 the party exists, bit 2 the party is awake (it
+// sleeps during a match). Guest words g_lobbyData+0x9584, +0x958c and +0x9590.
+static uint32_t HostedParty(void *handle,BOOL zombies) {
+    uint8_t **arena=dlsym(handle,"bo2_g_base");
+    const uint8_t *base=arena ? *arena : NULL;
+    if (!base) return 0;
+    uint32_t host,member,active;
+    // Multiplayer words at 0x11d2a44/4c/50; the same three party words in t6zm.exe are 0x11d0ad4/dc/e0 (ZM-HOST-097, read in the simulator in 098).
+    const uint32_t at=zombies?0x11d0ad4:0x11d2a44;
+    memcpy(&host,base+at,4); memcpy(&member,base+at+8,4); memcpy(&active,base+at+12,4);
+    return (host?1:0)|(member?2:0)|(active?4:0);
+}
+
+#endif
 // The frontend can still be loading when the first connect is queued. Repeat
 // it only while the client connection state has not moved at all.
 static void QueueConnect(void *handle, void (*queue)(const char *), NSString *command, BOOL mp, unsigned retries) {
@@ -283,6 +323,26 @@ static void EndRunLog(void) {
     MarkRun(NO);
 }
 
+#if BO2_WITH_UNC
+static int64_t NowMs(void) { return (int64_t)(CACurrentMediaTime()*1000.0); }
+// The run log's size, and its text from a mark on: the game prints the reason it dropped a session there, and nowhere the
+// launcher can read otherwise. The caller bounds the read to the current match.
+static unsigned long long RunLogSize(void) {
+    NSDictionary *attributes=[NSFileManager.defaultManager attributesOfItemAtPath:RunFile(@"last-run.log").path error:nil];
+    return attributes?attributes.fileSize:0;
+}
+static NSString *RunLogSince(unsigned long long mark) {
+    NSURL *log=RunFile(@"last-run.log");
+    NSFileHandle *file=[NSFileHandle fileHandleForReadingFromURL:log error:nil];
+    if(!file)return nil;
+    if(![file seekToOffset:mark error:nil]){[file closeAndReturnError:nil];return nil;}
+    NSData *data=[file readDataUpToLength:131072 error:nil];
+    [file closeAndReturnError:nil];
+    return data.length?[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding]:nil;
+}
+
+#endif
+
 @interface ModePicker : UIViewController
 @end
 @implementation ModePicker {
@@ -297,6 +357,74 @@ static void EndRunLog(void) {
     NSString *_server;
     uint16_t _port;
     BOOL _wired;
+#if BO2_WITH_UNC
+    BOOL _closeForSteam;
+    BOOL _steamSwitching;
+    NSUInteger _steamSwitchRun;
+    uint64_t _uncGameAccount;
+    UIAlertController *_steamWait;
+    NSString *_uncServerID;
+    NSString *_uncPlayerName;
+    NSString *_uncPin;   // a private server's PIN: memory only, for the join in progress; never stored or logged
+    BOOL _uncLobby;   // the chosen row is a lobby: the notice says so (the route decides the join path)
+    BO2UNCSession *_uncSession;
+    NSString *_hostMap,*_hostMode;
+    NSString *_hostTicket,*_hostName,*_hostPIN;
+    NSString *_hostFormTicket,*_hostDraftName,*_hostDraftPIN;   // the host popup's choices while it is open (the PIN: memory only)
+    BOOL _hostDraftPrivate;
+    NSInteger _hostFormAck;
+    NSUInteger _hostPlayers;
+    int64_t _hostDeadline;
+    BOOL _hostStarting;
+    BOOL _hostPlaying;
+    BOOL _hostReturning;
+    unsigned _hostPartyGone;
+    id _hostObserver;
+    BO2UNCMatchPublisher *_publisher;
+    BOOL _gameEnded;
+    // A game that keeps running between UNC servers (see the join methods below).
+    void *_game;                      // the running Multiplayer runtime
+    NSURL *_gameFiles;                // the game files that run uses (installed-map checks)
+    NSURL *_uncAssets;                // stable source for preparing another Steam session
+    BO2UNCDirectoryRequest *_menuRequest;
+    BOOL _findPopular;
+    NSUInteger _findGeneration;
+    NSArray<NSDictionary *> *_menuRows;
+    BOOL _guestMenu;
+    BOOL _uncZombies;
+    BOOL _uncRun;                     // the run was started for UNC: the Servers control and in-process joins exist
+    BOOL _uncBusy;                    // a join, search or leave is in progress: its notice and Cancel are up
+    NSUInteger _joinGeneration;       // raised by every new join, cancel and the end of the game; older steps do nothing
+    NSString *_uncDirectoryMode;
+    NSString *_uncServerName;         // the chosen server's name, for notices
+    NSString *_joinPin;               // the PIN of the join in flight, kept only to become the stay's PIN; memory only
+    BOOL _inLobby;                    // the last join was a lobby that was accepted
+    uint32_t _lastState;
+    NSInteger _lastRoute;
+    NSTimer *_monitor;
+    UIButton *_serversChip;
+    BO2UNCJoinWatch *_joinWatch;
+    BO2UNCLeaveWatch *_leaveWatch;
+    BO2UNCMatchWatch *_matchWatch;
+    uint32_t _leaveSeq,_dropSeq;      // the transport's session-end counter: before the leave, and last read
+    NSUInteger _automaticRejoins;
+    int64_t _frontendReadyAt;
+    BOOL _deliberateLeave;            // the launcher ended the session itself (a leave or a cancel)
+    NSMutableSet<NSNumber *> *_leaveCallers;   // caller addresses of the game's own `disconnect` (learned, see UNCFlow.h)
+    // Find Match
+    NSArray<NSDictionary *> *_quickRows;
+    NSUInteger _quickTried;
+    NSString *_quickModeName;
+    BOOL _quickActive;
+    // Staying with a server after its match: the server, its name, and its PIN (memory only, for this stay)
+    NSString *_stayID,*_stayName,*_stayPin;
+    BO2UNCRejoinPlan *_rejoinPlan;
+    BOOL _rejoinLobbyOnly;
+    BO2UNCDirectoryRequest *_listRequest;
+    BOOL _stayNotice,_rejoining;
+    unsigned long long _logMark;
+    unsigned long long _joinLogStart;
+#endif
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -336,6 +464,13 @@ static void EndRunLog(void) {
     UIButton *fpsLog = Chip(@"Share FPS log", @"square.and.arrow.up");
     [fpsLog addTarget:self action:@selector(shareFPSLog:) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *tools = [[UIStackView alloc] initWithArrangedSubviews:@[join, library, files, fpsLog]];
+#if BO2_WITH_UNC
+    if (UNCEnabled()) {
+        UIButton *servers = Chip(@"UNC Servers", @"globe");
+        [servers addTarget:self action:@selector(browseUNC) forControlEvents:UIControlEventTouchUpInside];
+        [tools insertArrangedSubview:servers atIndex:0];
+    }
+#endif
     tools.distribution = UIStackViewDistributionFillEqually;
     tools.spacing = 12;
 
@@ -469,6 +604,18 @@ static void EndRunLog(void) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+#if BO2_WITH_UNC
+    if (!_started && !_checking) {
+        NSDictionary *request = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"BO2SteamNextStart"];
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"BO2SteamNextStart"];
+        NSDate *at = request[@"at"];
+        NSString *mode = request[@"mode"];
+        if (UNCModeEnabled(mode) && [at isKindOfClass:NSDate.class] && fabs(at.timeIntervalSinceNow) < 600) {
+            [self startSteam:mode online:YES];
+            return;
+        }
+    }
+#endif
     NSString *steamMode = [NSUserDefaults.standardUserDefaults stringForKey:@"BO2RequestedSteamMode"];
     if (Modes()[steamMode ?: @""] && !_started && !_checking) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"BO2RequestedSteamMode"];
@@ -520,8 +667,14 @@ static void EndRunLog(void) {
     [list addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:list animated:YES completion:nil];
 }
+#if BO2_WITH_UNC
+#include "unc/launcher/UNCLauncher.inc"
+#endif
 - (void)join:(NSString *)mode address:(NSString *)input {
     if (_checking || _started || _installer) return;
+#if BO2_WITH_UNC
+    _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
+#endif
     NSArray<NSString *> *parts = [[input stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsSeparatedByString:@":"];
     struct in_addr ip;
@@ -590,6 +743,9 @@ static void EndRunLog(void) {
 - (void)choose:(UIButton *)sender {
     if (_checking) return;
     _server=nil;
+#if BO2_WITH_UNC
+    _uncServerID=nil;_uncPin=nil;_uncLobby=NO;
+#endif
     NSString *mode = sender.accessibilityIdentifier;
     if ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]) {
         UIAlertController *menu=[UIAlertController alertControllerWithTitle:Modes()[mode] message:nil preferredStyle:UIAlertControllerStyleAlert];
@@ -731,6 +887,9 @@ static void EndRunLog(void) {
             }
             self->_steamLaunch = launch;
             self->_onlineRequested = online;
+#if BO2_WITH_UNC
+            self->_uncAssets = assets;
+#endif
             [self start:mode];
             if (!self->_started) [self finishSteamLaunch];
         }];
@@ -812,6 +971,54 @@ static void EndRunLog(void) {
             QueueConnect(handle,queue,command,mp,2);
         });
     }
+#if BO2_WITH_UNC
+    if (UNCModeEnabled(mode) && !_server && !official) {
+        BOOL zombiesUNC = [mode isEqual:@"zms"];
+        // The exports the join needs (looked up again for every join, in runUNCJoin).
+        bool (*uncStart)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_start");
+        bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
+        bool (*map)(const char*,const char*)=dlsym(handle,zombiesUNC?"bo2_unc_set_zombies_map":"bo2_unc_set_map");
+        void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
+        void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
+        if(!uncStart || !compat || !map || !queue || !post) {
+            _uncPin=nil;_status.text=@"This runtime does not support UNC joins for this game mode.";return;
+        }
+        _uncZombies=zombiesUNC;
+        _game=handle;_gameFiles=game;_uncRun=YES;_uncBusy=(_uncServerID!=nil);_inLobby=NO;_deliberateLeave=NO;
+        if (!_steamLaunch) _uncAssets=game;
+        NSURL *receiptURL = [NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"];
+        NSDictionary *receipt = receiptURL ? [NSDictionary dictionaryWithContentsOfURL:receiptURL] : nil;
+        _uncGameAccount = _steamLaunch ? _steamLaunch.accountID : [receipt[@"account"] unsignedLongLongValue];
+        bool (*prepareMenu)(const uint8_t *,size_t)=dlsym(handle,"bo2_unc_menu_prepare");
+        NSURL *options=[NSBundle.mainBundle URLForResource:@"optionssettings" withExtension:@"luac" subdirectory:@"UNC/ui"];
+        NSData *chunk=options?[NSData dataWithContentsOfURL:options]:nil;
+        if(!zombiesUNC && prepareMenu && chunk && !prepareMenu(chunk.bytes,chunk.length))
+            fprintf(stderr,"[unc-menu] incompatible options bytecode\n");
+        // Zombies gets the same menu rows as Multiplayer. A Zombies runtime or app without it keeps the Servers control.
+        _guestMenu=PrepareGuestFrontend(handle,zombiesUNC);
+        if (!_uncPlayerName.length) {
+            NSString *name=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2UNCPlayerName"];
+            if (!BO2UNCPlayerNameValid(name)) name=_steamLaunch.personaName;
+            _uncPlayerName=BO2UNCPlayerNameValid(name)?name:@"iOS Player";
+        }
+        const NSUInteger generation=++_joinGeneration;
+        // On the test phone the title screen is up about 3 seconds after launch and the menu
+        // takes about 11 seconds to load after the key press. A public match can end while this
+        // waits, so the connect is queued early and runs when the menu has loaded. The key press
+        // belongs to this first start only: later joins run with the game already at its menu.
+        NSTimeInterval delay=MAX(15.0,UNCConnectDelay());
+        _frontendReadyAt=NowMs()+(int64_t)(delay*1000);
+        if (_uncServerID) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(MIN(4,UNCConnectDelay()-5)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            if(!self->_started || self->_gameEnded)return;
+            post(0x100,13,1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),dispatch_get_main_queue(),^{post(0x101,13,0xc0000001);});
+        });
+        if (_uncServerID) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            if(!self->_started || self->_gameEnded || generation!=self->_joinGeneration)return;
+            [self runUNCJoin:generation];
+        });
+    }
+#endif
     _started = YES;
     if (_steamLaunch.personaName.length) setenv("BO2_NAME",_steamLaunch.personaName.UTF8String,1);
     if (_steamLaunch) setenv("BO2_DW_TRACE","0",1);   // keep network payloads out of the saved log
@@ -846,13 +1053,35 @@ static void EndRunLog(void) {
         ]];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(Delay(@"BO2ConnectDelay",65)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [notice removeFromSuperview]; });
     }
+#if BO2_WITH_UNC
+    if (_uncRun) {
+        // The game has to reach its menu before it can connect, and nothing else on screen says so.
+        if (_uncServerID) [self showUNCNotice:[NSString stringWithFormat:@"%@ The game loads first, then connects in about %.0f seconds. Wait at the menu.",
+            [self uncJoinNotice],MAX(15.0,UNCConnectDelay())] cancellable:YES];
+        if (!_guestMenu) [self installServersChip];
+        _lastState=0xFFFFFFFEu;_lastRoute=-2;
+        _leaveCallers=[NSMutableSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"BO2UNCLeaveCallers"]?:@[]];
+        __weak typeof(self) weakSelf=self;
+        _monitor=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer){[weakSelf uncTick];}];
+    }
+#endif
     _menu.hidden = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         int result = entry(sections.fileSystemRepresentation);
-        if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
+#if BO2_WITH_UNC
+        void (*uncStop)(void)=dlsym(handle,"bo2_unc_stop");
+        if (uncStop) uncStop();
+#endif
         EndRunLog();
         BO2RL_ModeStop(result);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
+#if BO2_WITH_UNC
+            if (self->_closeForSteam) { BO2RL_End(@"restart-for-steam"); _exit(0); }
+            self->_gameEnded=YES;[self endUNCMatch];[self->_menuRequest cancel];self->_menuRows=nil;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
+            ++self->_joinGeneration;[self->_monitor invalidate];self->_monitor=nil;
+            [self clearStay];self->_uncRun=NO;self->_uncBusy=NO;self->_quickActive=NO;[self->_serversChip removeFromSuperview];[self clearUNCNotice];
+#endif
             [self finishSteamLaunch];
             [touch removeFromSuperview];
             [surface removeFromSuperview];

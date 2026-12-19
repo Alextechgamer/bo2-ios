@@ -13,6 +13,7 @@ final class BO2SteamLaunch: NSObject {
     @objc let gameDirectory: String
     /// Steam display name for the in-game player name. Empty when Steam has not sent it.
     @objc let personaName: String
+    @objc var accountID: UInt64 { account }
     fileprivate let context: BO2SteamRuntimeContext
     private let services: BO2SteamServices
     private let lease: UUID

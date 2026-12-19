@@ -85,6 +85,20 @@ Apply the scorestreak fix to your own Multiplayer `_globallogic.gsc` with `pytho
 
 For **Build IPA** on GitHub, attach the compiled script as `mp-match-rules.gsc` to the `inputs` release of your private build repository. You can also attach a custom `GameFileCatalog.json` there.
 
+### UNC crossplay and Steam switching
+
+Set `UNC=1` when building Multiplayer or Zombies. A Multiplayer build needs `PLUTO_LUA_ZIP`, your own capture of the nine r5369 interface scripts described in the [private servers guide](PRIVATE-SERVERS.md). The build compiles the kit's UNC menu using Hksc. You can point `UNC_ASSETS` at a directory containing your own compiled menu files if needed. Include `directory.luac` and either `mainmenu.luac` or `mainmenu_zm.luac` for each mode built.
+
+```sh
+UNC=1 PLUTO_LUA_ZIP="$HOME/pluto-lua.zip" BUNDLE_ID=com.yourname.bo2 ios/setup.sh ~/bo2-ios-build
+```
+
+For **Build IPA** on GitHub, enable **unc** and, for Multiplayer, attach your archive as `pluto-lua.zip` to the `inputs` release of your private build repository.
+
+Start the mode with **Play Local** to use its UNC menu. **Server Browser** finds community matches, and **Host Match** lists your lobby with the UNC directory. Multiplayer supports joining compatible lobbies and running matches. Zombies guests can join compatible matches already in progress. Install the relevant maps from your own game files. Project Kennel and modded server requirements are outside the stock-map crossplay path.
+
+From the UNC main menu, choose **Steam** and sign in with the account the game started with. From the Steam main menu, **Server Browser** returns the running game to UNC. Keep the game at its main menu during either switch.
+
 ### If the build stops
 
 The setup prints one line starting with `setup:` that says what went wrong.

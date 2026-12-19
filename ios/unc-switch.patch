@@ -1,0 +1,137 @@
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -6154,6 +6154,108 @@
+     {"WS2_32_dll!Ordinal_6", native_socket<6, 3>},
+     {"WS2_32_dll!Ordinal_112", native_socket<112, 1>},
+ };
++#ifdef BO2_UNC_SWITCH
++// A game that starts without Steam talks to the built-in responder (dw_local.cpp). When the player connects to Steam in
++// that same run, bo2_dw_begin_native moves every socket call to the native network: streams of the responder are gone
++// (their owner reconnects), datagram sockets keep their handle.
++extern "C" bool bo2_dw_route_native();
++extern "C" void bo2_dw_set_route_native(bool);
++extern "C" bool bo2_dw_adopt_datagram(uint32_t,uint32_t,uint16_t);
++using SocketImport=decltype(ImportEntry::impl);
++static SocketImport g_local_socket[113];
++struct LocalDatagram { uint32_t ip=0; uint16_t port=0; };
++static std::mutex g_local_datagram_mutex;
++static std::unordered_map<uint32_t,LocalDatagram> g_local_datagrams;
++static std::atomic<bool> g_switchable_network{false};
++static std::unordered_map<uint32_t,std::string> g_responder_names;   // address the built-in network handed out -> the name asked for
++template<unsigned number, unsigned count>
++static void routed_socket(State& state) {
++    if (bo2_dw_route_native()) { bo2_dw_online_call(state, number, count); return; }
++    const uint32_t handle=number==111 ? 0 : win32_arg(state,0);
++    const uint32_t second=number==23 || number==2 ? win32_arg(state,1) : 0;
++    LocalDatagram bound;
++    if (number==2 && second) {
++        bound.port=(uint16_t)(win32_mem_read8(second+2)<<8 | win32_mem_read8(second+3));
++        for (unsigned i=4;i<8;++i) bound.ip=bound.ip<<8 | win32_mem_read8(second+i);
++    }
++    // gethostbyname's argument is the name; the answer is a hostent whose first address is what the built-in network gave.
++    const uint32_t nameAddress=number==52 ? win32_arg(state,0) : 0;
++    g_local_socket[number](state);
++    if (number==52 && state.gpr.rax.dword && nameAddress) {
++        // Remember which name each built-in address stands for: the game keeps these addresses (its name lookups ran once, at
++        // start) and would dial them on the native network after the switch. See bo2_dw_responder_name.
++        const uint32_t hostent=state.gpr.rax.dword, list=win32_mem_read32(hostent+12);
++        const uint32_t first=list ? win32_mem_read32(list) : 0;
++        std::string text;
++        for (unsigned i=0;i<254;++i) { const char c=(char)win32_mem_read8(nameAddress+i); if (!c) break; text.push_back(c); }
++        if (first && !text.empty()) {
++            uint32_t ip=0;
++            for (unsigned i=0;i<4;++i) ip=ip<<8|win32_mem_read8(first+i);
++            std::lock_guard<std::mutex> lock(g_local_datagram_mutex);
++            if (g_responder_names.size()<64 || g_responder_names.count(ip)) {
++                const bool fresh=!g_responder_names.count(ip);
++                g_responder_names[ip]=text;
++                if (fresh) fprintf(stderr,"[bo2-net] built-in address %u.%u.%u.%u stands for %s\n",ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255,text.c_str());
++            }
++        }
++    } else if (number==23 && second==2 && state.gpr.rax.dword!=0xffffffffu) {
++        std::lock_guard<std::mutex> lock(g_local_datagram_mutex);
++        g_local_datagrams[state.gpr.rax.dword]={};
++    } else if (number==2 || number==3) {
++        std::lock_guard<std::mutex> lock(g_local_datagram_mutex);
++        const auto it=g_local_datagrams.find(handle);
++        if (it!=g_local_datagrams.end()) { if (number==3) g_local_datagrams.erase(it); else it->second=bound; }
++    }
++}
++static const ImportEntry routed_socket_imports[] = {
++    {"WSOCK32_dll!Ordinal_2", routed_socket<2, 3>},
++    {"WSOCK32_dll!Ordinal_3", routed_socket<3, 1>},
++    {"WSOCK32_dll!Ordinal_12", routed_socket<12, 3>},
++    {"WSOCK32_dll!Ordinal_16", routed_socket<16, 4>},
++    {"WSOCK32_dll!Ordinal_17", routed_socket<17, 6>},
++    {"WSOCK32_dll!Ordinal_18", routed_socket<18, 5>},
++    {"WSOCK32_dll!Ordinal_19", routed_socket<19, 4>},
++    {"WSOCK32_dll!Ordinal_20", routed_socket<20, 6>},
++    {"WSOCK32_dll!Ordinal_21", routed_socket<21, 5>},
++    {"WSOCK32_dll!Ordinal_22", routed_socket<22, 2>},
++    {"WSOCK32_dll!Ordinal_23", routed_socket<23, 3>},
++    {"WSOCK32_dll!Ordinal_52", routed_socket<52, 1>},
++    {"WSOCK32_dll!Ordinal_111", routed_socket<111, 0>},
++    {"WSOCK32_dll!Ordinal_4", routed_socket<4, 3>},
++    {"WS2_32_dll!Ordinal_4", routed_socket<4, 3>},
++    {"WS2_32_dll!Ordinal_6", routed_socket<6, 3>},
++    {"WS2_32_dll!Ordinal_112", routed_socket<112, 1>},
++};
++// Guest thread, with the guest signed out of its network.
++extern "C" bool bo2_dw_begin_native() {
++    if (!g_switchable_network || bo2_dw_route_native()) return false;
++    {
++        std::lock_guard<std::mutex> lock(g_local_datagram_mutex);
++        for (const auto &entry:g_local_datagrams) {
++            const bool ok=bo2_dw_adopt_datagram(entry.first,entry.second.ip,entry.second.port);
++            fprintf(stderr,"[steam-switch] datagram socket %u port %u moved=%d\n",entry.first,entry.second.port,ok);
++        }
++    }
++    // Outside the lock: switching the route looks the built-in addresses up (bo2_dw_responder_addresses).
++    bo2_dw_set_route_native(true);
++    return true;
++}
++extern "C" bool bo2_dw_switchable() { return g_switchable_network; }
++// The name the built-in network resolved to this address while the game ran offline. Only addresses it handed out are known.
++extern "C" size_t bo2_dw_responder_addresses(uint32_t *out,size_t capacity) {
++    std::lock_guard<std::mutex> lock(g_local_datagram_mutex);
++    size_t count=0;
++    for (const auto &entry:g_responder_names) if (count<capacity) out[count++]=entry.first;
++    return count;
++}
++extern "C" bool bo2_dw_responder_name(uint32_t ip,char *out,size_t capacity) {
++    std::lock_guard<std::mutex> lock(g_local_datagram_mutex);
++    const auto it=g_responder_names.find(ip);
++    if (it==g_responder_names.end() || it->second.size()+1>capacity) return false;
++    std::memcpy(out,it->second.c_str(),it->second.size()+1);
++    return true;
++}
++#endif
+ #endif
+ extern "C" const ImportEntry* get_remaining_dlls_impls() {
+ #ifdef BO2_NATIVE_WINSOCK
+@@ -6173,7 +6275,24 @@
+         }();
+         return imports.data();
+     }
++#ifdef BO2_UNC_SWITCH
++    static const auto routed = [] {
++        std::vector<ImportEntry> table(std::begin(remaining_dlls_impls), std::end(remaining_dlls_impls));
++        for (auto& entry : table) {
++            if (!entry.name) break;
++            for (const auto& route : routed_socket_imports)
++                if (std::strcmp(entry.name, route.name) == 0) {
++                    g_local_socket[atoi(std::strrchr(route.name,'_')+1)] = entry.impl;
++                    entry.impl = route.impl;
++                    break;
++                }
++        }
++        g_switchable_network = true;
++        return table;
++    }();
++    return routed.data();
+ #endif
++#endif
+ 
+     return remaining_dlls_impls;
+ }

@@ -20,6 +20,13 @@ from runtime_catalog import write_catalog
 
 ALL_MODES = ("sps", "mps", "zms")
 EXECUTABLES = {"sps": "t6sp.exe", "mps": "t6mp.exe", "zms": "t6zm.exe"}
+UNC_SOURCES = ("UNCDirectory.m", "UNCServerBrowser.m", "UNCSession.mm", "UNCProtocol.cpp")
+UNC_EXPORTS = {
+    "_bo2_unc_frontend_prepare", "_bo2_unc_start", "_bo2_unc_join_lobby", "_bo2_unc_host_crossplay_start",
+    "_bo2_unc_relay_begin", "_bo2_steam_switch_request", "_bo2_steam_switch_result",
+    "_bo2_steam_switch_pending", "_bo2_dw_route_native",
+    "_bo2_cmd_queue", "_bo2_unc_set_netfield_checksum", "_ios_game_event",
+}
 
 
 def command(*args):
@@ -27,12 +34,32 @@ def command(*args):
 
 
 def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, lan_root, private_server,
-            unsigned=False, shell_only=False, modes=ALL_MODES, game_file_catalog=None, mp_match_rules=None):
+            unsigned=False, shell_only=False, modes=ALL_MODES, game_file_catalog=None, mp_match_rules=None,
+            unc_assets=None):
     MODES = tuple(mode for mode in ALL_MODES if mode in modes)
     if not MODES:
         raise ValueError("No game mode to package")
     if mp_match_rules and ("mps" not in MODES or not 0 < mp_match_rules.stat().st_size <= 1024 * 1024):
         raise ValueError("MP match rules require Multiplayer and a compiled script of at most 1 MiB")
+    unc_chunks = {}
+    unc_modes = tuple(mode for mode in MODES if unc_assets and mode in ("mps", "zms"))
+    if unc_assets:
+        if not unc_modes:
+            raise ValueError("UNC assets require Multiplayer or Zombies")
+        menu_names = {"mps": "mainmenu.luac", "zms": "mainmenu_zm.luac"}
+        names = ["directory.luac", *(menu_names[mode] for mode in unc_modes)]
+        if "mps" in unc_modes and (unc_assets/"optionssettings.luac").exists():
+            names.append("optionssettings.luac")
+        for name in names:
+            path = unc_assets / name
+            if not path.is_file() or path.stat().st_size > 1024 * 1024:
+                raise ValueError(f"Missing or oversized UNC menu: {path}")
+            chunk = path.read_bytes()
+            if not chunk.startswith(bytes.fromhex("1b4c7561510d0104040404")):
+                raise ValueError(f"Incompatible T6 bytecode: {path}")
+            unc_chunks[name] = chunk
+        if b"Q" * 65536 not in unc_chunks["directory.luac"]:
+            raise ValueError("The UNC directory module is missing its reserved response space")
     root, out, work = root.resolve(), out.resolve(), work.resolve()
     src = Path(__file__).resolve().parent
     # Require the linked game binary and generated memory sections of every listed mode before packaging.
@@ -47,6 +74,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         exports = subprocess.check_output(["xcrun","nm","-gUj",str(binary)],text=True).splitlines()
         if not {"_bo2_ios_start","_bo2_ios_create_surface"} <= set(exports):
             raise ValueError(f"Incomplete {mode} runtime")
+        if mode in unc_modes and not UNC_EXPORTS <= set(exports):
+            raise ValueError(f"The {mode} framework was not linked with UNC and live Steam switching")
         if private[mode]:
             if not {"_bo2_pluto_start", "_bo2_cmd_queue", "_ios_game_event"} <= set(exports):
                 raise ValueError(f"Missing private server entry points in {mode}")
@@ -60,6 +89,9 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                   SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h")
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
+    if unc_assets:
+        settings.update(GCC_PREPROCESSOR_DEFINITIONS="$(inherited) BO2_WITH_UNC=1",
+                        HEADER_SEARCH_PATHS="$(inherited) $(SRCROOT)", CLANG_CXX_LANGUAGE_STANDARD="c++17")
     file_sources = ("GameFileCheck", "GameFileCheckView", "GameFileImport")
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
                  sources=["FullGame.m","TouchOverlay.m",*[name+".m" for name in file_sources],
@@ -67,6 +99,10 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                  dependencies=[{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"},
                                {"sdk":"CoreMotion.framework"},{"sdk":"GameController.framework"}],settings={"base":settings})})
+    if unc_assets:
+        target = project["targets"]["BlackOpsII"]
+        target["sources"].extend("unc/launcher/" + name for name in UNC_SOURCES)
+        target["dependencies"].append({"sdk": "Security.framework"})
     out.parent.mkdir(parents=True,exist_ok=True)
     work.mkdir(parents=True,exist_ok=True)
     with (nullcontext() if shell_only else ZipFile(game_zip)) as game, tempfile.TemporaryDirectory(dir=work) as folder:
@@ -83,6 +119,9 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             if shutil.disk_usage(work).free < total+2*1024**3:
                 raise RuntimeError("Insufficient space to stage the complete game on the selected volume")
         shutil.copyfile(src/"FullGame.m",stage/"FullGame.m")
+        if unc_assets:
+            shutil.copytree(src/"unc/launcher", stage/"unc/launcher")
+            shutil.copytree(src/"unc/common", stage/"unc/common")
         for name in file_sources:
             for suffix in (".h", ".m"):
                 shutil.copyfile(src/(name+suffix), stage/(name+suffix))
@@ -124,6 +163,10 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             info["GameLibraryOrigin"] = library_origin
         info.setdefault("CFBundleURLTypes",[]).append(dict(CFBundleURLName="Steam library callback",
                                                          CFBundleURLSchemes=["bo2library"]))
+        if unc_assets:
+            info["BO2UNCJoiningEnabled"] = True
+            info["BO2UNCLobbyJoiningEnabled"] = True
+            info["BO2UNCModes"] = list(unc_modes)
         info_path.write_bytes(plistlib.dumps(info))
         notices=app/"SteamAuthNotices"
         notices.mkdir()
@@ -150,6 +193,11 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         if game: game.extractall(app/"Game")
         shutil.copyfile(game_file_catalog or src/"GameFileCatalog.json", app/"GameFileCatalog.json")
         if mp_match_rules: shutil.copyfile(mp_match_rules, app/"Modes/mps/match-rules.gsc")
+        if unc_chunks:
+            menu_folder = app/"UNC/ui"
+            menu_folder.mkdir(parents=True)
+            for name, chunk in unc_chunks.items():
+                (menu_folder/name).write_bytes(chunk)
         write_catalog(app, root, MODES)
         if not unsigned:
             command("codesign","--force","--sign",identity,"--entitlements",ent,app)
@@ -185,7 +233,8 @@ if __name__=="__main__":
     p.add_argument("--private-server", type=IPv4Address, help="Private IPv4 gateway preset for the Join menu and USB fallback")
     p.add_argument("--game-file-catalog", type=Path, help="Optional GameFileCatalog.json for checking your PC copy")
     p.add_argument("--mp-match-rules", type=Path, help="Your compiled Multiplayer match-rules script")
+    p.add_argument("--unc-assets", type=Path, help="Directory with the compiled UNC menus")
     a=p.parse_args()
     if not a.unsigned and not a.team: p.error("--team is required unless --unsigned")
     package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.lan_root,a.private_server,
-            a.unsigned,a.shell_only,a.modes,a.game_file_catalog,a.mp_match_rules)
+            a.unsigned,a.shell_only,a.modes,a.game_file_catalog,a.mp_match_rules,a.unc_assets)

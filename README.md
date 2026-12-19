@@ -63,8 +63,8 @@ full list, with what is left out and why, is in [CHANGELOG.md](CHANGELOG.md). In
 - new touch controls (look stick, gyro aim, auto sprint, rumble), a frame-rate target with automatic cooling, one log per session in the Files app;
 - a GitHub build that checks your files first and a [one-page guide](docs/BUILD-ON-GITHUB.md).
 
-Not in the kit: the UNC crossplay network (host and guest, directory, relay), the live Steam switch, the screens around them, custom
-maps and mods. They need a third-party kit and game-derived script data, so they cannot be rebuilt from your own executables alone.
+The unreleased source adds optional [UNC crossplay and live Steam switching](docs/INSTALL.md#unc-crossplay-and-steam-switching)
+for stock maps in Multiplayer and Zombies. Custom map and mod support remains outside this build kit.
 Credit for four of the fixes goes to [adrbn and the bo2-mac contributors](CHANGELOG.md#credits).
 
 ## Results

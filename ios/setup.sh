@@ -39,6 +39,8 @@
 #   NO_INTERP_LIFT   1 leaves the blocks the game runs through the interpreter untranslated (the pre-0.8.21 behaviour)   (link)
 #   NO_NATIVE_REVERB 1 keeps the translated Sound Mix reverb instead of the native one                                    (link)
 #   PLUTO_LUA_ZIP  your own capture of the nine r5369 Multiplayer interface scripts
+#   UNC            1 enables UNC and live Steam switching in Multiplayer and Zombies (link, package)
+#   UNC_ASSETS     optional directory with your own prepared UNC menu bytecode (package)
 set -eu -o pipefail
 [ $# -ge 1 ] || { sed -n '2,40p' "$0"; exit 2; }
 mkdir -p "$1"; ROOT=$(cd "$1" && pwd); shift
@@ -57,7 +59,7 @@ UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
 VPX=v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
-LINK_REV=0.8.21-r2
+LINK_REV=0.8.21-r3
 ONLINE=${ONLINE:-1}
 PRIVATE_SERVER=${PRIVATE_SERVER:-1}
 # The link stage changes folder, so the scripts' path is made absolute here.
@@ -72,6 +74,17 @@ mp_private() { [ "$PRIVATE_SERVER" = 1 ] && [ -n "${PLUTO_LUA_ZIP:-}" ]; }
 for mode in $MODES; do
   case $mode in sps|mps|zms) ;; *) echo "setup: MODES may only hold sps, mps and zms (got '$mode')" >&2; exit 1;; esac
 done
+UNC=${UNC:-0}
+if [ "$UNC" = 1 ]; then
+  case " $MODES " in *" mps "*|*" zms "*) ;; *) echo "setup: UNC requires Multiplayer or Zombies" >&2; exit 1;; esac
+  if [ "$PRIVATE_SERVER" != 1 ] || [ "$ONLINE" != 1 ]; then
+    echo "setup: UNC requires PRIVATE_SERVER=1 and ONLINE=1" >&2
+    exit 1
+  fi
+  case " $MODES " in
+    *" mps "*) mp_private || { echo "setup: Multiplayer UNC requires PLUTO_LUA_ZIP" >&2; exit 1; } ;;
+  esac
+fi
 exe_of() { case $1 in sps) echo t6sp;; mps) echo t6mp;; zms) echo t6zm;; esac; }
 say() { echo "[$(date +%H:%M:%S)] $*"; }
 die() { echo "setup: $*" >&2; exit 1; }
@@ -126,6 +139,11 @@ stage_source() {
     git -C "$ROOT/conversion" apply -p1 "$HERE/dlc-zone-names.patch"
     touch "$ROOT/conversion/.ios-dlc-zone-names"
   fi
+  if [ ! -f "$ROOT/conversion/.ios-unc-switch" ]; then
+    # The upstream Winsock table uses CRLF even in the macOS checkout.
+    git -C "$ROOT/conversion" apply --ignore-space-change -p1 "$HERE/unc-switch.patch"
+    touch "$ROOT/conversion/.ios-unc-switch"
+  fi
   say "source ready"
 }
 
@@ -151,7 +169,7 @@ stage_deps() {
     [ -s tci-device/config-host.mak ] || { rm -rf tci-device; die "Unicorn's configure step failed (no config-host.mak); see $ROOT/deps/tci.log"; }
     cmake --build tci-device -j"$JOBS" >>tci.log 2>&1 || die "Unicorn did not build; see $ROOT/deps/tci.log"
   fi
-  if mp_private && [ ! -x hksc/src/hksc ]; then
+  if { mp_private || [ "$UNC" = 1 ]; } && [ ! -x hksc/src/hksc ]; then
     if [ ! -d hksc ]; then
       git clone -q https://github.com/Jake-NotTheMuss/hksc hksc
       git -C hksc -c advice.detachedHead=false checkout -q $HKSC
@@ -202,6 +220,7 @@ stage_link() {
         [ -x deps/hksc/src/hksc ] || die "Hksc is not built; run the deps stage with PLUTO_LUA_ZIP set"
         options="$options --private-server --lua-zip $PLUTO_LUA_ZIP --hksc deps/hksc/src/hksc"
       fi
+      [ "$UNC" != 1 ] || options="$options --unc"
     fi
     # A framework is kept only if it was linked with the same transports.
     [ -z "${NO_INTERP_LIFT:-}" ] || options="$options --no-interp-lift"
@@ -233,6 +252,13 @@ stage_package() {
   [ -z "${RECEIPT:-}" ] || options+=(--receipt "$RECEIPT")
   [ -z "${GAME_FILE_CATALOG:-}" ] || options+=(--game-file-catalog "$GAME_FILE_CATALOG")
   [ -z "${MP_MATCH_RULES:-}" ] || options+=(--mp-match-rules "$MP_MATCH_RULES")
+  if [ "$UNC" = 1 ]; then
+    if [ -z "${UNC_ASSETS:-}" ]; then
+      UNC_ASSETS="$ROOT/unc-menus"
+      python3 "$HERE/unc/prepare_menus.py" "$ROOT/deps/hksc/src/hksc" "$UNC_ASSETS" --modes $MODES
+    fi
+    options+=(--unc-assets "$UNC_ASSETS")
+  fi
   # shellcheck disable=SC2086
   python3 "$HERE/package_game.py" "$ROOT" "${GAME_ZIP:-none}" "$ROOT/out/BlackOpsII.ipa" "$ROOT/package-work" \
     --bundle-id "$BUNDLE_ID" --modes $MODES "${options[@]}"

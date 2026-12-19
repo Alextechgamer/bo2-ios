@@ -6,6 +6,7 @@
 - Multiplayer builds can apply the scorestreak match-rules fix when the builder supplies a compiled script. See [the installation guide](docs/INSTALL.md#multiplayer-scorestreak-rules).
 - The Multiplayer build translates six more blocks that used the interpreter in the V8 iPhone profile.
 - Owned Zombies DLC is recognized by its Zombies load-zone filename. Multiplayer load zones qualify for Multiplayer packs.
+- Optional UNC crossplay adds the directory, stock-map hosting and joining, and live switching between UNC and Steam in Multiplayer and Zombies. See [the build instructions](docs/INSTALL.md#unc-crossplay-and-steam-switching).
 
 ## 0.8.21 (December 2026)
 

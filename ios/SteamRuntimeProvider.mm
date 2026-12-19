@@ -30,6 +30,11 @@ extern "C" BO2SteamProviderV1 bo2_ios_steam_provider_snapshot(void) {
     return provider ? *provider : BO2SteamProviderV1{};
 }
 
+extern "C" void bo2_ios_clear_steam_provider(void) {
+    std::atomic_store_explicit(&active, std::shared_ptr<const BO2SteamProviderV1>{},
+                               std::memory_order_release);
+}
+
 static int32_t copyTicket(const BO2SteamProviderV1 *provider, uint64_t handle, void *destination,
         uint32_t capacity, uint32_t *requiredSize, uint32_t *steamResult) {
     if (requiredSize) *requiredSize = 0;

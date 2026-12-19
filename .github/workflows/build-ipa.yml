@@ -19,6 +19,10 @@ on:
         description: Only test the build machine (tools, source, libraries). Needs no game files.
         type: boolean
         default: false
+      unc:
+        description: Add UNC crossplay and live Steam switching. Multiplayer requires pluto-lua.zip in the private inputs release.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -138,6 +142,21 @@ jobs:
           files=$(gh release view inputs --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
           optional="$RUNNER_TEMP/bo2-user-inputs"
           mkdir -p "$optional"
+          if [ "${{ inputs.unc }}" = true ]; then
+            case " $modes " in
+              *" mps "*)
+                if ! printf '%s\n' "$files" | grep -Fxq pluto-lua.zip; then
+                  echo "::error::Multiplayer UNC needs your own pluto-lua.zip attached to the private inputs release."
+                  exit 1
+                fi
+                gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$optional" --pattern pluto-lua.zip
+                echo "PLUTO_LUA_ZIP=$optional/pluto-lua.zip" >> "$GITHUB_ENV"
+                ;;
+              *" zms "*) ;;
+              *) echo "::error::UNC requires Multiplayer or Zombies."; exit 1 ;;
+            esac
+            echo "UNC=1" >> "$GITHUB_ENV"
+          fi
           if printf '%s\n' "$files" | grep -Fxq GameFileCatalog.json; then
             gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$optional" --pattern GameFileCatalog.json
             echo "GAME_FILE_CATALOG=$optional/GameFileCatalog.json" >> "$GITHUB_ENV"
