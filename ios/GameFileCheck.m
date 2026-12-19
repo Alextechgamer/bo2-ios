@@ -264,7 +264,7 @@ static BO2LayoutIssue *Blocked(NSString *summary) {
         NSString *abs = Join(_root, rel);
         NSArray *inner = ListNames(abs) ?: @[];
         BOOL hasZone = NO;
-        // FILES-107: a game folder's zone/ holds game files. A zone/ of something else (a PC tool under Plugins/) does not
+        // A game folder's zone/ holds game files. A zone/ of something else (a PC tool under Plugins/) does not
         // count, so it can neither block the set ("more than one game folder") nor be moved up.
         for (NSString *n in inner) if (EqualFold(n, @"zone") && IsRealDir(Join(abs, n)) && [self zoneHasGameFiles:Join(abs, n)]) hasZone = YES;
         if (hasZone) { [found addObject:rel]; continue; }

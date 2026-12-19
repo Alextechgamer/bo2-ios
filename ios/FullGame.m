@@ -158,7 +158,7 @@ static void ConfigureRuntime(NSString *mode) {
 }
 
 // Keep assets in their source folder, with writable players beside links.
-// FILES-107: the files come from the chosen set of game files (Documents/GameFiles/<name>, the bundle, or the old hidden
+// The files come from the chosen set of game files (Documents/GameFiles/<name>, the bundle, or the old hidden
 // Steam folder; BO2ChooseGameSet). The game always runs from Application Support/BO2: the real players/ (saves, stats,
 // config) shared by every set, plus links to the few names the engine reads from the set (BO2GameEntryAllowed).
 // nil mode: any mode, never asks. Missing files: domain BO2Files, code 1. More than one usable set and none chosen:
@@ -2205,7 +2205,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
-    // FILES-107: without files for this mode (or with several sets and none chosen) the Game Files screen opens, and the
+    // Without files for this mode (or with several sets and none chosen) the Game Files screen opens, and the
     // choice goes on by itself once the files are there.
     __weak ModePicker *weakSelf = self;
     if (![self gameFolderForMode:mode retry:^{ [weakSelf choose:sender]; }]) return;
@@ -2668,7 +2668,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         [NSString stringWithFormat:@"%@.framework/%@",mode,mode]];
     void *handle = dlopen(library.fileSystemRepresentation, RTLD_NOW|RTLD_LOCAL);
     if (!handle) { _status.text = [NSString stringWithUTF8String:dlerror()]; return; }
-    // FILES-107: the runtime fixed its root when the mode loaded; later lookups (Steam switch, UNC, mods) keep this set.
+    // The runtime fixed its root when the mode loaded; later lookups (Steam switch, UNC, mods) keep this set.
     if (!gPinnedGameDirectory) gPinnedGameDirectory = GameDirectoryForMode(mode, NULL);
     // A Zombies runtime without the hand-registration entries (bo2_zm_prepare_hijacked_*) loads the imported map's own
     // unsigned fastfiles (UnsignedZone.cpp) and takes its compiled gameplay scripts by name from BO2_LOCAL_SCRIPTS.
@@ -3009,7 +3009,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 @implementation GameApp
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
     BO2RL_Launch();   // this session's own log file, lifecycle, thermal state, network, heartbeat
-    // FILES-107: one visible folder. The Steam download moves out of hidden Application Support (one rename), and a PC copy
+    // One visible folder. The Steam download moves out of hidden Application Support (one rename), and a PC copy
     // put straight into GameFiles becomes the set "PC copy".
     BO2MigrateHiddenGameFiles();
     BO2MoveFlatCopyIn(BO2GameSetPlaces.app);

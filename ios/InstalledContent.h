@@ -1,5 +1,5 @@
 #pragma once
-// FILES-107: the DLC packs, shared by the launcher (GameFileSets.m, one status line per pack) and checked against the
+// The DLC packs, shared by the launcher (GameFileSets.m, one status line per pack) and checked against the
 // runtime's ISteamApps::BIsDlcInstalled table. Plain C, so a C++ test can include this header without Foundation.
 // Load zones: Multiplayer packs use dlcN_load_mp.ff; Zombies packs use dlczmN_load_zm.ff (t6zm.exe holds the literal
 // "dlczm0" and builds "%s_load%s"; the PC copy on the phone has dlczm0..4_load_zm.ff). dlcN_load_zm.ff is the old guess,
@@ -9,10 +9,10 @@ typedef struct {
     unsigned mpApp, zmApp;   // Steam app ids the game asks about (0 = none)
     const char *mpZone;      // the file that shows the Multiplayer part is here (NULL = none)
     const char *zmZone;      // the file that shows the Zombies part is here (NULL = none)
-    const char *zmOldZone;   // the only files game frameworks before FILES-107 accept for the Zombies id (see below)
+    const char *zmOldZone;   // the only files game frameworks before the sets of game files accept for the Zombies id (see below)
     const char *zmAltZone;   // the old guess dlcN_load_zm.ff, which the rebuilt runtime also accepts for the Zombies id
 } BO2DLCPack;
-// Game frameworks built before FILES-107 (0.8.21 and older) unlock a Zombies pack id only on dlcN_load_mp.ff or
+// Game frameworks built before the sets of game files (0.8.21 and older) unlock a Zombies pack id only on dlcN_load_mp.ff or
 // dlcN_load_zm.ff, never on dlczmN_load_zm.ff. 0 = this app carries such frameworks, so the launcher's lines follow that
 // rule (the default in this kit, whose runtime patch does not change the DLC table); 1 = frameworks whose DLC table also
 // accepts dlczmN_load_zm.ff (build with -DBO2_RUNTIME_DLCZM_NAMES=1 once the runtime has it).

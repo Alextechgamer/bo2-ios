@@ -208,7 +208,7 @@ BOOL BO2GameFolderUsable(NSURL *folder, NSArray<NSString *> *modes, NSDictionary
 NSUInteger BO2FixGameFolderLayout(NSURL *folder, NSDictionary *catalog) { return FixLayout(folder, catalog); }
 BOOL BO2GameFolderStillChanging(NSURL *folder) { return StillChanging(folder); }
 
-// FILES-107: the app chooses between sets of game files (GameFileSets.m); the old bundle-first order above stays for the
+// The app chooses between sets of game files (GameFileSets.m); the old bundle-first order above stays for the
 // candidate tests only.
 BO2FilesChoice *BO2ChooseAppGameFiles(NSString *mode) { return BO2ChooseGameSet(mode); }
 

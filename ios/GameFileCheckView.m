@@ -134,7 +134,7 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     [self updateButtons];
 }
 
-#pragma mark Sets of game files (FILES-107)
+#pragma mark Sets of game files
 
 // Statuses are worked out on a background queue (a size check of every set), then one row per set is shown.
 - (void)loadSets {

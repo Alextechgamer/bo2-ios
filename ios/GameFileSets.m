@@ -88,7 +88,7 @@ NSString *BO2MigrateHiddenGameFilesIn(BO2GameSetPlaces *places) {
     }
     if (!Exists(old)) {
         // Done only when no paused download is left behind either (its rename can fail, or GameFiles/.Steam.partial can
-        // already exist): otherwise the next launch tries again (FILES-107 review 5).
+        // already exist): otherwise the next launch tries again.
         if (!Exists(oldPartial)) [places.defaults setBool:YES forKey:kMigratedKey];
         return @"none";
     }
@@ -113,7 +113,7 @@ static BOOL HasZoneFolder(NSString *dir) {
 }
 
 // A PC copy being moved carries this file until its zone/ (moved last) is in place, so an interrupted move resumes into
-// the same folder on the next launch instead of starting "PC copy 2" (FILES-107 sim e4).
+// The same folder on the next launch instead of starting "PC copy 2".
 static NSString *const kMovingMarker = @".bo2-moving";
 
 NSUInteger BO2MoveFlatCopyIn(BO2GameSetPlaces *places) {
@@ -235,11 +235,11 @@ BOOL BO2DLCZonePresent(NSURL *folder, const char *zoneName) {
 }
 
 // One part of a pack (its Multiplayer or its Zombies app id): the files the game in this app looks for, and ownership.
-// The Multiplayer part counts only its MP file and the Zombies part only its ZM file (FILES-107 review 3), as
+// The Multiplayer part counts only its MP file and the Zombies part only its ZM file, as
 // the rebuilt runtime's DLC table does. While the app carries game frameworks older than that table
 // (BO2_RUNTIME_DLCZM_NAMES 0), the Zombies part is seen by the game only through the pack's old name (zmOldZone,
-// the MP load file), so the line says so instead of promising a pack the game keeps hidden (FILES-107 sim g).
-// The rebuilt runtime also takes the old Zombies guess dlcN_load_zm.ff (altZone), so the line counts it too (REVIEW-108 2).
+// The MP load file), so the line says so instead of promising a pack the game keeps hidden.
+// The rebuilt runtime also takes the old Zombies guess dlcN_load_zm.ff (altZone), so the line counts it too.
 static NSString *DLCPartText(NSURL *folder, unsigned app, const char *zone, const char *oldZone, const char *altZone,
                              NSDictionary *receipt, NSArray *owned, NSArray *installed) {
     BOOL files = BO2DLCZonePresent(folder, zone);
@@ -350,7 +350,7 @@ void BO2RememberGameSet(NSString *identifier) { BO2RememberGameSetIn(BO2GameSetP
 NSString *BO2RememberedGameSet(void) { return [NSUserDefaults.standardUserDefaults stringForKey:BO2GameSetChosenKey]; }
 
 // The source an older build remembered (BO2GameFilesLastSource: 1 bundle, 2 Documents, 3 download) no longer picks a
-// set (FILES-107 review 2): saves are shared by every set now, so there is nothing to keep in place, and on a phone that
+// set: saves are shared by every set now, so there is nothing to keep in place, and on a phone that
 // had both the hidden Steam download and a copied folder the old value would hide the picker for good. It is logged once.
 static void MapOldSource(BO2GameSetPlaces *places) {
     NSUserDefaults *defaults = places.defaults;
@@ -388,7 +388,7 @@ BO2FilesChoice *BO2ChooseGameSetIn(BO2GameSetPlaces *places, NSString *mode, BOO
     for (BO2GameSet *set in usable) if ([set.identifier isEqualToString:remembered]) pick = set;
     if (!pick && usable.count == 1) {
         pick = usable.firstObject;
-        // Remembered only when the player has no choice that still exists (FILES-107 review 1): a chosen set that lacks
+        // Remembered only when the player has no choice that still exists: a chosen set that lacks
         // this mode, or is still being copied into, is used again next time once it can be.
         BOOL rememberedListed = NO;
         for (BO2GameSet *set in sets) if ([set.identifier isEqualToString:remembered]) rememberedListed = YES;

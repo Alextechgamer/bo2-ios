@@ -1,4 +1,4 @@
-// Sets of game files (FILES-107). Foundation only, so the macOS tests can drive it.
+// Sets of game files. Foundation only, so the macOS tests can drive it.
 //
 // Every set is one folder the Files app can see: Documents/GameFiles/<name>/. The in-app Steam download is the set named
 // "Steam"; a copy from a PC is any other folder there. A build that carries the files adds one more set, "Built into the

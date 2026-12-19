@@ -28,7 +28,7 @@ typedef NS_ENUM(NSInteger, BO2FilesSource) {
 @property(nonatomic) NSUInteger fixedItems;                 // moved or renamed silently in Documents/GameFiles
 @property(nonatomic) BOOL stillChanging;                    // Documents/GameFiles was written to a moment ago (a copy may be running)
 @property(nonatomic) unsigned long long presentBytes;       // bytes of the needed files found; steady once a copy has finished
-// FILES-107: the set of game files the folder belongs to ("set:<folder name>", "bundle", "old-download"), and whether more
+// The set of game files the folder belongs to ("set:<folder name>", "bundle", "old-download"), and whether more
 // than one set could be used and the player has to choose (folder is nil then; only the Game Files screen asks).
 @property(nonatomic, copy, nullable) NSString *setIdentifier;
 @property(nonatomic) BOOL needsPick;
@@ -56,13 +56,13 @@ NSArray<BO2FilesCandidate *> *BO2StandardCandidates(void);
 extern double BO2GameFilesSettleSeconds;
 BO2FilesChoice *BO2ChooseGameFiles(NSArray<BO2FilesCandidate *> *candidates, NSString * _Nullable mode,
                                    BO2FilesSource preferred, NSDictionary * _Nullable catalog);
-// FILES-107: the app's choice is made between sets of game files (GameFileSets.h, BO2ChooseGameSet): the set the player
+// The app's choice is made between sets of game files (GameFileSets.h, BO2ChooseGameSet): the set the player
 // chose, else the only usable one, else the player is asked (needsPick). The bundle no longer always wins.
 BO2FilesChoice *BO2ChooseAppGameFiles(NSString * _Nullable mode);
 // The modes for which at least one set of game files is usable, in sps, mps, zms order (the Game Files screen).
 NSArray<NSString *> *BO2ReadyModes(NSArray<NSString *> *modes);
 
-// The per-folder steps the set chooser uses (FILES-107).
+// The per-folder steps the set chooser uses.
 // Usable for one of `modes` (nil = any mode): no needed file missing, empty or unreadable. `present`: bytes of needed files found.
 BOOL BO2GameFolderUsable(NSURL *folder, NSArray<NSString *> * _Nullable modes, NSDictionary * _Nullable catalog,
                          unsigned long long * _Nullable present);

@@ -1,4 +1,4 @@
-// FILES-107 unit tests for GameFileSets.m, on fake files in a temporary folder (macOS, Foundation only).
+// Unit tests for GameFileSets.m, on fake files in a temporary folder (macOS, Foundation only).
 // Build and run (macOS): sh ios/tests/run_gamefilesets_tests.sh
 #import <Foundation/Foundation.h>
 #import "GameFileSets.h"
@@ -184,7 +184,7 @@ static void TestChoice(void) {
     CHECK("choice: remembered set not usable for the mode, one other is: that one (not remembered when asked not to)",
           [c.setIdentifier isEqual:@"set:PC"] && [Chosen() isEqual:@"set:Steam"]);
     c = BO2ChooseGameSetIn(gPlaces, @"sps", YES);
-    CHECK("choice: the same with remember (the app's path): used this time, the player's choice stays (review 1)",
+    CHECK("choice: the same with remember (the app's path): used this time, the player's choice stays",
           [c.setIdentifier isEqual:@"set:PC"] && [Chosen() isEqual:@"set:Steam"], "%s", Chosen().UTF8String);
     c = BO2ChooseGameSetIn(gPlaces, @"mps", YES);
     CHECK("choice: and the next Multiplayer start uses the chosen set again", [c.setIdentifier isEqual:@"set:Steam"]);
@@ -249,7 +249,7 @@ static void TestChoice(void) {
     BO2GameFilesSettleSeconds = 30;
     c = BO2ChooseGameSetIn(gPlaces, @"mps", YES);
     BO2GameFilesSettleSeconds = 0;
-    CHECK("choice: the chosen set being copied into: Steam this time, the choice stays (review 1)",
+    CHECK("choice: the chosen set being copied into: Steam this time, the choice stays",
           [c.setIdentifier isEqual:@"set:Steam"] && [Chosen() isEqual:@"set:PC"], "%s", Chosen().UTF8String);
     c = BO2ChooseGameSetIn(gPlaces, @"mps", YES);
     CHECK("choice: once the copy settles the chosen set is used", [c.setIdentifier isEqual:@"set:PC"]);
@@ -396,7 +396,7 @@ static void TestDLC(void) {
     NSURL *url = [NSURL fileURLWithPath:set isDirectory:YES];
     NSDictionary *receipt = @{@"owned": @[@202990, @219097, @219092, @219102], @"installed": @[]};
     NSArray *lines = BO2DLCLinesForFolder(url, receipt);
-    // Each part of a pack is judged on its own mode's file and its own app id (review 3).
+    // Each part of a pack is judged on its own mode's file and its own app id.
     NSArray *want = @[@"Revolution (Multiplayer): files here, you own it: playable",
                       @"Uprising (Zombies): files here, not owned: hidden in the game",
                       @"Vengeance (Zombies): owned, files missing", @"Nuketown 2025: files here, not owned: hidden in the game",
@@ -416,7 +416,7 @@ static void TestDLC(void) {
     NSString *zmOnly = P(@"Documents/GameFiles/ZM");
     Put([zmOnly stringByAppendingPathComponent:@"zone/all/dlczm4_load_zm.ff"], @"a");
     lines = BO2DLCLinesForFolder([NSURL fileURLWithPath:zmOnly isDirectory:YES], @{@"owned": @[@219104], @"installed": @[]});
-    CHECK("dlc: owned Zombies files the shipped game does not see are not called playable (sim g)",
+    CHECK("dlc: owned Zombies files the shipped game does not see are not called playable",
           BO2_RUNTIME_DLCZM_NAMES ? [lines isEqual:@[@"Apocalypse (Zombies): files here, you own it: playable"]]
                                   : [lines isEqual:@[@"Apocalypse (Zombies): files here, you own it, not used by the game in this version"]],
           "%s", lines.description.UTF8String);
@@ -425,11 +425,11 @@ static void TestDLC(void) {
     CHECK("dlc: with the pack's MP file too (a full PC copy) both parts are playable", [lines isEqual:@[@"Apocalypse: files here, you own it: playable"]],
           "%s", lines.description.UTF8String);
     Wipe(@"Documents/GameFiles/ZM");
-    // REVIEW-108 2: the rebuilt runtime also unlocks a Zombies id on the old name dlcN_load_zm.ff, so the line agrees.
+    // The rebuilt runtime also unlocks a Zombies id on the old name dlcN_load_zm.ff, so the line agrees.
     NSString *zmAlt = P(@"Documents/GameFiles/ZMAlt");
     Put([zmAlt stringByAppendingPathComponent:@"zone/all/dlc3_load_zm.ff"], @"v");
     lines = BO2DLCLinesForFolder([NSURL fileURLWithPath:zmAlt isDirectory:YES], @{@"owned": @[@219102], @"installed": @[]});
-    CHECK("dlc: owned Zombies pack on the old name dlcN_load_zm.ff follows the runtime (review 108)",
+    CHECK("dlc: owned Zombies pack on the old name dlcN_load_zm.ff follows the runtime",
           BO2_RUNTIME_DLCZM_NAMES ? [lines isEqual:@[@"Vengeance (Zombies): files here, you own it: playable"]]
                                   : [lines isEqual:@[@"Vengeance (Zombies): owned, files missing"]],
           "%s", lines.description.UTF8String);

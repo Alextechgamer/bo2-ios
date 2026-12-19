@@ -73,7 +73,7 @@ struct BO2SteamLibraryView: View {
         defer { checking = false }
         let root = Bundle.main.bundleURL
         let bundledGame = root.appendingPathComponent("Game")
-        // FILES-107: the set of game files the launcher uses (the chosen one, else the only usable one); the bundle no
+        // the set of game files the launcher uses (the chosen one, else the only usable one); the bundle no
         // longer always wins. A copy from a PC carries no Steam-built executables to check.
         let choice = BO2ChooseAppGameFiles(nil)
         let bundled = choice.source == .bundle

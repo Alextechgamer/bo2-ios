@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) BO2FilesChoice *(^probe)(void);
 // Reported AFTER the screen is dismissed. action: "download" or "ready" (the files appeared while the screen was open).
 @property(nonatomic, copy, nullable) void (^onAction)(NSString *action);
-// FILES-107: the modes this build has. The screen lists every set of game files (Documents/GameFiles/<name>, the bundle)
+// The modes this build has. The screen lists every set of game files (Documents/GameFiles/<name>, the bundle)
 // with one line per mode and per DLC pack; tapping a set chooses it (BO2RememberGameSet). When pendingMode is set and the
 // chosen set has what it needs, the screen closes with "ready".
 @property(nonatomic, copy, nullable) NSArray<NSString *> *modes;
