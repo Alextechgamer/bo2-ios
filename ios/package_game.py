@@ -6,6 +6,7 @@ By default the app is signed with your Xcode team and carries the game files.
 The output volume needs space for the unpacked game, the app and the final ZIP.
 """
 import argparse
+import hashlib
 from contextlib import nullcontext
 from ipaddress import IPv4Address
 import json
@@ -33,11 +34,24 @@ def add_iphone_icon(app, info, source):
     info["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}}
 
 
+def stage_hijacked_assets(source, app):
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != "367d46967bb48699cd5bc00c8439a6707ec1fbeb90a2ef9e87358dffc6e22391":
+        raise ValueError("Unexpected Hijacked asset package")
+    (app / "HijackedAssets.bin").write_bytes(data)
+
+
 def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, lan_root, private_server,
-            unsigned=False, shell_only=False, modes=ALL_MODES, unc_resources=None, app_icon=None):
+            unsigned=False, shell_only=False, modes=ALL_MODES, unc_resources=None, app_icon=None,
+            hijacked_iwd=None, gsc_compiler=None, hijacked_zone=None, hijacked_assets=None):
     MODES = tuple(mode for mode in ALL_MODES if mode in modes)
     if not MODES:
         raise ValueError("No game mode to package")
+    if hijacked_assets and not hijacked_iwd:
+        raise ValueError("Hijacked assets require the custom map inputs")
+    if any((hijacked_iwd, gsc_compiler, hijacked_zone)) and (
+            not all((hijacked_iwd, gsc_compiler, hijacked_zone)) or "zms" not in MODES):
+        raise ValueError("Hijacked scripts require the IWD, decoded main zone, T6 compiler and Zombies mode")
     root, out, work = root.resolve(), out.resolve(), work.resolve()
     src = Path(__file__).resolve().parent
     # Require the linked game binary and generated memory sections of every listed mode before packaging.
@@ -75,8 +89,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
-                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","UNCSession.mm","UNCProtocol.cpp","GameFileImport.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
-                 dependencies=[{"sdk":"Security.framework"},{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
+                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","UNCSession.mm","UNCProtocol.cpp","GameFileImport.m","LocalContent.m","BO2CustomMap.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
+                 dependencies=[{"sdk":"Security.framework"},{"sdk":"GameController.framework"},{"sdk":"CoreMotion.framework"},{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"}],settings={"base":settings})})
     out.parent.mkdir(parents=True,exist_ok=True)
     work.mkdir(parents=True,exist_ok=True)
@@ -97,14 +111,17 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(src/"SteamInstaller.h",stage/"SteamInstaller.h")
         for name in ("TouchOverlay.h","TouchOverlay.m"): shutil.copyfile(src/name,stage/name)
         for name in ("UNCDirectory.h","UNCDirectory.m","UNCServerBrowser.h","UNCServerBrowser.m"): shutil.copyfile(src/name,stage/name)
-        for name in ("UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCQuickJoin.h","UNCFlow.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
+        for name in ("RunMemory.h","UNCMatchHost.h","UNCHost.h","UNCHostLAN.h","UNCHostForm.h","UNCJoin.h","UNCMatchMenu.inc","UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCQuickJoin.h","UNCFlow.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
         for name in ("GameFileImport.h","GameFileImport.m"): shutil.copyfile(src/name,stage/name)
+        for name in ("LocalContent.h","LocalContent.m","BO2CustomMap.h","BO2CustomMap.m","BO2HijackedMap.h"): shutil.copyfile(src/name,stage/name)
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")
         shutil.copyfile(src/"SteamRuntimeProvider.h",stage/"SteamRuntimeProvider.h")
         shutil.copyfile(src/"SwiftBridge.h",stage/"SwiftBridge.h")
         shutil.copyfile(src/"InstalledContent.h",stage/"InstalledContent.h")
         shutil.copytree(src/"SteamAuth",stage/"SteamAuth")
         shutil.copytree(src/"SteamServices",stage/"SteamServices")
+        shutil.copytree(src/"LocalZoneReader",stage/"LocalZoneReader")
+        project["targets"]["BlackOpsII"]["sources"].extend(["LocalZoneReader/chunk.c","LocalZoneReader/local_zone.c"])
         spec=stage/"project.json"
         spec.write_text(json.dumps(project))
         command("xcodegen","generate","--spec",spec)
@@ -126,11 +143,15 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         artwork = src / "Artwork"
         add_iphone_icon(app, info, app_icon or artwork / "AppIcon.png")
         (app / "Artwork").mkdir(exist_ok=True)
+        shutil.copyfile(artwork / "Launcher.jpg", app / "Artwork" / "Launcher.jpg")
         for name in ("Campaign", "Multiplayer", "Zombies"):
             shutil.copyfile(artwork / f"{name}.png", app / "Artwork" / f"{name}.png")
         info["NSLocalNetworkUsageDescription"] = "Connect to a private game server on your local network."
+        info["NSMotionUsageDescription"] = "Use device rotation to aim when gyro aiming is enabled."
         info["BO2UNCJoiningEnabled"] = unc_joining
         info["BO2UNCLobbyJoiningEnabled"] = unc_lobby_joining
+        # Full custom-map packages include the scripts, navigation and pinned asset image.
+        info["BO2HijackedMapEnabled"] = bool(hijacked_assets)
         # Without this an iPhone shows at most 60 frames a second, whatever the game's own limit is.
         info["CADisableMinimumFrameDurationOnPhone"] = True
         info["UIFileSharingEnabled"] = True
@@ -147,6 +168,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         for name in ("COPYING","LICENSE-EXCEPTION.md","UPSTREAM.md"):
             shutil.copyfile(src/"SteamAuth"/name,notices/name)
         shutil.copyfile(src/"SteamServices/Content/ZSTD-LICENSE",notices/"ZSTD-LICENSE")
+        shutil.copyfile(src/"LocalZoneReader/COPYING",notices/"LocalZoneReader-COPYING")
+        shutil.copyfile(src/"LocalZoneReader/NOTICE.md",notices/"LocalZoneReader-NOTICE.md")
         shutil.copyfile(src/"CYPORT-LICENSE",notices/"CYPORT-LICENSE")
         # Without a receipt the app holds no account: every mode then starts on the signed-in Steam session.
         if receipt: shutil.copyfile(receipt, app/"SteamOwnership.plist")
@@ -167,6 +190,13 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         if game: game.extractall(app/"Game")
         if unc_resources:
             shutil.copytree(unc_resources, app/"UNC")
+        if hijacked_iwd:
+            from prepare_hijacked_scripts import prepare
+            from prepare_hijacked_navigation import prepare as prepare_navigation
+            prepare(hijacked_iwd, gsc_compiler, app/"HijackedScripts", hijacked_zone)
+            (app/"HijackedNavigation.bin").write_bytes(prepare_navigation(hijacked_zone))
+            if hijacked_assets:
+                stage_hijacked_assets(hijacked_assets, app)
         write_catalog(app, root, MODES)
         if not unsigned:
             command("codesign","--force","--sign",identity,"--entitlements",ent,app)
@@ -202,7 +232,11 @@ if __name__=="__main__":
     p.add_argument("--private-server", type=IPv4Address, help="Private IPv4 gateway preset for the Join menu and USB fallback")
     p.add_argument("--unc-resources", type=Path, help="Private test resources prepared by prepare_unc_resources.py")
     p.add_argument("--app-icon", type=Path, help="Square opaque artwork for the iPhone home screen")
+    p.add_argument("--hijacked-iwd", type=Path, help="Personal zm_hijacked.iwd for the custom Zombies map")
+    p.add_argument("--gsc-compiler", type=Path, help="T6 gsc-tool executable for compiling Hijacked scripts")
+    p.add_argument("--hijacked-zone", type=Path, help="Decoded Hijacked main zone containing the map entry script")
+    p.add_argument("--hijacked-assets", type=Path, help="Converted HijackedAssets.bin from the native exporter")
     a=p.parse_args()
     if not a.unsigned and not a.team: p.error("--team is required unless --unsigned")
     package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.lan_root,a.private_server,
-            a.unsigned,a.shell_only,a.modes,a.unc_resources,a.app_icon)
+            a.unsigned,a.shell_only,a.modes,a.unc_resources,a.app_icon,a.hijacked_iwd,a.gsc_compiler,a.hijacked_zone,a.hijacked_assets)

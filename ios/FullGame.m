@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <GameController/GameController.h>
 #import <AVFAudio/AVFAudio.h>
 #import <QuartzCore/QuartzCore.h>
 #import "SteamInstaller.h"
@@ -7,7 +8,12 @@
 #import "UNCServerBrowser.h"
 #import "UNCDirectory.h"
 #import "UNCSession.h"
+#import "UNCHostForm.h"
+#import "RunMemory.h"
+#import <malloc/malloc.h>
 #import "GameFileImport.h"
+#import "LocalContent.h"
+#import "BO2CustomMap.h"
 #include <dlfcn.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -84,6 +90,14 @@ static NSTimeInterval Delay(NSString *key, NSTimeInterval fallback) {
 
 static NSTimeInterval UNCConnectDelay(void) { return Delay(@"BO2ConnectDelay",10); }
 
+static BOOL PrepareGuestFrontend(void *handle) {
+    bool (*prepare)(const uint8_t*,size_t,const uint8_t*,size_t)=dlsym(handle,"bo2_unc_frontend_prepare");
+    NSURL *ui=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"UNC/ui"];
+    NSData *main=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"mainmenu.luac"]];
+    NSData *directory=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"directory.luac"]];
+    return prepare && prepare(main.bytes,main.length,directory.bytes,directory.length);
+}
+
 static uint32_t ClientState(void *handle, BOOL mp) {
     uint8_t **arena=dlsym(handle,"bo2_g_base");
     const uint8_t *base=arena ? *arena : NULL;
@@ -120,6 +134,18 @@ static void ConfigureRuntime(NSString *mode) {
         @"BO2_REAL_MUTEX":@"1", @"BO2_HOST_THREADS":@"jq,snd,snddec,srv,backend", @"BO2_HW_ATOMICS":@"2"
     };
     for (NSString *key in settings) setenv(key.UTF8String, [settings[key] UTF8String], 1);
+    // BO2_DIAG turns the runtime's per-frame and periodic diagnostic lines and its stack watch back on. It is off in
+    // normal play. Set the environment variable, or the BO2_DIAG user default (launch argument -BO2_DIAG YES).
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (!getenv("BO2_DIAG") && [defaults boolForKey:@"BO2_DIAG"]) setenv("BO2_DIAG", "1", 1);
+    // Performance Mode: the game's display mode becomes 0.85 of 1280x720 (1088x612), which the Metal drawable follows.
+    // 0.85 is close to the floor: the engine drops display modes under 800x600, so 960x540 stops it in R_Init.
+    // MP chooses its backbuffer before the user can select a lobby. Scale
+    // independently of Performance Mode so the selected FPS remains available.
+    BOOL lighterMP = [mode isEqualToString:@"mps"] && ![defaults boolForKey:@"BO2MPFullResolution"];
+    if ((lighterMP || [defaults boolForKey:@"BO2PerformanceMode"]) && !getenv("BO2_RES_SCALE"))
+        setenv("BO2_RES_SCALE", "0.85", 1);
+    fprintf(stderr,"[render-scale] requested=%s\n",getenv("BO2_RES_SCALE") ?: "1.0");
     if ([mode isEqualToString:@"sps"]) {
         setenv("BO2_MIP_CIBLES", "0", 1);
     } else {
@@ -173,35 +199,42 @@ static NSURL *GameDirectory(NSError **error) {
     return root;
 }
 
-// Launcher buttons. A card is one game mode; a chip is a secondary action.
+static UIColor *MenuOrange(void) {
+    return [UIColor colorWithRed:1 green:0.50 blue:0.12 alpha:1];
+}
+
+static UIFont *MenuFont(CGFloat size) {
+    return [UIFont fontWithName:@"AvenirNextCondensed-Heavy" size:size]
+        ?: [UIFont boldSystemFontOfSize:size];
+}
+
 static UIButton *Card(NSString *title, NSString *subtitle, NSString *artwork) {
-    UIButtonConfiguration *look = UIButtonConfiguration.filledButtonConfiguration;
-    look.title = title;
-    look.subtitle = subtitle;
+    UIButtonConfiguration *look = UIButtonConfiguration.plainButtonConfiguration;
+    look.attributedTitle = [[NSAttributedString alloc] initWithString:title.uppercaseString
+        attributes:@{NSFontAttributeName:MenuFont(23)}];
     NSURL *file = [NSBundle.mainBundle URLForResource:artwork withExtension:@"png" subdirectory:@"Artwork"];
     UIImage *image = file ? [UIImage imageWithContentsOfFile:file.path] : nil;
-    if (image) look.image = [[UIImage imageWithCGImage:image.CGImage scale:3 orientation:UIImageOrientationUp]
-                             imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-    look.imagePlacement = NSDirectionalRectEdgeTop;
-    look.imagePadding = 14;
-    look.titlePadding = 4;
-    look.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
-    look.baseBackgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
-    look.baseForegroundColor = UIColor.whiteColor;
-    look.background.cornerRadius = 18;
-    look.background.strokeColor = [UIColor colorWithWhite:1 alpha:0.14];
-    look.background.strokeWidth = 1;
-    look.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
-        NSMutableDictionary *result = [attributes mutableCopy];
-        result[NSFontAttributeName] = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
-        return result;
+    if (image) look.image = [UIImage imageWithCGImage:image.CGImage
+        scale:CGImageGetWidth(image.CGImage)/30.0 orientation:UIImageOrientationUp];
+    look.imagePadding = 12;
+    look.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    look.contentInsets = NSDirectionalEdgeInsetsMake(2, 12, 2, 12);
+    UIButton *button = [UIButton buttonWithConfiguration:look primaryAction:nil];
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    button.accessibilityLabel = title;
+    button.accessibilityHint = subtitle;
+    button.configurationUpdateHandler = ^(UIButton *sender) {
+        UIButtonConfiguration *config = sender.configuration;
+        BOOL active = sender.selected || sender.highlighted || sender.focused;
+        config.baseForegroundColor = UIColor.whiteColor;
+        config.background.backgroundColor = active ? [MenuOrange() colorWithAlphaComponent:0.25]
+                                                   : [UIColor colorWithWhite:0.03 alpha:0.52];
+        config.background.cornerRadius = 0;
+        config.background.strokeWidth = active ? 2 : 0;
+        config.background.strokeColor = MenuOrange();
+        sender.configuration = config;
     };
-    look.subtitleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
-        NSMutableDictionary *result = [attributes mutableCopy];
-        result[NSForegroundColorAttributeName] = [UIColor colorWithWhite:1 alpha:0.6];
-        return result;
-    };
-    return [UIButton buttonWithConfiguration:look primaryAction:nil];
+    return button;
 }
 
 static UIButtonConfiguration *ChipLook(NSString *title, NSString *symbol, UIColor *tint) {
@@ -221,6 +254,9 @@ static UIButtonConfiguration *ChipLook(NSString *title, NSString *symbol, UIColo
     };
     return look;
 }
+static NSString *PerformanceTitle(void) {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"BO2PerformanceMode"] ? @"Performance mode: On" : @"Performance mode: Off";
+}
 static UIButton *Chip(NSString *title, NSString *symbol) {
     return [UIButton buttonWithConfiguration:ChipLook(title, symbol, nil) primaryAction:nil];
 }
@@ -235,7 +271,7 @@ static NSURL *RunFile(NSString *name) {
 static BOOL PreviousRunFailed(void) {
     return [RunFile(@"run-active") checkResourceIsReachableAndReturnError:nil];
 }
-static BOOL gRunning;
+static _Atomic(BOOL) gRunning;
 // Leaving the app is how a session normally ends, so the marker only stays
 // while the game is in the foreground.
 static void MarkRun(BOOL active) {
@@ -260,15 +296,20 @@ static void BeginRunLog(void) {
     static dispatch_source_t flusher;
     flusher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     dispatch_source_set_timer(flusher, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 4);
-    dispatch_source_set_event_handler(flusher, ^{ fflush(stderr); });
+    dispatch_source_set_event_handler(flusher, ^{
+        static unsigned ticks;
+        if(ticks++%10==0 && gRunning)BO2ReportMemory();
+        fflush(stderr);
+    });
     dispatch_resume(flusher);
 }
 // Heat and Low Power Mode both slow the phone down. Record them with the frame
 // rates so a slow session can be told apart from a slow build.
 static void LogDeviceState(void) {
     NSProcessInfo *info = NSProcessInfo.processInfo;
-    fprintf(stderr, "[device] thermal=%ld lowPower=%d recording=%d\n", (long)info.thermalState,
-            info.lowPowerModeEnabled, UIScreen.mainScreen.isCaptured);
+    fprintf(stderr, "[device] thermal=%ld lowPower=%d recording=%d performance=%d diag=%d\n", (long)info.thermalState,
+            info.lowPowerModeEnabled, UIScreen.mainScreen.isCaptured,
+            [NSUserDefaults.standardUserDefaults boolForKey:@"BO2PerformanceMode"], getenv("BO2_DIAG") != NULL);
 }
 static void EndRunLog(void) {
     fflush(stderr);
@@ -288,20 +329,303 @@ static NSString *RunLogSince(unsigned long long mark) {
     NSFileHandle *file=[NSFileHandle fileHandleForReadingFromURL:log error:nil];
     if(!file)return nil;
     if(![file seekToOffset:mark error:nil]){[file closeAndReturnError:nil];return nil;}
-    NSData *data=[file readDataUpToLength:16384 error:nil];
+    NSData *data=[file readDataUpToLength:131072 error:nil];
     [file closeAndReturnError:nil];
     return data.length?[[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding]:nil;
 }
 
-@interface ModePicker : UIViewController
+// IMPORT-2: the Mods screen. A full screen of buttons (touch and controller) instead of an alert: it lists the imported custom
+// Zombies maps with Play and Remove, and it can carry text an alert cannot (where maps can be downloaded). The launcher gives
+// it the choices; every action is reported through onAction AFTER the screen is dismissed.
+static NSString *const kMapDownloadURL = @"https://github.com/Liam-McCormack-Github/bo2-release-builds";
+static NSString *const kMapDownloadText = @"github.com/Liam-McCormack-Github/bo2-release-builds";
+
+@interface BO2ModsController : UIViewController
+@property(nonatomic,strong) NSURL *base;
+@property(nonatomic) BOOL multiplayer, zombies;
+@property(nonatomic) BOOL scriptMods;
+@property(nonatomic,copy) void (^onAction)(NSString *action, BO2CustomMap *map);
+- (NSArray<UIButton *> *)screenButtons;
+- (void)highlightButton:(UIButton *)button;
+- (void)sampleY:(float)y confirm:(BOOL)confirm back:(BOOL)back;
+- (void)reload;
+- (void)confirmRemove:(BO2CustomMap *)map;
+- (void)confirmRemoving:(NSString *)title item:(NSString *)item perform:(BOOL (^)(NSError **))remove;
+- (void)showModError:(NSError *)failure;
+@end
+
+@implementation BO2ModsController {
+    UIScrollView *_scroll;
+    UIStackView *_list;
+    NSTimer *_padTimer;
+    NSInteger _padDirection;
+    BOOL _padConfirm, _padBack, _padArmed;
+    NSMutableArray<UIButton *> *_buttons;
+}
+- (UIButton *)buttonTitle:(NSString *)title symbol:(NSString *)symbol tint:(UIColor *)tint action:(void (^)(void))action {
+    UIButton *button = [UIButton buttonWithConfiguration:ChipLook(title, symbol, tint) primaryAction:nil];
+    button.configurationUpdateHandler = ^(UIButton *sender) {
+        UIButtonConfiguration *config = sender.configuration;
+        BOOL active = sender.selected || sender.highlighted;
+        config.background.backgroundColor = active ? [MenuOrange() colorWithAlphaComponent:0.30] : [UIColor colorWithWhite:0.13 alpha:1];
+        config.background.strokeWidth = active ? 2 : 0;
+        config.background.strokeColor = MenuOrange();
+        sender.configuration = config;
+    };
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    [button addTarget:self action:@selector(touchedButton:) forControlEvents:UIControlEventTouchDown];
+    [button addAction:[UIAction actionWithHandler:^(UIAction *a) { action(); }] forControlEvents:UIControlEventTouchUpInside];
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [_buttons addObject:button];
+    return button;
+}
+- (void)touchedButton:(UIButton *)button { [self highlightButton:button]; }
+- (UILabel *)labelText:(NSString *)text font:(UIFont *)font alpha:(CGFloat)alpha {
+    UILabel *label = [UILabel new];
+    label.text = text;
+    label.font = font;
+    label.textColor = [UIColor colorWithWhite:1 alpha:alpha];
+    label.numberOfLines = 0;
+    return label;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.045 blue:0.055 alpha:1];
+    _scroll = [UIScrollView new];
+    _scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    _scroll.alwaysBounceVertical = YES;
+    [self.view addSubview:_scroll];
+    _list = [UIStackView new];
+    _list.axis = UILayoutConstraintAxisVertical;
+    _list.spacing = 10;
+    _list.translatesAutoresizingMaskIntoConstraints = NO;
+    [_scroll addSubview:_list];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [_scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [_scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [_scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [_scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [_list.leadingAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.leadingAnchor constant:20],
+        [_list.trailingAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.trailingAnchor constant:-20],
+        [_list.topAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.topAnchor constant:12],
+        [_list.bottomAnchor constraintEqualToAnchor:_scroll.contentLayoutGuide.bottomAnchor constant:-16],
+        [_list.widthAnchor constraintEqualToAnchor:_scroll.frameLayoutGuide.widthAnchor constant:-40]]];
+    [self reload];
+}
+- (void)reload {
+    for (UIView *v in _list.arrangedSubviews.copy) { [_list removeArrangedSubview:v]; [v removeFromSuperview]; }
+    _buttons = [NSMutableArray array];
+    __weak typeof(self) weak = self;
+    NSAttributedString *wordmark = [[NSAttributedString alloc] initWithString:@"MODS" attributes:@{
+        NSKernAttributeName:@1, NSForegroundColorAttributeName:UIColor.whiteColor, NSFontAttributeName:MenuFont(30)}];
+    UILabel *heading = [UILabel new];
+    heading.attributedText = wordmark;
+    [_list addArrangedSubview:heading];
+    if (_zombies) {
+        [_list addArrangedSubview:[self labelText:@"CUSTOM ZOMBIES MAPS" font:[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold] alpha:0.6]];
+        NSArray<BO2CustomMap *> *maps = [BO2CustomMap installedMapsWithBase:_base];
+        if (!maps.count) [_list addArrangedSubview:[self labelText:@"No maps imported yet." font:[UIFont systemFontOfSize:15] alpha:0.8]];
+        for (BO2CustomMap *map in maps) {
+            NSString *size = [NSByteCountFormatter stringFromByteCount:(long long)map.size countStyle:NSByteCountFormatterCountStyleFile];
+            NSString *caption = [NSString stringWithFormat:@"%@  ·  %@  ·  %@%@", map.title, map.name, size, map.removable ? @"" : @"  ·  in the game files"];
+            UILabel *label = [self labelText:caption font:[UIFont systemFontOfSize:14] alpha:0.85];
+            label.accessibilityIdentifier = [@"mods-map-" stringByAppendingString:map.name];
+            [_list addArrangedSubview:label];
+            UIButton *play = [self buttonTitle:[NSString stringWithFormat:@"Play %@ Zombies", map.title] symbol:@"play.fill" tint:nil action:^{
+                [weak finish:@"play" map:map];
+            }];
+            play.accessibilityIdentifier = [@"mods-play-" stringByAppendingString:map.name];
+            UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[play]];
+            row.spacing = 8;
+            row.distribution = UIStackViewDistributionFill;
+            if (map.removable) {
+                UIButton *remove = [self buttonTitle:@"Remove" symbol:@"trash" tint:[UIColor colorWithRed:1 green:0.45 blue:0.4 alpha:1] action:^{
+                    [weak confirmRemove:map];
+                }];
+                remove.accessibilityIdentifier = [@"mods-remove-" stringByAppendingString:map.name];
+                [remove setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+                [row addArrangedSubview:remove];
+            }
+            [_list addArrangedSubview:row];
+        }
+        UIButton *importButton = [self buttonTitle:@"Import a map folder…" symbol:@"folder.badge.plus" tint:nil action:^{ [weak finish:@"import-folder" map:nil]; }];
+        importButton.accessibilityIdentifier = @"mods-import-folder";
+        [_list addArrangedSubview:importButton];
+        UIButton *zipButton = [self buttonTitle:@"Import a map ZIP…" symbol:@"doc.zipper" tint:nil action:^{ [weak finish:@"import-zip" map:nil]; }];
+        zipButton.accessibilityIdentifier = @"mods-import-zip";
+        [_list addArrangedSubview:zipButton];
+    }
+    if (_scriptMods) {
+        [_list addArrangedSubview:[self labelText:@"ZOMBIES SCRIPT MODS" font:[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold] alpha:0.6]];
+        for (BO2ScriptMod *mod in BO2ScriptMod.installedMods) {
+            NSString *identifier = [@"mods-script-toggle-" stringByAppendingString:mod.name];
+            UIButton *toggle = [self buttonTitle:[NSString stringWithFormat:@"%@ · %@", mod.name, mod.enabled ? @"On" : @"Off"]
+                symbol:mod.enabled ? @"checkmark.circle.fill" : @"circle" tint:nil action:^{
+                NSError *failure = nil;
+                if (![mod setEnabled:!mod.enabled error:&failure]) { [weak showModError:failure]; return; }
+                [weak reload];
+                for (UIButton *row in weak.screenButtons)
+                    if ([row.accessibilityIdentifier isEqual:identifier]) { [weak highlightButton:row]; break; }
+            }];
+            toggle.accessibilityIdentifier = identifier;
+            UIButton *remove = [self buttonTitle:@"Remove" symbol:@"trash" tint:[UIColor systemRedColor] action:^{
+                [weak confirmRemoving:mod.name item:@"script mod" perform:^BOOL(NSError **failure) { return [mod removeWithError:failure]; }];
+            }];
+            remove.accessibilityIdentifier = [@"mods-script-remove-" stringByAppendingString:mod.name];
+            [remove setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+            UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[toggle, remove]];
+            row.spacing = 8;
+            [_list addArrangedSubview:row];
+            if (mod.lastRun.length) [_list addArrangedSubview:[self labelText:[@"Last run · " stringByAppendingString:mod.lastRun]
+                font:[UIFont systemFontOfSize:13] alpha:0.75]];
+        }
+        UIButton *file = [self buttonTitle:@"Import Script Mod (.gsc or ZIP)" symbol:@"doc.badge.plus" tint:nil action:^{ [weak finish:@"script-mod-file" map:nil]; }];
+        file.accessibilityIdentifier = @"mods-script-file";
+        [_list addArrangedSubview:file];
+        UIButton *folder = [self buttonTitle:@"Import Script Mod Folder" symbol:@"folder.badge.plus" tint:nil action:^{ [weak finish:@"script-mod-folder" map:nil]; }];
+        folder.accessibilityIdentifier = @"mods-script-folder";
+        [_list addArrangedSubview:folder];
+        [_list addArrangedSubview:[self labelText:@"Import your own mods for local Zombies. Script mods are not included." font:[UIFont systemFontOfSize:13] alpha:0.75]];
+    }
+    if (_multiplayer) {
+        UIButton *mp = [self buttonTitle:@"Play Custom Multiplayer Folder" symbol:@"folder" tint:nil action:^{ [weak finish:@"multiplayer-folder" map:nil]; }];
+        mp.accessibilityIdentifier = @"mods-multiplayer-folder";
+        [_list addArrangedSubview:mp];
+    }
+    if (_zombies) {
+        UIButton *perk = [self buttonTitle:@"Play Zombies With Perk Limit Removed" symbol:@"doc" tint:nil action:^{ [weak finish:@"zombies-perk" map:nil]; }];
+        perk.accessibilityIdentifier = @"mods-zombies-perk";
+        [_list addArrangedSubview:perk];
+        // Not included, only linked: the address is selectable text and a link.
+        UITextView *note = [UITextView new];
+        NSString *text = [NSString stringWithFormat:@"Maps are not included in this app. Maps in this format can be downloaded from %@", kMapDownloadText];
+        NSMutableAttributedString *styled = [[NSMutableAttributedString alloc] initWithString:text attributes:@{
+            NSFontAttributeName:[UIFont systemFontOfSize:13], NSForegroundColorAttributeName:[UIColor colorWithWhite:1 alpha:0.75]}];
+        [styled addAttribute:NSLinkAttributeName value:[NSURL URLWithString:kMapDownloadURL] range:[text rangeOfString:kMapDownloadText]];
+        note.attributedText = styled;
+        note.linkTextAttributes = @{NSForegroundColorAttributeName:MenuOrange()};
+        note.editable = NO;
+        note.selectable = YES;
+        note.scrollEnabled = NO;
+        note.backgroundColor = UIColor.clearColor;
+        note.textContainerInset = UIEdgeInsetsZero;
+        note.accessibilityIdentifier = @"mods-download-note";
+        [_list addArrangedSubview:note];
+        UIButton *open = [self buttonTitle:@"Open the download page" symbol:@"safari" tint:nil action:^{
+            [UIApplication.sharedApplication openURL:[NSURL URLWithString:kMapDownloadURL] options:@{} completionHandler:nil];
+        }];
+        open.accessibilityIdentifier = @"mods-open-download";
+        [_list addArrangedSubview:open];
+    }
+    UIButton *close = [self buttonTitle:@"Close" symbol:@"xmark" tint:nil action:^{ [weak dismissViewControllerAnimated:YES completion:nil]; }];
+    close.accessibilityIdentifier = @"mods-close";
+    [_list addArrangedSubview:close];
+    _padArmed = NO;
+    if (_buttons.firstObject) [self highlightButton:_buttons.firstObject];
+}
+- (void)finish:(NSString *)action map:(BO2CustomMap *)map {
+    void (^report)(NSString *, BO2CustomMap *) = self.onAction;
+    [self dismissViewControllerAnimated:YES completion:^{ if (report) report(action, map); }];
+}
+- (void)confirmRemove:(BO2CustomMap *)map {
+    [self confirmRemoving:map.title item:@"map" perform:^BOOL(NSError **failure) { return [map removeWithError:failure]; }];
+}
+- (void)showModError:(NSError *)failure {
+    UIAlertController *problem = [UIAlertController alertControllerWithTitle:@"Could not update the mod"
+        message:failure.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
+    [problem addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:problem animated:YES completion:nil];
+}
+- (void)confirmRemoving:(NSString *)title item:(NSString *)item perform:(BOOL (^)(NSError **))remove {
+    if (self.presentedViewController) return;
+    UIAlertController *ask = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Remove %@?", title]
+        message:[NSString stringWithFormat:@"This deletes the app’s imported copy of this %@.", item]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weak = self;
+    [ask addAction:[UIAlertAction actionWithTitle:@"Remove" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        NSError *failure = nil;
+        BOOL removed = remove(&failure);
+        fprintf(stderr, "[mods] remove %s: %s\n", title.UTF8String, removed ? "done" : failure.localizedDescription.UTF8String);
+        [weak reload];
+        if (!removed) [weak showModError:failure];
+    }]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ask animated:YES completion:nil];
+}
+- (NSArray<UIButton *> *)screenButtons { return [_buttons copy]; }
+- (void)highlightButton:(UIButton *)button {
+    for (UIButton *b in _buttons) b.selected = b == button;
+    if (button.window) [_scroll scrollRectToVisible:[button convertRect:button.bounds toView:_scroll] animated:NO];
+}
+// The same stick/D-pad rule as the launcher: a press moves one row, A presses the highlighted button, B closes.
+- (void)sampleY:(float)y confirm:(BOOL)confirm back:(BOOL)back {
+    NSInteger direction = y > 0.55f ? -1 : y < -0.55f ? 1 : 0;
+    if (!_padArmed) {
+        _padArmed = direction == 0 && !confirm && !back;
+        _padDirection = 0; _padConfirm = NO; _padBack = NO;
+        return;
+    }
+    if (!direction && fabsf(y) > 0.30f) direction = _padDirection;
+    NSArray<UIButton *> *rows = _buttons;
+    if (!rows.count) return;
+    NSInteger index = 0;
+    for (UIButton *row in rows) if (row.selected) { index = [rows indexOfObject:row]; break; }
+    if (direction && direction != _padDirection) index = MAX(0, MIN((NSInteger)rows.count - 1, index + direction));
+    UIButton *row = rows[index];
+    if (!row.selected) [self highlightButton:row];
+    BOOL activate = confirm && !_padConfirm, closeNow = back && !_padBack;
+    _padDirection = direction; _padConfirm = confirm; _padBack = back;
+    if (closeNow) [self dismissViewControllerAnimated:YES completion:nil];
+    else if (activate) [row sendActionsForControlEvents:UIControlEventTouchUpInside];
+}
+- (void)pollPad {
+    if (!self.view.window || self.presentedViewController || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) { _padArmed = NO; return; }
+    GCController *pad = GCController.current ?: GCController.controllers.firstObject;
+    if (!pad) return;
+    GCExtendedGamepad *extended = pad.extendedGamepad;
+    GCMicroGamepad *micro = pad.microGamepad;
+    float y = extended ? extended.dpad.yAxis.value : micro.dpad.yAxis.value;
+    if (extended && fabsf(y) < 0.30f) y = extended.leftThumbstick.yAxis.value;
+    [self sampleY:y confirm:extended ? extended.buttonA.pressed : micro.buttonA.pressed back:extended ? extended.buttonB.pressed : micro.buttonX.pressed];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!_padTimer) {
+        __weak typeof(self) weak = self;
+        _padTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) { [weak pollPad]; }];
+    }
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_padTimer invalidate];
+    _padTimer = nil;
+}
+@end
+
+@interface ModePicker : UIViewController <UIDocumentPickerDelegate>
 @end
 @implementation ModePicker {
     UIStackView *_menu;
+    UIImageView *_launcherPoster;
+    UIStackView *_modeRows;
+    NSTimer *_launcherPadTimer;
+    GCController *_launcherPad;
+    NSInteger _padDirection;
+    BOOL _padConfirm, _padArmed;
     UILabel *_status;
+    UIView *_mapImportOverlay;
+    NSTimer *_mapImportTimer;
     SteamInstaller *_installer;
     UIButton *_steamAccount;
     BO2SteamLaunch *_steamLaunch;
     BOOL _onlineRequested;
+    BO2LocalContent *_customContent;
+    BO2LocalContent *_runningLocalContent;
+#if TARGET_OS_SIMULATOR
+    BO2ScriptMod *_selfTestMod;
+#endif
+    id<BO2LocalZombiesMap> _pendingZombiesMap;
     BOOL _started;
     BOOL _checking;
     NSString *_server;
@@ -312,6 +636,15 @@ static NSString *RunLogSince(unsigned long long mark) {
     NSString *_uncPin;   // a private server's PIN: memory only, for the join in progress; never stored or logged
     BOOL _uncLobby;   // the chosen row is a lobby: the notice says so (the route decides the join path)
     BO2UNCSession *_uncSession;
+
+    NSString *_hostMap,*_hostMode;
+    NSString *_hostTicket,*_hostName,*_hostPIN;
+    NSUInteger _hostPlayers;
+    int64_t _hostDeadline;
+    BOOL _hostStarting;
+    BOOL _hostPlaying;
+    id _hostObserver;
+    BO2UNCMatchPublisher *_publisher;
     BOOL _gameEnded;
     // A game that keeps running between UNC servers (see the join methods below).
     void *_game;                      // the running Multiplayer runtime
@@ -321,9 +654,11 @@ static NSString *RunLogSince(unsigned long long mark) {
     NSUInteger _findGeneration;
     NSArray<NSDictionary *> *_menuRows;
     BOOL _guestMenu;
+    BOOL _uncZombies;
     BOOL _uncRun;                     // the run was started for UNC: the Servers control and in-process joins exist
     BOOL _uncBusy;                    // a join, search or leave is in progress: its notice and Cancel are up
     NSUInteger _joinGeneration;       // raised by every new join, cancel and the end of the game; older steps do nothing
+    NSString *_uncDirectoryMode;
     NSString *_uncServerName;         // the chosen server's name, for notices
     NSString *_joinPin;               // the PIN of the join in flight, kept only to become the stay's PIN; memory only
     BOOL _inLobby;                    // the last join was a lobby that was accepted
@@ -347,31 +682,46 @@ static NSString *RunLogSince(unsigned long long mark) {
     // Staying with a server after its match: the server, its name, and its PIN (memory only, for this stay)
     NSString *_stayID,*_stayName,*_stayPin;
     BO2UNCRejoinPlan *_rejoinPlan;
+    BOOL _rejoinLobbyOnly;
     BO2UNCDirectoryRequest *_listRequest;
     BOOL _stayNotice,_rejoining;
     unsigned long long _logMark;
+    unsigned long long _joinLogStart;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
     BO2ImportFolder(nil); // Make the Files-app folder visible on first launch.
+    [BO2CustomMap removeStaleRoots];   // IMPORT-2: game roots a finished run left in tmp
     self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.045 blue:0.055 alpha:1];
-    UILabel *title = [UILabel new];
-    title.attributedText = [[NSAttributedString alloc] initWithString:@"BLACK OPS II" attributes:@{
-        NSKernAttributeName:@3, NSForegroundColorAttributeName:UIColor.whiteColor,
-        NSFontAttributeName:[UIFont systemFontOfSize:26 weight:UIFontWeightHeavy]}];
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title]];
-    header.alignment = UIStackViewAlignmentCenter;
+    NSURL *poster = [NSBundle.mainBundle URLForResource:@"Launcher" withExtension:@"jpg" subdirectory:@"Artwork"];
+    UIImageView *background = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    _launcherPoster = background;
+    background.image = poster ? [UIImage imageWithContentsOfFile:poster.path] : nil;
+    background.contentMode = UIViewContentModeScaleAspectFill;
+    background.clipsToBounds = YES;
+    background.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:background];
 
+    UILabel *title = [UILabel new];
+    NSMutableAttributedString *wordmark = [[NSMutableAttributedString alloc] initWithString:@"BLACK OPS II"
+        attributes:@{NSKernAttributeName:@1, NSForegroundColorAttributeName:UIColor.whiteColor,
+                     NSFontAttributeName:MenuFont(42)}];
+    [wordmark addAttribute:NSForegroundColorAttributeName value:MenuOrange() range:[wordmark.string rangeOfString:@"II"]];
+    title.attributedText = wordmark;
     UIStackView *modes = [UIStackView new];
+    _modeRows = modes;
+    modes.axis = UILayoutConstraintAxisVertical;
     modes.distribution = UIStackViewDistributionFillEqually;
-    modes.spacing = 12;
+    modes.spacing = 4;
     NSDictionary *detail = @{@"sps":@[@"Story missions", @"Campaign"],
                              @"mps":@[@"Steam, local or UNC servers", @"Multiplayer"],
-                             @"zms":@[@"Online with Steam or solo", @"Zombies"]};
+                             @"zms":@[@"Steam, solo or UNC servers", @"Zombies"]};
     for (NSString *mode in @[@"sps",@"mps",@"zms"]) {
         if (!Modes()[mode]) continue;
         UIButton *card = Card(Modes()[mode], detail[mode][0], detail[mode][1]);
         card.accessibilityIdentifier = mode;
+        card.selected = [mode isEqualToString:@"mps"];
+        [card addTarget:self action:@selector(highlightMode:) forControlEvents:UIControlEventTouchDown];
         [card addTarget:self action:@selector(choose:) forControlEvents:UIControlEventTouchUpInside];
         [modes addArrangedSubview:card];
     }
@@ -379,10 +729,28 @@ static NSString *RunLogSince(unsigned long long mark) {
     _status = [UILabel new];
     _status.textColor = [UIColor colorWithWhite:1 alpha:0.75];
     _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    _status.textAlignment = NSTextAlignmentCenter;
-    _status.numberOfLines = 2;
+    _status.textAlignment = NSTextAlignmentLeft;
+    _status.numberOfLines = 5;   // long import errors were cut off at two lines on the phone
 
-    _menu = [[UIStackView alloc] initWithArrangedSubviews:@[header, modes, _status]];
+    _menu = [[UIStackView alloc] initWithArrangedSubviews:@[title, modes, _status]];
+    if (Modes()[@"mps"] || Modes()[@"zms"]) {
+        UIButton *mods = Chip(@"Mods", @"puzzlepiece.extension");
+        mods.accessibilityIdentifier = @"launcher-mods";
+        [mods addTarget:self action:@selector(showMods) forControlEvents:UIControlEventTouchUpInside];
+        [mods addTarget:self action:@selector(highlightMode:) forControlEvents:UIControlEventTouchDown];
+        UIButton *performance = Chip(PerformanceTitle(), @"speedometer");
+        performance.accessibilityIdentifier = @"launcher-performance";
+        [performance addTarget:self action:@selector(togglePerformance:) forControlEvents:UIControlEventTouchUpInside];
+        [performance addTarget:self action:@selector(highlightMode:) forControlEvents:UIControlEventTouchDown];
+        // One row for both chips: a fifth row falls off the bottom of a landscape phone screen.
+        UIStackView *chips = [[UIStackView alloc] initWithArrangedSubviews:@[mods, performance]];
+        chips.axis = UILayoutConstraintAxisHorizontal;
+        chips.distribution = UIStackViewDistributionFillEqually;
+        chips.spacing = 8;
+        performance.titleLabel.adjustsFontSizeToFitWidth = YES;
+        performance.titleLabel.minimumScaleFactor = 0.6;
+        [modes addArrangedSubview:chips];
+    }
     _menu.axis = UILayoutConstraintAxisVertical;
     _menu.spacing = 12;
     _menu.translatesAutoresizingMaskIntoConstraints = NO;
@@ -390,10 +758,10 @@ static NSString *RunLogSince(unsigned long long mark) {
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [_menu.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [_menu.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
-        [_menu.topAnchor constraintEqualToAnchor:safe.topAnchor constant:14],
-        [_menu.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
-        [header.heightAnchor constraintEqualToConstant:40],
+        [modes.widthAnchor constraintEqualToAnchor:safe.widthAnchor multiplier:0.44],
+        [_menu.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [modes.heightAnchor constraintEqualToConstant:50 * modes.arrangedSubviews.count - 2],
+        [title.heightAnchor constraintEqualToConstant:54],
         [_status.heightAnchor constraintEqualToConstant:32]
     ]];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateSteamAccount:)
@@ -402,6 +770,79 @@ static NSString *RunLogSince(unsigned long long mark) {
         name:@"BO2SteamLibraryPlay" object:nil];
     [self updateSteamAccount:nil];
     if (PreviousRunFailed()) _status.text = @"The last session ended unexpectedly. Its log was kept for review.";
+}
+- (void)togglePerformance:(UIButton *)button {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    const BOOL on = ![defaults boolForKey:@"BO2PerformanceMode"];
+    [defaults setBool:on forKey:@"BO2PerformanceMode"];
+    UIButtonConfiguration *look = button.configuration;
+    look.title = PerformanceTitle();
+    button.configuration = look;
+    _status.text = on ? @"Performance mode on: lower resolution (multiplayer and zombies) and a 40 fps limit. The resolution applies from the next game start."
+                      : @"Performance mode off.";
+}
+// Every launcher button in order. The Mods and Performance chips share one row, so that row is a stack, not a button.
+- (NSArray<UIButton *> *)launcherButtons {
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
+    for (UIView *row in _modeRows.arrangedSubviews) {
+        if ([row isKindOfClass:UIButton.class]) [buttons addObject:(UIButton *)row];
+        else if ([row isKindOfClass:UIStackView.class])
+            for (UIView *chip in ((UIStackView *)row).arrangedSubviews)
+                if ([chip isKindOfClass:UIButton.class]) [buttons addObject:(UIButton *)chip];
+    }
+    return buttons;
+}
+- (void)highlightMode:(UIButton *)button {
+    for (UIButton *row in [self launcherButtons]) row.selected = row == button;
+}
+- (void)sampleLauncherY:(float)y confirm:(BOOL)confirm {
+    NSInteger direction = y > 0.55f ? -1 : y < -0.55f ? 1 : 0;
+    if (!_padArmed) {
+        _padArmed = direction == 0 && !confirm;
+        _padDirection = 0;
+        _padConfirm = NO;
+        return;
+    }
+    // Keep a held stick latched through small movements near the threshold.
+    if (!direction && fabsf(y) > 0.30f) direction = _padDirection;
+    NSArray<UIButton *> *rows = [self launcherButtons];
+    if (!rows.count) return;
+    NSInteger index = 0;
+    for (UIButton *row in rows) {
+        if (row.selected) { index = [rows indexOfObject:row]; break; }
+    }
+    if (direction && direction != _padDirection)
+        index = MAX(0, MIN((NSInteger)rows.count - 1, index + direction));
+    UIButton *row = rows[index];
+    if (!row.selected) [self highlightMode:row];
+    BOOL activate = confirm && !_padConfirm;
+    _padDirection = direction;
+    _padConfirm = confirm;
+    if (activate) [row sendActionsForControlEvents:UIControlEventTouchUpInside];
+}
+- (void)pollLauncherPad {
+    if (_started || _checking || _installer || self.presentedViewController || !_menu.window ||
+        _menu.hidden || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        _padArmed = NO;
+        return;
+    }
+    GCController *pad = GCController.current ?: GCController.controllers.firstObject;
+    if (pad != _launcherPad) {
+        _launcherPad = pad;
+        _padArmed = NO;
+    }
+    if (!pad) return;
+    GCExtendedGamepad *extended = pad.extendedGamepad;
+    GCMicroGamepad *micro = pad.microGamepad;
+    float y = extended ? extended.dpad.yAxis.value : micro.dpad.yAxis.value;
+    if (extended && fabsf(y) < 0.30f) y = extended.leftThumbstick.yAxis.value;
+    [self sampleLauncherY:y confirm:extended ? extended.buttonA.pressed : micro.buttonA.pressed];
+}
+- (void)didUpdateFocusInContext:(UIFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {
+    [super didUpdateFocusInContext:context withAnimationCoordinator:coordinator];
+    UIView *next = context.nextFocusedView;
+    if ([next isKindOfClass:UIButton.class] && [[self launcherButtons] containsObject:(UIButton *)next])
+        [self highlightMode:(UIButton *)next];
 }
 - (void)shareFPSLog:(UIButton *)sender {
     NSURL *file = RunFile(@"BO2-FPS.txt");
@@ -505,12 +946,61 @@ static NSString *RunLogSince(unsigned long long mark) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (!_started && !_launcherPadTimer) {
+        __weak typeof(self) weakSelf = self;
+        _launcherPadTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES
+            block:^(NSTimer *timer) { [weakSelf pollLauncherPad]; }];
+    }
     NSString *steamMode = [NSUserDefaults.standardUserDefaults stringForKey:@"BO2RequestedSteamMode"];
     if (Modes()[steamMode ?: @""] && !_started && !_checking) {
         [NSUserDefaults.standardUserDefaults removeObjectForKey:@"BO2RequestedSteamMode"];
         [self startSteam:steamMode];
         return;
     }
+#if TARGET_OS_SIMULATOR
+    {   // IMPORT-2 test entries: -BO2ModsSelfTest YES (touch, controller, validation checks), -BO2CustomMapPlay <map> (starts an
+        // installed map exactly as the Play button of the Mods screen does).
+        static BOOL ran=NO;
+        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+        NSString *play=[defaults stringForKey:@"BO2CustomMapPlay"];
+        if(!ran && !_started && !_checking && ([defaults boolForKey:@"BO2ModsSelfTest"] || (play.length && Modes()[@"zms"]))){
+            ran=YES;
+            if([defaults boolForKey:@"BO2ModsSelfTest"]){
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{[self modsSelfTest];});
+                return;
+            }
+            NSURL *base=GameDirectory(NULL);
+            for(BO2CustomMap *candidate in [BO2CustomMap installedMapsWithBase:base])
+                if([candidate.name isEqual:play]){
+                    fprintf(stderr,"[custom-map] play %s (%s)\n",candidate.name.UTF8String,candidate.removable?"imported":"in the game files");
+                    [self launchCustomContent:[BO2LocalContent zombiesMap:candidate withPerk:nil]];
+                    return;
+                }
+            _status.text=[NSString stringWithFormat:@"%@ is not imported.",play];
+            fprintf(stderr,"[custom-map] play %s: not installed\n",play.UTF8String);
+            return;
+        }
+    }
+    {   // Test entry: -BO2HijackedFolder <unpacked zm_hijacked folder> imports it and starts Zombies with it, as the Mods menu would.
+        static BOOL tried=NO;
+        NSString *folder=[NSUserDefaults.standardUserDefaults stringForKey:@"BO2CustomMapFolder"] ?: [NSUserDefaults.standardUserDefaults stringForKey:@"BO2HijackedFolder"];
+        if(folder.length && !tried && !_started && !_checking && Modes()[@"zms"]){
+            tried=YES;_checking=YES;_status.text=@"Reading custom game content…";
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                NSError *failure=nil;
+                BO2CustomMap *map=[BO2CustomMap importFromURL:[NSURL fileURLWithPath:folder] error:&failure];
+                dispatch_async(dispatch_get_main_queue(),^{
+                    self->_checking=NO;
+                    if(!map){self->_status.text=failure.localizedDescription?:@"Could not read the map.";fprintf(stderr,"[hijacked] import failed: %s\n",failure.localizedDescription.UTF8String);return;}
+                    fprintf(stderr,"[hijacked] imported %s\n",folder.UTF8String);
+                    if([NSUserDefaults.standardUserDefaults boolForKey:@"BO2CustomMapImportOnly"]){fprintf(stderr,"[custom-map] import-only run: stopped after the import\n");return;}
+                    [self launchCustomContent:[BO2LocalContent zombiesMap:map withPerk:nil]];
+                });
+            });
+            return;
+        }
+    }
+#endif
     NSString *requested = [NSUserDefaults.standardUserDefaults stringForKey:@"BO2RequestedMode"];
     // The game can ask for a mode this app was built without.
     if (AllModes()[requested ?: @""] && !Modes()[requested] && !_started) {
@@ -523,6 +1013,315 @@ static NSString *RunLogSince(unsigned long long mark) {
         [self start:requested];
     }
 }
+#if TARGET_OS_SIMULATOR
+// IMPORT-2 simulator test (-BO2ModsSelfTest YES): touch-down and controller-style focus movement on every launcher button and
+// every Mods-screen button, the validation messages, and (-BO2ModsSelfTestRemove YES) the Remove button on the app's own copy.
+static NSInteger SelectedIndex(NSArray<UIButton *> *rows) {
+    NSInteger found = -1, count = 0;
+    for (NSUInteger i = 0; i < rows.count; ++i) if (rows[i].selected) { found = (NSInteger)i; ++count; }
+    return count == 1 ? found : -(count + 100);
+}
+static NSString *ButtonName(UIButton *b) { return b.accessibilityIdentifier ?: b.configuration.title ?: b.currentTitle ?: @"?"; }
+- (void)modsSelfTest {
+    NSError *modError = nil;
+    NSURL *sample = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:
+        [NSString stringWithFormat:@"mods-selftest-%@.gsc", NSUUID.UUID.UUIDString]];
+    if ([@"init() {}\n" writeToURL:sample atomically:YES encoding:NSUTF8StringEncoding error:&modError]) {
+        _selfTestMod = [BO2ScriptMod importFromURL:sample error:&modError];
+        [NSFileManager.defaultManager removeItemAtURL:sample error:nil];
+    }
+    fprintf(stderr, "[selftest] script import=%d enabled=%d%s%s\n", _selfTestMod != nil, _selfTestMod.enabled,
+            modError ? " error=" : "", modError.localizedDescription.UTF8String ?: "");
+    fprintf(stderr, "[selftest] launcher: %lu buttons\n", (unsigned long)[self launcherButtons].count);
+    NSArray<UIButton *> *rows = [self launcherButtons];
+    for (UIButton *b in rows) {
+        [b sendActionsForControlEvents:UIControlEventTouchDown];
+        fprintf(stderr, "[selftest] launcher touch-down %s: selected index %ld (expected %lu)\n", ButtonName(b).UTF8String,
+                (long)SelectedIndex(rows), (unsigned long)[rows indexOfObject:b]);
+    }
+    _padArmed = NO;
+    [self highlightMode:rows.firstObject];
+    [self sampleLauncherY:0 confirm:NO];
+    NSMutableString *path = [NSMutableString stringWithString:@"down:"];
+    for (NSUInteger i = 0; i < rows.count + 1; ++i) {
+        [self sampleLauncherY:-1 confirm:NO]; [self sampleLauncherY:0 confirm:NO];
+        [path appendFormat:@" %ld", (long)SelectedIndex(rows)];
+    }
+    [path appendString:@"  up:"];
+    for (NSUInteger i = 0; i < rows.count + 1; ++i) {
+        [self sampleLauncherY:1 confirm:NO]; [self sampleLauncherY:0 confirm:NO];
+        [path appendFormat:@" %ld", (long)SelectedIndex(rows)];
+    }
+    fprintf(stderr, "[selftest] launcher pad %s\n", path.UTF8String);
+    // A on the Performance chip: toggles twice (back to the saved value)
+    UIButton *perf = nil;
+    for (UIButton *b in rows) if ([b.accessibilityIdentifier isEqual:@"launcher-performance"]) perf = b;
+    if (perf) {
+        BOOL before = [NSUserDefaults.standardUserDefaults boolForKey:@"BO2PerformanceMode"];
+        [self highlightMode:perf];
+        for (int i = 0; i < 2; ++i) { [self sampleLauncherY:0 confirm:YES]; [self sampleLauncherY:0 confirm:NO]; }
+        fprintf(stderr, "[selftest] launcher pad A on performance chip x2: value %d -> %d\n", before, [NSUserDefaults.standardUserDefaults boolForKey:@"BO2PerformanceMode"]);
+    }
+    for (UIButton *b in rows) if ([b.accessibilityIdentifier isEqual:@"launcher-mods"]) { [self highlightMode:b]; [self sampleLauncherY:0 confirm:YES]; [self sampleLauncherY:0 confirm:NO]; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self modsScreenSelfTest]; });
+}
+- (void)modsScreenSelfTest {
+    BO2ModsController *mods = [self.presentedViewController isKindOfClass:BO2ModsController.class] ? (BO2ModsController *)self.presentedViewController : nil;
+    fprintf(stderr, "[selftest] mods screen presented: %d\n", mods != nil);
+    if (!mods) return;
+    NSArray<UIButton *> *rows = mods.screenButtons;
+    NSMutableString *names = [NSMutableString string];
+    for (UIButton *b in rows) [names appendFormat:@" %@", ButtonName(b)];
+    fprintf(stderr, "[selftest] mods buttons (%lu):%s\n", (unsigned long)rows.count, names.UTF8String);
+    for (UIButton *b in rows) {
+        [b sendActionsForControlEvents:UIControlEventTouchDown];
+        fprintf(stderr, "[selftest] mods touch-down %s: selected index %ld (expected %lu)\n", ButtonName(b).UTF8String,
+                (long)SelectedIndex(rows), (unsigned long)[rows indexOfObject:b]);
+    }
+    [mods highlightButton:rows.firstObject];
+    [mods sampleY:0 confirm:NO back:NO];
+    NSMutableString *path = [NSMutableString stringWithString:@"down:"];
+    for (NSUInteger i = 0; i < rows.count + 1; ++i) { [mods sampleY:-1 confirm:NO back:NO]; [mods sampleY:0 confirm:NO back:NO]; [path appendFormat:@" %ld", (long)SelectedIndex(rows)]; }
+    [path appendString:@"  up:"];
+    for (NSUInteger i = 0; i < rows.count + 1; ++i) { [mods sampleY:1 confirm:NO back:NO]; [mods sampleY:0 confirm:NO back:NO]; [path appendFormat:@" %ld", (long)SelectedIndex(rows)]; }
+    fprintf(stderr, "[selftest] mods pad %s\n", path.UTF8String);
+    if (_selfTestMod) {
+        NSString *ident = [@"mods-script-toggle-" stringByAppendingString:_selfTestMod.name];
+        for (int i = 0; i < 2; ++i) {
+            for (UIButton *b in mods.screenButtons) if ([b.accessibilityIdentifier isEqual:ident]) {
+                [b sendActionsForControlEvents:UIControlEventTouchUpInside]; break;
+            }
+            fprintf(stderr, "[selftest] script toggle=%d expected=%d\n", _selfTestMod.enabled, i);
+        }
+        [self scriptActionsSelfTest:mods];
+    } else {
+        [self finishModsNavigationSelfTest:mods];
+    }
+}
+- (void)finishModsNavigationSelfTest:(BO2ModsController *)mods {
+    NSArray<UIButton *> *rows = mods.screenButtons;
+    // The text in the screen: the download address must be there as selectable text.
+    for (UIView *v in mods.view.subviews.firstObject.subviews.firstObject.subviews)
+        if ([v isKindOfClass:UIStackView.class])
+            for (UIView *item in ((UIStackView *)v).arrangedSubviews)
+                if ([item isKindOfClass:UITextView.class]) fprintf(stderr, "[selftest] mods note selectable=%d text='%s'\n", ((UITextView *)item).selectable, ((UITextView *)item).text.UTF8String);
+    // Validation messages with throw-away packages built in tmp.
+    [self validationSelfTest];
+    BOOL doRemove = [NSUserDefaults.standardUserDefaults boolForKey:@"BO2ModsSelfTestRemove"];
+    if (!doRemove) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self actionsSelfTest:mods]; });
+        return;
+    }
+    UIButton *remove = nil;
+    for (UIButton *b in rows) if ([b.accessibilityIdentifier hasPrefix:@"mods-remove-"]) remove = b;
+    if (!remove) { fprintf(stderr, "[selftest] remove: no removable map\n"); return; }
+    NSString *name = [remove.accessibilityIdentifier substringFromIndex:12];
+    NSURL *support = [NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:NO error:nil];
+    NSString *folder = [[support URLByAppendingPathComponent:@"BO2CustomMaps"].path stringByAppendingPathComponent:name];
+    fprintf(stderr, "[selftest] remove %s: folder exists before: %d\n", name.UTF8String, [NSFileManager.defaultManager fileExistsAtPath:folder]);
+    [remove sendActionsForControlEvents:UIControlEventTouchDown];
+    [remove sendActionsForControlEvents:UIControlEventTouchUpInside];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        UIAlertController *ask = [mods.presentedViewController isKindOfClass:UIAlertController.class] ? (UIAlertController *)mods.presentedViewController : nil;
+        fprintf(stderr, "[selftest] remove confirmation shown: %d title='%s'\n", ask != nil, ask.title.UTF8String);
+        if (!ask) return;
+        [ask dismissViewControllerAnimated:NO completion:^{   // Cancel: nothing may change
+            fprintf(stderr, "[selftest] remove cancelled: folder still exists: %d\n", [NSFileManager.defaultManager fileExistsAtPath:folder]);
+            [mods confirmRemove:[[BO2CustomMap installedMapsWithBase:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"name == %@", name]].firstObject];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                UIAlertController *second = [mods.presentedViewController isKindOfClass:UIAlertController.class] ? (UIAlertController *)mods.presentedViewController : nil;
+                for (UIAlertAction *action in second.actions) if ([action.title isEqual:@"Remove"]) {
+                    void (^handler)(UIAlertAction *) = [action valueForKey:@"handler"];
+                    [second dismissViewControllerAnimated:NO completion:^{
+                        handler(action);
+                        fprintf(stderr, "[selftest] remove confirmed: folder exists after: %d; buttons now %lu\n",
+                                [NSFileManager.defaultManager fileExistsAtPath:folder], (unsigned long)mods.screenButtons.count);
+                        fprintf(stderr, "[selftest] done\n");
+                    }];
+                }
+            });
+        }];
+    });
+}
+static UIButton *ModsButton(BO2ModsController *m, NSString *ident) {
+    for (UIButton *b in m.screenButtons) if ([b.accessibilityIdentifier isEqual:ident]) return b;
+    return nil;
+}
+static void After(double seconds, dispatch_block_t block) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
+}
+static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval deadline, void (^ready)(UIViewController *)) {
+    UIViewController *visible = owner.presentedViewController;
+    if ([visible isKindOfClass:kind] && visible.viewIfLoaded.window && !visible.isBeingPresented) { ready(visible); return; }
+    if (CACurrentMediaTime() >= deadline) {
+        fprintf(stderr, "[selftest] modal timeout expected=%s visible=%s\n", NSStringFromClass(kind).UTF8String, NSStringFromClass(visible.class).UTF8String ?: "none");
+        ready(nil); return;
+    }
+    After(0.1, ^{ WaitForModal(owner, kind, deadline, ready); });
+}
+- (void)scriptPickerSelfTest:(BO2ModsController *)mods kind:(NSString *)kind complete:(void (^)(BO2ModsController *))complete {
+    NSString *purpose = [@"script-mod-" stringByAppendingString:kind];
+    NSString *expected = [kind isEqual:@"folder"] ? @"public.folder" : @"public.data";
+    UIButton *button = ModsButton(mods, [@"mods-script-" stringByAppendingString:kind]);
+    fprintf(stderr, "[selftest] script press %s button=%d enabled=%d\n", kind.UTF8String, button != nil, button.enabled);
+    [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+    WaitForModal(self, UIDocumentPickerViewController.class, CACurrentMediaTime()+15.0, ^(UIViewController *visible) {
+        UIDocumentPickerViewController *picker = (UIDocumentPickerViewController *)visible;
+        NSArray *types = nil;
+        @try { types = [picker valueForKey:@"documentTypes"]; } @catch (NSException *e) {}
+        BOOL ok = [picker.restorationIdentifier isEqual:purpose] && [types isEqual:@[expected]];
+        fprintf(stderr, "[selftest] script picker %s type=%s verified=%d class=%s purpose=%s\n", kind.UTF8String,
+                [types componentsJoinedByString:@","].UTF8String ?: "?", ok, NSStringFromClass(picker.class).UTF8String ?: "none",
+                picker.restorationIdentifier.UTF8String ?: "none");
+        if (!picker) return;
+        [picker dismissViewControllerAnimated:NO completion:^{
+            [self documentPickerWasCancelled:picker];
+            WaitForModal(self, BO2ModsController.class, CACurrentMediaTime()+15.0, ^(UIViewController *returned) {
+                BO2ModsController *menu = (BO2ModsController *)returned;
+                fprintf(stderr, "[selftest] script picker %s cancel returned=%d\n", kind.UTF8String, menu != nil);
+                if (menu) complete(menu);
+            });
+        }];
+    });
+}
+- (void)scriptActionsSelfTest:(BO2ModsController *)mods {
+    [self scriptPickerSelfTest:mods kind:@"file" complete:^(BO2ModsController *next) {
+        [self scriptPickerSelfTest:next kind:@"folder" complete:^(BO2ModsController *last) {
+            [self scriptRemoveSelfTest:last confirm:NO];
+        }];
+    }];
+}
+- (void)scriptRemoveSelfTest:(BO2ModsController *)mods confirm:(BOOL)confirm {
+    NSString *name = _selfTestMod.name;
+    if (!name || ![name hasPrefix:@"mods-selftest-"]) return;
+    NSString *ident = [@"mods-script-remove-" stringByAppendingString:name];
+    [ModsButton(mods, ident) sendActionsForControlEvents:UIControlEventTouchUpInside];
+    WaitForModal(mods, UIAlertController.class, CACurrentMediaTime()+15.0, ^(UIViewController *visible) {
+        UIAlertController *alert = (UIAlertController *)visible;
+        UIAlertAction *chosen = nil;
+        for (UIAlertAction *a in alert.actions)
+            if (a.style == (confirm ? UIAlertActionStyleDestructive : UIAlertActionStyleCancel)) chosen = a;
+        BOOL rightMod = [alert.title isEqual:[NSString stringWithFormat:@"Remove %@?", name]];
+        fprintf(stderr, "[selftest] script remove prompt correct=%d action=%s\n", rightMod, chosen.title.UTF8String ?: "?");
+        if (!rightMod || !chosen) return;
+        void (^handler)(UIAlertAction *) = [chosen valueForKey:@"handler"];
+        if (handler) handler(chosen);
+        [alert dismissViewControllerAnimated:NO completion:^{
+            BOOL present = [[BO2ScriptMod.installedMods valueForKey:@"name"] containsObject:name];
+            fprintf(stderr, "[selftest] script remove %s present=%d row=%d verified=%d\n", confirm ? "confirm" : "cancel",
+                present, ModsButton(mods, ident) != nil, present == !confirm && (ModsButton(mods, ident) != nil) == !confirm);
+            if (!confirm) [self scriptRemoveSelfTest:mods confirm:YES];
+            else { self->_selfTestMod = nil; [self finishModsNavigationSelfTest:mods]; }
+        }];
+    });
+}
+// The buttons' real actions (touch-up): Import folder / ZIP -> document picker, Play -> offer alert, Close, B, and the error alert of
+// a failed import.
+- (void)actionsSelfTest:(BO2ModsController *)first {
+    [ModsButton(first, @"mods-import-folder") sendActionsForControlEvents:UIControlEventTouchUpInside];
+    After(2.5, ^{
+        UIViewController *p = self.presentedViewController;
+        NSString *types = @"?";
+        @try { types = [[p valueForKey:@"documentTypes"] componentsJoinedByString:@","]; } @catch (NSException *e) {}
+        fprintf(stderr, "[selftest] action import-folder: presented %s types=%s\n", NSStringFromClass(p.class).UTF8String, types.UTF8String);
+        [p dismissViewControllerAnimated:NO completion:^{
+            [self showMods];
+            After(1.5, ^{
+                BO2ModsController *m2 = (BO2ModsController *)self.presentedViewController;
+                [ModsButton(m2, @"mods-import-zip") sendActionsForControlEvents:UIControlEventTouchUpInside];
+                After(2.5, ^{
+                    UIViewController *p2 = self.presentedViewController;
+                    NSString *types2 = @"?";
+                    @try { types2 = [[p2 valueForKey:@"documentTypes"] componentsJoinedByString:@","]; } @catch (NSException *e) {}
+                    fprintf(stderr, "[selftest] action import-zip: presented %s types=%s\n", NSStringFromClass(p2.class).UTF8String, types2.UTF8String);
+                    [p2 dismissViewControllerAnimated:NO completion:^{
+                        [self showMods];
+                        After(1.5, ^{
+                            BO2ModsController *m3 = (BO2ModsController *)self.presentedViewController;
+                            [ModsButton(m3, @"mods-play-zm_hijacked") sendActionsForControlEvents:UIControlEventTouchUpInside];
+                            After(2.0, ^{
+                                UIAlertController *offer = [self.presentedViewController isKindOfClass:UIAlertController.class] ? (UIAlertController *)self.presentedViewController : nil;
+                                NSMutableString *titles = [NSMutableString string];
+                                for (UIAlertAction *a in offer.actions) [titles appendFormat:@"[%@]", a.title];
+                                fprintf(stderr, "[selftest] action play: offer alert title='%s' actions=%s\n", offer.title.UTF8String, titles.UTF8String);
+                                [offer dismissViewControllerAnimated:NO completion:^{
+                                    [self showMods];
+                                    After(1.5, ^{
+                                        BO2ModsController *m4 = (BO2ModsController *)self.presentedViewController;
+                                        [ModsButton(m4, @"mods-close") sendActionsForControlEvents:UIControlEventTouchUpInside];
+                                        After(1.5, ^{
+                                            fprintf(stderr, "[selftest] action close: screen gone=%d\n", self.presentedViewController == nil);
+                                            [self showMods];
+                                            After(1.5, ^{
+                                                BO2ModsController *m5 = (BO2ModsController *)self.presentedViewController;
+                                                [m5 sampleY:0 confirm:NO back:NO];
+                                                [m5 sampleY:0 confirm:NO back:YES];
+                                                After(1.5, ^{
+                                                    fprintf(stderr, "[selftest] pad B: screen gone=%d\n", self.presentedViewController == nil);
+                                                    [self failedImportSelfTest];
+                                                });
+                                            });
+                                        });
+                                    });
+                                }];
+                            });
+                        });
+                    }];
+                });
+            });
+        }];
+    });
+}
+- (void)failedImportSelfTest {
+    NSURL *empty = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:@"BO2Import-selftest-empty" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:empty withIntermediateDirectories:YES attributes:nil error:nil];
+    UIDocumentPickerViewController *fake = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"] inMode:UIDocumentPickerModeOpen];
+    fake.restorationIdentifier = @"custom-map-folder";
+    [self documentPicker:fake didPickDocumentsAtURLs:@[empty]];
+    After(4.0, ^{
+        UIAlertController *problem = [self.presentedViewController isKindOfClass:UIAlertController.class] ? (UIAlertController *)self.presentedViewController : nil;
+        fprintf(stderr, "[selftest] failed import: alert title='%s' message='%s'\n", problem.title.UTF8String, problem.message.UTF8String);
+        UIAlertAction *ok = problem.actions.firstObject;
+        void (^handler)(UIAlertAction *) = [ok valueForKey:@"handler"];
+        [problem dismissViewControllerAnimated:NO completion:^{
+            if (handler) handler(ok);
+            After(1.5, ^{
+                fprintf(stderr, "[selftest] failed import: mods screen shown after OK=%d\n", [self.presentedViewController isKindOfClass:BO2ModsController.class]);
+                [NSFileManager.defaultManager removeItemAtURL:empty error:nil];
+                fprintf(stderr, "[selftest] done (screen left open)\n");
+            });
+        }];
+    });
+}
+- (void)validationSelfTest {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *tmp = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:@"BO2Import-selftest" isDirectory:YES];
+    [fm removeItemAtURL:tmp error:nil];
+    NSData *ff = [@"TAffu100 test" dataUsingEncoding:NSASCIIStringEncoding], *zip = [NSData dataWithBytes:"PK\x03\x04junk" length:8];
+    void (^make)(NSString *, NSDictionary<NSString *, NSData *> *) = ^(NSString *folder, NSDictionary *files) {
+        NSURL *dir = [tmp URLByAppendingPathComponent:folder];
+        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *n in files) [files[n] writeToURL:[dir URLByAppendingPathComponent:n] atomically:NO];
+    };
+    NSDictionary *good = @{@"zm_test.ff":ff, @"en_zm_test.ff":ff, @"zm_test.iwd":zip, @"a.ipak":zip, @"b.sabl":zip, @"b.sabs":zip};
+    NSMutableDictionary *(^without)(NSString *) = ^(NSString *n) { NSMutableDictionary *d = [good mutableCopy]; [d removeObjectForKey:n]; return d; };
+    make(@"nomap", @{@"readme.txt":ff});
+    make(@"noen", without(@"en_zm_test.ff"));
+    make(@"noiwd", without(@"zm_test.iwd"));
+    make(@"noipak", without(@"a.ipak"));
+    make(@"nosabs", without(@"b.sabs"));
+    NSMutableDictionary *badmagic = [good mutableCopy]; badmagic[@"zm_test.ff"] = zip; make(@"badmagic", badmagic);
+    NSMutableDictionary *badver = [good mutableCopy]; badver[@"version.json"] = [@"{\"map\":\"zm_other\"}" dataUsingEncoding:NSASCIIStringEncoding]; make(@"badver", badver);
+    NSMutableDictionary *badname = [@{@"zm_Test.ff":ff, @"en_zm_Test.ff":ff, @"zm_Test.iwd":zip, @"a.ipak":zip, @"b.sabl":zip, @"b.sabs":zip} mutableCopy]; make(@"badname", badname);
+    make(@"two", @{@"zm_a.ff":ff, @"zm_b.ff":ff});
+    for (NSString *folder in @[@"nomap", @"noen", @"noiwd", @"noipak", @"nosabs", @"badmagic", @"badver", @"badname", @"two"]) {
+        NSError *error = nil;
+        BO2CustomMap *m = [BO2CustomMap importFromURL:[tmp URLByAppendingPathComponent:folder] error:&error];
+        fprintf(stderr, "[selftest] validate %s: %s '%s'\n", folder.UTF8String, m ? "ACCEPTED" : "rejected", error.localizedDescription.UTF8String);
+    }
+    [fm removeItemAtURL:tmp error:nil];
+}
+#endif
 - (NSString *)savedAddress:(NSString *)mode {
     NSString *key = [@"BO2Server." stringByAppendingString:mode];
     NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:key];
@@ -537,7 +1336,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 // a cancel or the end of the game raises it, and every continuation of an older one (resolve completion, PIN prompt,
 // relay watcher, lobby poll, timers) checks it and does nothing, so a stale step can never act on a newer join.
 - (void *)gameFunction:(const char *)name { return _game ? dlsym(_game,name) : NULL; }
-- (BO2UNCPhase)uncPhase { return _game ? BO2UNCClientPhase(ClientState(_game,YES)) : BO2UNCPhaseUnknown; }
+- (BO2UNCPhase)uncPhase { return _game ? BO2UNCClientPhase(ClientState(_game,!_uncZombies)) : BO2UNCPhaseUnknown; }
 // Whether the transport's route is open: -1 unknown (the runtime lacks bo2_unc_active), 0 closed, 1 open. The game's own
 // disconnect closes it, so it tells a session's end without depending on what the client state values mean.
 - (NSInteger)uncRouteOpen {
@@ -555,9 +1354,11 @@ static NSString *RunLogSince(unsigned long long mark) {
 - (NSString *)uncRefusalForRow:(NSDictionary *)server files:(NSURL *)files {
     NSString *reason=BO2UNCJoinUnavailableReason(server);
     if(reason)return reason;
+    if ([self uncRunning] && _uncZombies != [server[@"mode"] isEqual:@"zm"])
+        return @"Choose a server for the running game mode.";
     if([server[@"state"] isEqual:@"lobby"] && ![self uncLobbiesEnabled])
         return @"This build cannot join a UNC lobby yet. Choose a server that is in a match.";
-    if(!BO2UNCHasMapFiles(files,server[@"mapname"]))return @"This map is not installed. Import its game files or choose another server.";
+    if(![server[@"state"] isEqual:@"lobby"] && !BO2UNCHasMapFiles(files,server[@"mapname"],server[@"mode"]))return @"This map is not installed. Import its game files or choose another server.";
     return nil;
 }
 - (NSURL *)uncGameFiles:(NSString **)problem {
@@ -636,6 +1437,9 @@ static NSString *RunLogSince(unsigned long long mark) {
     [self presentUNCList:nil];
 }
 - (void)presentUNCList:(NSString *)message {
+    [self presentUNCList:message selectedMode:nil];
+}
+- (void)presentUNCList:(NSString *)message selectedMode:(NSString *)selectedMode {
     if (_guestMenu && message.length) { [self finishUNCAttempt:message]; return; }
     BO2UNCServerBrowser *browser=[[BO2UNCServerBrowser alloc] initWithStyle:UITableViewStyleInsetGrouped];
     browser.message=message;
@@ -643,13 +1447,18 @@ static NSString *RunLogSince(unsigned long long mark) {
         __weak typeof(self) weakSelf=self;
         browser.joinServer=^(NSDictionary *server,NSString *name,NSString *pin){[weakSelf joinUNCServer:server name:name pin:pin];};
         browser.findMatch=^(NSDictionary *mode,NSArray<NSDictionary *> *rows,NSString *name){[weakSelf quickJoinMode:mode rows:rows name:name];};
-        if([self uncRunning])browser.lockedName=_uncPlayerName;   // BO2_NAME is read once, when the game starts
+        browser.runningMode=selectedMode;
+        if([self uncRunning]) {
+            browser.lockedName=_uncPlayerName;
+            browser.runningMode=_uncZombies ? @"zm" : @"mp";
+        }
     }
     UIViewController *top=self;
-    while(top.presentedViewController)top=top.presentedViewController;
+    while(top.presentedViewController && !top.presentedViewController.isBeingDismissed)top=top.presentedViewController;
     [top presentViewController:[[UINavigationController alloc] initWithRootViewController:browser] animated:YES completion:nil];
 }
 - (void)prepareUNCJoinForRow:(NSDictionary *)server name:(NSString *)name pin:(NSString *)pin {
+    _uncDirectoryMode=[server[@"mode"] copy];
     _uncServerID=server[@"id"];_uncServerName=server[@"hostname"];_uncPlayerName=name;
     _uncPin=BO2UNCPinValid(pin)?[pin copy]:nil;
     _uncLobby=[server[@"state"] isEqual:@"lobby"];
@@ -670,7 +1479,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     }
     _quickActive=NO;_quickRows=nil;_rejoining=NO;
     [self prepareUNCJoinForRow:server name:name pin:pin];
-    if(running)[self beginUNCSwitch];else [self startLocal:@"mps"];
+    if(running)[self beginUNCSwitch];else [self startLocal:[_uncDirectoryMode isEqual:@"zm"] ? @"zms" : @"mps"];
 }
 // Find Match: the first suitable open server for the chosen mode, with at most BO2UNCQuickJoinAttempts() tries in all.
 // It never hosts: with nothing suitable it says so.
@@ -707,7 +1516,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     NSDictionary *row=_quickRows[_quickTried++];
     fprintf(stderr,"[unc-quick] try %lu of %lu\n",(unsigned long)_quickTried,(unsigned long)BO2UNCQuickJoinAttempts());
     [self prepareUNCJoinForRow:row name:_uncPlayerName pin:nil];
-    if([self uncRunning])[self beginUNCSwitch];else [self startLocal:@"mps"];
+    if([self uncRunning])[self beginUNCSwitch];else [self startLocal:[_uncDirectoryMode isEqual:@"zm"] ? @"zms" : @"mps"];
 }
 // Leave whatever the game is doing (a match, a load, a stale join), reach the menu, then run the join chosen above.
 - (void)beginUNCSwitch {
@@ -733,7 +1542,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     }
     void (*queue)(const char *)=[self gameFunction:"bo2_cmd_queue"];
     if(!queue){[self uncConnectionFailed:@"The game cannot be told to leave its current server."];return;}
-    fprintf(stderr,"[unc-flow] leaving the current server (client state %u)\n",ClientState(_game,YES));
+    fprintf(stderr,"[unc-flow] leaving the current server (client state %u)\n",ClientState(_game,!_uncZombies));
     [self showUNCNotice:@"Leaving the current server..." cancellable:YES];
     _deliberateLeave=YES;[_matchWatch stop];
     uint32_t seq=0;bool (*last)(uint32_t *,uint32_t *,bool *,int32_t *)=[self gameFunction:"bo2_unc_last_disconnect"];
@@ -849,10 +1658,17 @@ static NSString *RunLogSince(unsigned long long mark) {
     [self clearUNCNotice];
     if(!_rejoining)_automaticRejoins=0;
     _uncBusy=NO;_quickActive=NO;_quickRows=nil;_rejoining=NO;_deliberateLeave=NO;
-    _stayID=nil;_stayPin=nil;_inLobby=_uncLobby;
+    _stayID=_uncServerID;_stayName=_uncServerName;_stayPin=_joinPin;_inLobby=_uncLobby;
+    if (_uncServerID.length) {
+        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+        NSMutableArray *recent=[[defaults stringArrayForKey:@"BO2UNCRecentServerIDs"] mutableCopy] ?: [NSMutableArray new];
+        [recent removeObject:_uncServerID];
+        [recent insertObject:_uncServerID atIndex:0];
+        if (recent.count>20) [recent removeObjectsInRange:NSMakeRange(20,recent.count-20)];
+        [defaults setObject:recent forKey:@"BO2UNCRecentServerIDs"];
+    }
     if(!_uncLobby) {
         // Stay with this server when its match ends. The PIN, if one was used, is kept in memory for this stay only.
-        _stayID=_uncServerID;_stayName=_uncServerName;_stayPin=_joinPin;
         _matchWatch=[BO2UNCMatchWatch new];[_matchWatch beginAt:NowMs()];
         _logMark=RunLogSize();
     }
@@ -877,12 +1693,14 @@ static NSString *RunLogSince(unsigned long long mark) {
     if(fresh)_dropSeq=seq;
     const BOOL deliberate=_deliberateLeave;
     // The game prints why it drops a session to its log; give that a moment to be written, then read the end of it.
-    const unsigned long long size=RunLogSize(),mark=MAX(_logMark,size>4096?size-4096:0);
+    fflush(stderr);
+    const unsigned long long size=RunLogSize(),mark=MAX(_logMark,size>131072?size-131072:0);
+    NSString *dropLog=RunLogSince(mark);
     const NSUInteger generation=_joinGeneration;__weak typeof(self) weakSelf=self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.6*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
         typeof(self) self=weakSelf;
         if(!self || self->_gameEnded || generation!=self->_joinGeneration || ![stayID isEqual:self->_stayID])return;
-        NSString *reason=RunLogSince(mark);
+        NSString *reason=[(dropLog?:@"") stringByAppendingString:RunLogSince(size)?:@""];
         NSString *why=nil;
         NSMutableSet<NSNumber *> *serverDriven=[NSMutableSet new];
         for(id item in [NSUserDefaults.standardUserDefaults arrayForKey:@"BO2UNCServerDrivenCallers"]) {
@@ -890,14 +1708,19 @@ static NSString *RunLogSince(unsigned long long mark) {
             const unsigned long value=[item isKindOfClass:NSString.class]?strtoul([(NSString *)item UTF8String],NULL,0):[item unsignedLongValue];
             if(value)[serverDriven addObject:@(value)];
         }
-        const BOOL eligible=BO2UNCShouldRejoin(deliberate,YES,activeMs,reason,fresh?caller:0,self->_leaveCallers,serverDriven,fresh&&heard,fresh?quiet:-1,&why);
+        BOOL lobbyOnly=NO;
+        const BOOL returnToLobby=!self->_uncZombies && [self uncLobbiesEnabled];
+        const BOOL eligible=BO2UNCShouldRejoin(deliberate,YES,activeMs,reason,fresh?caller:0,self->_leaveCallers,serverDriven,fresh&&heard,fresh?quiet:-1,returnToLobby,&lobbyOnly,&why);
+        // A full round starts a fresh retry allowance. Repeated immediate drops still stop after three attempts.
+        if(returnToLobby && eligible && activeMs>=20000)self->_automaticRejoins=0;
         const BOOL again=eligible && reason.length && self->_automaticRejoins<3;
         fprintf(stderr,"[unc-flow] the match lasted %lld s and the session ended: %s, %s\n",activeMs/1000,why.UTF8String?:"",again?"rejoining":"not rejoining");
         if(!again){[self clearStay];return;}
         ++self->_automaticRejoins;
-        self->_rejoinPlan=[[BO2UNCRejoinPlan alloc] initAt:NowMs()];
+        self->_rejoinLobbyOnly=lobbyOnly;
+        self->_rejoinPlan=[[BO2UNCRejoinPlan alloc] initAt:NowMs() lobbyOnly:lobbyOnly];
         self->_stayNotice=YES;
-        [self showUNCNotice:[NSString stringWithFormat:@"Rejoining %@... waiting for its next match.",stayName] cancellable:YES];
+        [self showUNCNotice:[NSString stringWithFormat:lobbyOnly?@"Waiting for %@ to return to its lobby...":@"Rejoining %@... waiting for its next match.",stayName] cancellable:YES];
     });
 }
 // The same server is looked for in the public list (HTTPS): joins are never used to poll, each would count as a PIN attempt.
@@ -945,8 +1768,10 @@ static NSString *RunLogSince(unsigned long long mark) {
 // rejoin wait, and whether the Servers control shows.
 - (void)refreshGuestDirectory {
     if (_menuRequest) return;
-    _menuRequest=[BO2UNCDirectoryRequest new];
-    [_menuRequest start:^(NSArray<NSDictionary *> *rows,NSError *error){
+    BO2UNCDirectoryRequest *request=[BO2UNCDirectoryRequest new];
+    _menuRequest=request;
+    [request start:^(NSArray<NSDictionary *> *rows,NSError *error){
+        if (self->_menuRequest!=request) return;
         self->_menuRequest=nil;
         if (![self uncRunning]) return;
         if (!error) self->_menuRows=rows;
@@ -958,9 +1783,12 @@ static NSString *RunLogSince(unsigned long long mark) {
             NSString *line=[NSString stringWithFormat:@"%@\t%@\t%@\n",kind,key,[label stringByReplacingOccurrencesOfString:@"^" withString:@""]];
             if ([snapshot lengthOfBytesUsingEncoding:NSUTF8StringEncoding]+[line lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<65536) [snapshot appendString:line];
         };
-        for (NSDictionary *mode in BO2UNCFindModes(self->_menuRows)) append(@"P",mode[@"key"],mode[@"name"]);
+        for (NSDictionary *mode in BO2UNCFindModes(self->_menuRows))
+            if ([mode[@"key"] isEqual:@"zombies"] == self->_uncZombies) append(@"P",mode[@"key"],mode[@"name"]);
+        NSArray *recent=[NSUserDefaults.standardUserDefaults stringArrayForKey:@"BO2UNCRecentServerIDs"];
         for (NSDictionary *r in self->_menuRows) if ([r[@"mode"] isEqual:@"mp"]) {
-            append(@"S",r[@"id"],[NSString stringWithFormat:@"%@%@   %@   %@   %@   %@/%@",BO2UNCServerNeedsPIN(r)?@"[PIN] ":@"",r[@"hostname"],r[@"mapname"],r[@"state"],r[@"gametype"],r[@"players"],r[@"max"]]);
+            NSUInteger index=recent ? [recent indexOfObject:r[@"id"]] : NSNotFound;
+            append(@"S",r[@"id"],[NSString stringWithFormat:@"%@\t%@\t%@\t%@\t%@\t%d\t%d\t%lu\t%@",r[@"state"],r[@"gametype"],r[@"players"],r[@"max"],r[@"mapname"],BO2UNCServerNeedsPIN(r),[r[@"modded"] boolValue],(unsigned long)(index==NSNotFound?0:index+1),r[@"hostname"]]);
         }
         void (*publish)(const char*)=[self gameFunction:"bo2_unc_menu_data"];
         if (publish) publish(snapshot.UTF8String);
@@ -977,6 +1805,17 @@ static NSString *RunLogSince(unsigned long long mark) {
     char buffer[80];
     if (!take || !take(buffer,sizeof(buffer)) || _uncBusy || ![self uncAtMenu] || self.presentedViewController) return;
     NSString *command=[NSString stringWithUTF8String:buffer];
+    NSString *setupPrefix=@"bo2_unc_find setup:";
+    if ([command hasPrefix:setupPrefix]) {
+        [self presentUNCHostSetup:[command substringFromIndex:setupPrefix.length]];
+        return;
+    }
+    NSString *createPrefix=@"bo2_unc_find host:";
+    if ([command hasPrefix:createPrefix]) {
+        [self receiveUNCParty:[command substringFromIndex:createPrefix.length]];
+        return;
+    }
+    if(_publisher)return;
     if ([command isEqual:@"bo2_unc_steam"]) {
         [self finishUNCAttempt:@"After signing in, reopen the app and choose Multiplayer to use your Steam account."];
         [BO2SteamSignIn presentFromViewController:self];
@@ -1002,15 +1841,31 @@ static NSString *RunLogSince(unsigned long long mark) {
 - (void)uncTick {
     if(![self uncRunning]){return;}
     if (_guestMenu) [self handleGuestMenu];
+    if (_publisher){[self tickUNCParty];return;}
     bool (*takeBrowserRequest)(void)=[self gameFunction:"bo2_unc_take_browser_request"];
     if(takeBrowserRequest && takeBrowserRequest() && !self.presentedViewController)[self browseUNC];
-    const uint32_t state=ClientState(_game,YES);
+    const uint32_t previousState=_lastState;
+    const uint32_t state=ClientState(_game,!_uncZombies);
     if(state!=_lastState){fprintf(stderr,"[unc-flow] client state %u -> %u\n",_lastState,state);_lastState=state;}
     const BO2UNCPhase phase=BO2UNCClientPhase(state);
     const NSInteger route=[self uncRouteOpen];
     if(route!=_lastRoute){fprintf(stderr,"[unc-flow] route %s\n",route<0?"unknown":route?"open":"closed");_lastRoute=route;}
     const int64_t now=NowMs();
+    if(_inLobby && phase==BO2UNCPhaseActive && route==1 && _stayID.length) {
+        _inLobby=NO;
+        _matchWatch=[BO2UNCMatchWatch new];[_matchWatch beginAt:now];
+        _logMark=RunLogSize();
+    }
     if(_joinWatch.active) {
+        if (phase==BO2UNCPhaseMenu && BO2UNCClientPhase(previousState)==BO2UNCPhaseConnecting) {
+            const unsigned long long end=RunLogSize();
+            const unsigned long long from=MAX(_joinLogStart,end>131072?end-131072:0);
+            if ([RunLogSince(from) containsString:@"Com_ERROR: EXE_SERVERISFULL"]) {
+                [_joinWatch cancel];
+                [self uncConnectionFailed:@"The server filled up before the match started."];
+                return;
+            }
+        }
         const NSInteger outcome=[_joinWatch tickPhase:phase at:now routeOpen:route];
         if(outcome==1)[self uncJoined];
         else if(outcome==2)[self uncConnectionFailed:_joinWatch.reason];
@@ -1048,6 +1903,11 @@ static NSString *RunLogSince(unsigned long long mark) {
     if(_gameEnded || generation!=_joinGeneration)return;
     char reason[200]="";
     int state=poll(reason,sizeof reason);
+    // The frontend pumps console commands even when it is not polling game packets.
+    if(state!=2){
+        void (*queue)(const char*)=[self gameFunction:"bo2_cmd_queue"];
+        if(queue)queue("bo2_unc_party_tick");
+    }
     if(state==3){[self uncConnectionFailed:[NSString stringWithFormat:@"The lobby join ended: %s",reason]];return;}
     if(state==0 || state==4){
         // Left or cancelled: nothing more to report (a leave started by the player already cleaned up).
@@ -1068,14 +1928,14 @@ static NSString *RunLogSince(unsigned long long mark) {
 // address and is not reconnected. Whatever happens, there is no second fallback. The PIN is kept only until the
 // request leaves, and is never logged. Every step belongs to its join's generation.
 - (void)watchUNCRelayRoute:(int (*)(void))begin ready:(bool (*)(const char *,uint16_t))ready failed:(void (*)(void))failed
-                       map:(NSString *)map checksum:(NSString *)checksum generation:(NSUInteger)generation {
+                       lobby:(BOOL)lobby map:(NSString *)map checksum:(NSString *)checksum generation:(NSUInteger)generation {
     if(_gameEnded || generation!=_joinGeneration)return;
     int descriptor=begin();
     if(descriptor==-2){_uncPin=nil;return;}   // the host answered directly, the fallback was taken, or the join ended
     if(descriptor<0) {
         __weak typeof(self) weakSelf=self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            [weakSelf watchUNCRelayRoute:begin ready:ready failed:failed map:map checksum:checksum generation:generation];
+            [weakSelf watchUNCRelayRoute:begin ready:ready failed:failed lobby:lobby map:map checksum:checksum generation:generation];
         });
         return;
     }
@@ -1083,15 +1943,15 @@ static NSString *RunLogSince(unsigned long long mark) {
     fprintf(stderr,"[unc-session] direct route got no reply, trying relay\n");
     if(_uncBusy)[self showUNCNotice:@"The direct route did not answer; trying the relay..." cancellable:YES];
     _uncSession=[BO2UNCSession new];
-    [_uncSession resolveServer:_uncServerID mode:@"mp" pin:pin relay:YES reuseSocket:descriptor
+    [_uncSession resolveServer:_uncServerID mode:_uncDirectoryMode pin:pin relay:YES reuseSocket:descriptor
         completion:^(BO2UNCRoute *route,NSError *failure){
         if(self->_gameEnded || generation!=self->_joinGeneration)return;
         self->_uncSession=nil;
         NSString *problem=nil;
         if(!route)problem=failure.localizedDescription?:@"No relay route was found.";
-        else if(!route.relay || route.lobby)problem=@"The UNC relay answer was not usable.";
+        else if(!route.relay || route.lobby!=lobby)problem=@"The UNC relay answer was not usable.";
         // The game was started for one map and one wire format; a relay answer for another is not this join.
-        else if(![route.serverInfo[@"mapname"] isEqual:map] || ![route.serverInfo[@"netfieldchk"] isEqual:checksum])
+        else if((!lobby && ![route.serverInfo[@"mapname"] isEqual:map]) || ![route.serverInfo[@"netfieldchk"] isEqual:checksum])
             problem=@"The server changed while the relay was being requested. Refresh the list and retry.";
         if(problem){
             if(failure.code==BO2UNCErrorRateLimited){self->_quickActive=NO;self->_quickRows=nil;}
@@ -1114,7 +1974,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     void *handle=_game;NSURL *game=_gameFiles;
     bool (*uncStart)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_start");
     bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
-    bool (*map)(const char*,const char*)=dlsym(handle,"bo2_unc_set_map");
+    bool (*map)(const char*,const char*)=dlsym(handle,_uncZombies ? "bo2_unc_set_zombies_map" : "bo2_unc_set_map");
     bool (*joinLobby)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_join_lobby");
     int (*lobbyPoll)(char*,size_t)=dlsym(handle,"bo2_unc_lobby_poll");
     // The relay fallback exports are optional: a runtime without them joins directly only, as before.
@@ -1124,7 +1984,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     void (*relayFailed)(void)=dlsym(handle,"bo2_unc_relay_failed");
     void (*uncStop)(void)=dlsym(handle,"bo2_unc_stop");
     void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
-    if(!uncStart || !compat || !map || !queue){[self uncConnectionFailed:@"This runtime does not support UNC Multiplayer joining."];return;}
+    if(!uncStart || !compat || !map || !queue){[self uncConnectionFailed:@"This runtime does not support UNC joins for this game mode."];return;}
     // A route left over from an earlier join would make every call below refuse; the client is at its menu, so end it.
     if(uncStop)uncStop();
     [_joinWatch cancel];
@@ -1140,7 +2000,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     // Held until the join, and its relay fallback, is over: the fallback asks again for a private server.
     self->_uncPin=sentPIN?[pin copy]:nil;
     self->_uncSession=[BO2UNCSession new];
-    [self->_uncSession resolveServer:self->_uncServerID mode:@"mp" pin:pin relay:NO
+    [self->_uncSession resolveServer:self->_uncServerID mode:self->_uncDirectoryMode pin:pin relay:NO
         completion:^(BO2UNCRoute *route,NSError *failure){
         if(self->_gameEnded || generation!=self->_joinGeneration){attempt=nil;return;}
         self->_uncSession=nil;
@@ -1162,12 +2022,16 @@ static NSString *RunLogSince(unsigned long long mark) {
         attempt=nil;   // a route is ready: no further PIN attempts
         // Every early return below must leave no PIN behind: it is put back only for the relay watch at the end.
         NSString *relayPin=self->_uncPin;self->_uncPin=nil;
+        if(self->_rejoining && self->_rejoinLobbyOnly && !route.lobby) {
+            [self uncConnectionFailed:@"The server has already left its lobby."];return;
+        }
         fprintf(stderr,"[unc-session] %s route ready, map %s, format %s\n",route.relay?"relay":"direct",
             [route.serverInfo[@"mapname"] description].UTF8String?:"",[route.serverInfo[@"netfieldchk"] description].UTF8String?:"");
-        if(!BO2UNCHasMapFiles(game,route.serverInfo[@"mapname"])) {
+        if(!route.lobby && !BO2UNCHasMapFiles(game,route.serverInfo[@"mapname"],route.serverInfo[@"mode"])) {
             [self uncConnectionFailed:@"The server's current map is not installed."];return;
         }
         NSString *checksum=route.serverInfo[@"netfieldchk"];
+        self->_uncLobby=route.lobby;
         if(route.lobby) {
             // The host is in its lobby: join its party (the guest runs the prober), no map notification.
             if(![self uncLobbiesEnabled] || !joinLobby || !lobbyPoll){[self uncConnectionFailed:@"This runtime cannot join a UNC lobby yet."];return;}
@@ -1176,31 +2040,33 @@ static NSString *RunLogSince(unsigned long long mark) {
                 [self uncConnectionFailed:@"This server's connection format is not supported."];return;
             }
             fprintf(stderr,"[unc-session] lobby join requested\n");
+            self->_joinPin=relayPin;
             [self watchUNCLobby:lobbyPoll generation:generation];
-            return;
+        } else {
+            if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
+               !compat(checksum.intValue) || !map([route.serverInfo[@"mapname"] UTF8String],[route.serverInfo[@"gametype"] UTF8String]) ||
+               !uncStart(route.socketFD,route.host.UTF8String,route.port)) {
+                [self uncConnectionFailed:@"This server's connection format is not supported."];return;
+            }
+            NSString *command=[NSString stringWithFormat:@"connect %@:%u",route.host,(unsigned)route.port];
+            self->_joinLogStart=RunLogSize();
+            QueueConnect(handle,queue,command,!self->_uncZombies,0);
+            fprintf(stderr,"[unc-session] connect queued\n");
+            // The join has worked when the client is in the match: watch its connection state. A runtime without the state
+            // word cannot tell, so the notice just goes, as it always did.
+            self->_joinPin=relayPin.length?[relayPin copy]:nil;
+            if(ClientState(handle,!self->_uncZombies)!=UINT32_MAX) {
+                self->_joinWatch=[BO2UNCJoinWatch new];[self->_joinWatch beginAt:NowMs()];
+                if(self->_uncBusy)[self showUNCNotice:[[self uncJoinNotice] stringByAppendingString:@" Connecting to the server."] cancellable:YES];
+            } else [self uncJoined];
         }
-        if(![@[@"1437611153",@"71093125"] containsObject:checksum?:@""] ||
-           !compat(checksum.intValue) || !map([route.serverInfo[@"mapname"] UTF8String],[route.serverInfo[@"gametype"] UTF8String]) ||
-           !uncStart(route.socketFD,route.host.UTF8String,route.port)) {
-            [self uncConnectionFailed:@"This server's connection format is not supported."];return;
-        }
-        NSString *command=[NSString stringWithFormat:@"connect %@:%u",route.host,(unsigned)route.port];
-        QueueConnect(handle,queue,command,YES,0);
-        fprintf(stderr,"[unc-session] connect queued\n");
-        // The join has worked when the client is in the match: watch its connection state. A runtime without the state
-        // word cannot tell, so the notice just goes, as it always did.
-        self->_joinPin=relayPin.length?[relayPin copy]:nil;
-        if(ClientState(handle,YES)!=UINT32_MAX) {
-            self->_joinWatch=[BO2UNCJoinWatch new];[self->_joinWatch beginAt:NowMs()];
-            if(self->_uncBusy)[self showUNCNotice:[[self uncJoinNotice] stringByAppendingString:@" Connecting to the server."] cancellable:YES];
-        } else [self uncJoined];
         // A direct route whose host never answers (usually one on the player's own network) falls back to the relay once.
         if(!route.relay && !(watchDirect && relayBegin && relayReady && relayFailed))
             fprintf(stderr,"[unc-session] this runtime has no relay fallback: direct route only\n");
         if(!route.relay && watchDirect && relayBegin && relayReady && relayFailed && watchDirect(route.punchAcknowledged)) {
             self->_uncPin=relayPin;
             [self watchUNCRelayRoute:relayBegin ready:relayReady failed:relayFailed
-                map:route.serverInfo[@"mapname"] checksum:route.serverInfo[@"netfieldchk"] generation:generation];
+                lobby:route.lobby map:route.serverInfo[@"mapname"] checksum:route.serverInfo[@"netfieldchk"] generation:generation];
         }
     }];
     };
@@ -1212,10 +2078,10 @@ static NSString *RunLogSince(unsigned long long mark) {
         message:nil preferredStyle:UIAlertControllerStyleAlert];
     for (NSString *mode in @[@"mps", @"zms"]) {
         if (!Modes()[mode]) continue;
-        NSString *title = [mode isEqualToString:@"mps"] ? @"Aftermath · Multiplayer" : @"TranZit · Zombies";
+        NSString *title = [mode isEqualToString:@"mps"] ? @"Aftermath Â· Multiplayer" : @"TranZit Â· Zombies";
         [list addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
             UIAlertController *edit = [UIAlertController alertControllerWithTitle:title
-                message:@"Enter the private server’s IPv4 address and port." preferredStyle:UIAlertControllerStyleAlert];
+                message:@"Enter the private serverâ€™s IPv4 address and port." preferredStyle:UIAlertControllerStyleAlert];
             [edit addTextFieldWithConfigurationHandler:^(UITextField *field){
                 field.text = [self savedAddress:mode];
                 field.placeholder = @"address:port";
@@ -1246,7 +2112,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         return;
     }
     _checking = YES;
-    _status.text = @"Checking the private server…";
+    _status.text = @"Checking the private serverâ€¦";
     NSLog(@"Checking private %@ server",Modes()[mode]);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         int fd = socket(AF_INET,SOCK_DGRAM,0);
@@ -1280,7 +2146,7 @@ static NSString *RunLogSince(unsigned long long mark) {
         if (fd>=0) close(fd);
         if (!info && [parts.firstObject isEqual:[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2PrivateServer"]]
             && (port==24985 || port==24988)) {
-            dispatch_async(dispatch_get_main_queue(),^{self->_status.text=@"Checking the Mac USB connection…";});
+            dispatch_async(dispatch_get_main_queue(),^{self->_status.text=@"Checking the Mac USB connectionâ€¦";});
             info=WiredServerInfo((uint16_t)port,nonce);
             wired=info!=nil;
         }
@@ -1300,28 +2166,50 @@ static NSString *RunLogSince(unsigned long long mark) {
         });
     });
 }
+#include "UNCMatchMenu.inc"
 - (void)choose:(UIButton *)sender {
-    if (_checking) return;
+    if (_checking || _started || _installer || self.presentedViewController) return;
+    _customContent=nil;
     _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
     NSError *problem=nil;
     if (!GameDirectory(&problem)) { _status.text=problem.localizedDescription; [self steamInstall]; return; }
-    if (![mode isEqual:@"sps"] && [BO2SteamSignIn accountName].length) {
-        [self startSteam:mode online:YES];
+    if ([mode isEqual:@"sps"]) {
+        [self startLocal:mode];
         return;
     }
-    if (![NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"] && ![BO2SteamSignIn accountName].length) {
-        [self steamAccount];
-        return;
-    }
-    [self startLocal:mode];
+    UIAlertController *menu=[UIAlertController alertControllerWithTitle:Modes()[mode] message:nil
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    menu.popoverPresentationController.sourceView=sender;
+    menu.popoverPresentationController.sourceRect=sender.bounds;
+    [menu addAction:[UIAlertAction actionWithTitle:@"Play Online with Steam" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        if ([BO2SteamSignIn accountName].length) [self startSteam:mode online:YES];
+        else [self steamAccount];
+    }]];
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue])
+        [menu addAction:[UIAlertAction actionWithTitle:@"UNC Servers / Find Match" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+            if (![BO2SteamSignIn accountName].length && ![NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"]) {
+                [self steamAccount];
+                return;
+            }
+            [self clearStay];
+            [self presentUNCList:nil selectedMode:[mode isEqual:@"zms"] ? @"zm" : @"mp"];
+        }]];
+
+    [menu addAction:[UIAlertAction actionWithTitle:@"Local Play" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        [self startLocal:mode];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:menu animated:YES completion:nil];
 }
 // A build with an ownership receipt starts local play from it. A build without one has no
 // account of its own, so local play also runs on the signed-in Steam session, which checks ownership.
 - (void)startLocal:(NSString *)mode {
+    _onlineRequested=NO;
     if ([NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"]) [self start:mode];
-    else [self startSteam:mode online:NO];
+    else if ([BO2SteamSignIn accountName].length) [self startSteam:mode online:NO];
+    else [self steamAccount];
 }
 - (void)steamInstall {
     if(_installer || _started || _checking) return;
@@ -1329,7 +2217,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     if(BO2GameDownload.running){ [BO2GameDownload cancel]; return; }
     NSString *origin=[NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
     UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Game Files"
-        message:@"Import: copy your extracted game files into Files → On My iPhone → BlackOpsII → GameFiles, then choose Use Imported Files. Keep zone directly inside GameFiles."
+        message:@"Import: copy your extracted game files into Files â†’ On My iPhone â†’ BlackOpsII â†’ GameFiles, then choose Use Imported Files. Keep zone directly inside GameFiles."
         preferredStyle:UIAlertControllerStyleAlert];
     [menu addAction:[UIAlertAction actionWithTitle:@"Use Imported Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
         NSError *error=nil;NSURL *folder=BO2ImportFolder(&error);
@@ -1342,10 +2230,197 @@ static NSString *RunLogSince(unsigned long long mark) {
         self->_status.text=@"Using bundled or downloaded game files.";
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Download from Steam" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self steamDownload]; }]];
+    [self addModActionsToMenu:menu];
     if([origin isKindOfClass:NSString.class] && origin.length)
         [menu addAction:[UIAlertAction actionWithTitle:@"Private Library" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self libraryInstall]; }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:menu animated:YES completion:nil];
+}
+- (void)showMods {
+    if (_installer || _started || _checking || self.presentedViewController) return;
+    [self presentModsScreen];
+}
+// IMPORT-2: the Mods screen (touch and controller); its actions come back here after it is dismissed.
+- (void)presentModsScreen {
+    NSError *problem = nil;
+    BO2ModsController *mods = [BO2ModsController new];
+    mods.base = GameDirectory(&problem);   // nil without game files: then only imported maps are listed
+    mods.multiplayer = Modes()[@"mps"] != nil;
+    mods.scriptMods = Modes()[@"zms"] != nil;
+    mods.zombies = Modes()[@"zms"] && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2HijackedMapEnabled"] boolValue];
+    mods.modalPresentationStyle = UIModalPresentationFullScreen;
+    __weak typeof(self) weak = self;
+    mods.onAction = ^(NSString *action, BO2CustomMap *map) {
+        ModePicker *picker = weak;
+        if (!picker) return;
+        if ([action isEqual:@"play"] && map) { picker->_pendingZombiesMap = map; [picker offerHijackedPerk:nil]; }
+        else [picker pickLocalContent:[action hasPrefix:@"import-"] ? [@"custom-map-" stringByAppendingString:[action substringFromIndex:7]] : action];
+    };
+    [self presentViewController:mods animated:YES completion:nil];
+}
+- (void)addModActionsToMenu:(UIAlertController *)menu {
+    if(Modes()[@"mps"] || Modes()[@"zms"])[menu addAction:[UIAlertAction actionWithTitle:@"Mods and Custom Maps" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        dispatch_async(dispatch_get_main_queue(),^{ if(!self.presentedViewController)[self presentModsScreen]; });
+    }]];
+}
+- (void)pickLocalContent:(NSString *)purpose {
+    if(![purpose isEqual:@"hijacked-perk"])_pendingZombiesMap=nil;
+    NSString *type=[purpose hasSuffix:@"folder"]?@"public.folder":[purpose isEqual:@"custom-map-zip"]?@"public.zip-archive":@"public.data";
+    NSArray *types=@[type];   // one type per picker: the folder picker is the phone-proven one
+    UIDocumentPickerViewController *picker=[[UIDocumentPickerViewController alloc] initWithDocumentTypes:types inMode:UIDocumentPickerModeOpen];
+    picker.restorationIdentifier=purpose;
+    picker.delegate=self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)launchCustomContent:(BO2LocalContent *)content {
+    _pendingZombiesMap=nil;
+    _onlineRequested=NO;_server=nil;_uncServerID=nil;_uncPin=nil;
+    _customContent=content;
+    [self startLocal:content.usesZombies?@"zms":@"mps"];
+}
+- (void)offerHijackedPerk:(NSString *)message {
+    UIAlertController *choice=[UIAlertController alertControllerWithTitle:[_pendingZombiesMap isKindOfClass:BO2CustomMap.class] ? [NSString stringWithFormat:@"%@ Zombies",((BO2CustomMap *)_pendingZombiesMap).title] : @"Zombies"
+        message:message?:@"Play the imported map with its original rules, or select Perk_Limit_Removed-compiled.gsc."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [choice addAction:[UIAlertAction actionWithTitle:@"Play Map" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        [self launchCustomContent:[BO2LocalContent zombiesMap:self->_pendingZombiesMap withPerk:nil]];
+    }]];
+    [choice addAction:[UIAlertAction actionWithTitle:@"Choose Perk Script and Play" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        [self pickLocalContent:@"hijacked-perk"];
+    }]];
+    [choice addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action){
+        self->_pendingZombiesMap=nil;
+    }]];
+    [self presentViewController:choice animated:YES completion:nil];
+}
+- (void)showMapImportProgress:(NSProgress *)progress {
+    UIView *overlay = [UIView new];
+    overlay.translatesAutoresizingMaskIntoConstraints = NO;
+    overlay.accessibilityViewIsModal = YES;
+    overlay.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.9];
+    [self.view addSubview:overlay];
+    _mapImportOverlay = overlay;
+
+    UILabel *title = [UILabel new];
+    title.text = @"Importing map";
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    title.textColor = UIColor.whiteColor;
+    UILabel *detail = [UILabel new];
+    detail.text = @"Reading package…";
+    detail.accessibilityIdentifier = @"map-import-bytes";
+    detail.textColor = UIColor.whiteColor;
+    detail.textAlignment = NSTextAlignmentCenter;
+    UIProgressView *bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    bar.accessibilityIdentifier = @"map-import-progress";
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"Cancel Import" forState:UIControlStateNormal];
+    cancel.accessibilityIdentifier = @"map-import-cancel";
+    [cancel addAction:[UIAction actionWithHandler:^(UIAction *action) {
+        [progress cancel];
+        ((UIButton *)action.sender).enabled = NO;
+        detail.text = @"Cancelling…";
+    }] forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, bar, detail, cancel]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [overlay.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [overlay.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [overlay.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [overlay.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [stack.centerXAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.centerXAnchor],
+        [stack.centerYAnchor constraintEqualToAnchor:overlay.safeAreaLayoutGuide.centerYAnchor],
+        [bar.widthAnchor constraintEqualToConstant:220],
+        [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44]
+    ]];
+    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, title);
+    NSByteCountFormatter *formatter = [NSByteCountFormatter new];
+    formatter.countStyle = NSByteCountFormatterCountStyleFile;
+    _mapImportTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        int64_t total = progress.totalUnitCount;
+        if (total <= 0 || progress.cancelled) return;
+        int64_t done = progress.completedUnitCount;
+        bar.progress = (float)((double)done / total);
+        detail.text = [NSString stringWithFormat:@"%@ of %@ · %.0f%%", [formatter stringFromByteCount:done],
+                       [formatter stringFromByteCount:total], floor(100.0 * done / total)];
+    }];
+}
+- (void)hideMapImportProgress {
+    [_mapImportTimer invalidate];
+    _mapImportTimer = nil;
+    [_mapImportOverlay removeFromSuperview];
+    _mapImportOverlay = nil;
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    if([controller.restorationIdentifier hasPrefix:@"custom-map"] || [controller.restorationIdentifier hasPrefix:@"script-mod"]){dispatch_async(dispatch_get_main_queue(),^{if(!self.presentedViewController)[self presentModsScreen];});return;}
+    if(_pendingZombiesMap)[self dismissViewControllerAnimated:YES completion:^{[self offerHijackedPerk:nil];}];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *folder=urls.firstObject;
+    if(!folder || _started || _checking)return;
+    NSString *purpose=controller.restorationIdentifier;
+    _checking=YES;_status.text=@"Reading custom game content…";
+    NSProgress *mapProgress = [purpose hasPrefix:@"custom-map"] ? [NSProgress discreteProgressWithTotalUnitCount:-1] : nil;
+    NSFileCoordinator *reader = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    if (mapProgress) {
+        mapProgress.cancellationHandler = ^{ [reader cancel]; };
+        [self showMapImportProgress:mapProgress];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        BOOL scoped=[folder startAccessingSecurityScopedResource];
+        __block BO2LocalContent *content=nil;
+        __block id<BO2LocalZombiesMap> map=nil;
+        __block BO2ScriptMod *mod=nil;
+        __block NSError *failure=nil;
+        NSError *coordination=nil;
+        [reader coordinateReadingItemAtURL:folder options:0 error:&coordination byAccessor:^(NSURL *url){
+            if([purpose hasPrefix:@"script-mod"]) { mod=[BO2ScriptMod importFromURL:url error:&failure]; return; }
+            if([purpose hasPrefix:@"custom-map"]) {
+                map=[BO2CustomMap importFromURL:url progress:mapProgress error:&failure];
+                return;
+            }
+            content=[purpose isEqual:@"multiplayer-folder"]?[BO2LocalContent readFolder:url error:&failure]:[BO2LocalContent readZombiesScript:url error:&failure];
+        }];
+        if(scoped)[folder stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(),^{
+            self->_checking=NO;
+            if (mapProgress) {
+                mapProgress.cancellationHandler = nil;
+                [self hideMapImportProgress];
+                if (!map && mapProgress.cancelled) {
+                    self->_status.text = @"Map import cancelled.";
+                    [self presentModsScreen];
+                    return;
+                }
+            }
+            if(mod) { self->_status.text=[NSString stringWithFormat:@"%@ imported.",mod.name]; [self presentModsScreen]; return; }
+            if(map){
+                BO2CustomMap *imported=(BO2CustomMap *)map;
+                self->_status.text=[NSString stringWithFormat:@"%@ imported.",imported.title];
+                [self presentModsScreen];
+                return;
+            }
+            if([purpose hasPrefix:@"custom-map"] || [purpose hasPrefix:@"script-mod"]){
+                NSString *reason=(failure?:coordination).localizedDescription?:@"Could not read the selection.";
+                self->_status.text=reason;
+                UIAlertController *problem=[UIAlertController alertControllerWithTitle:[purpose hasPrefix:@"script-mod"] ? @"Could not import the script mod" : @"Could not import the map" message:reason preferredStyle:UIAlertControllerStyleAlert];
+                [problem addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a){[self presentModsScreen];}]];
+                [self presentViewController:problem animated:YES completion:nil];
+                return;
+            }
+            if(!content){
+                NSString *reason=(failure?:coordination).localizedDescription?:@"Could not read the selected content.";
+                self->_status.text=reason;
+                if(self->_pendingZombiesMap)[self offerHijackedPerk:reason];
+                return;
+            }
+            if(self->_pendingZombiesMap)content=[BO2LocalContent zombiesMap:self->_pendingZombiesMap withPerk:content];
+            [self launchCustomContent:content];
+        });
+    });
 }
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
@@ -1385,7 +2460,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     // Show only whether a session exists. The account name stays off the screen.
     BOOL signedIn = [BO2SteamSignIn accountName].length > 0;
     _steamAccount.configuration = signedIn
-        ? ChipLook(@"Steam · Signed in", @"checkmark.circle.fill", [UIColor colorWithRed:0.45 green:0.85 blue:0.5 alpha:1])
+        ? ChipLook(@"Steam Â· Signed in", @"checkmark.circle.fill", [UIColor colorWithRed:0.45 green:0.85 blue:0.5 alpha:1])
         : ChipLook(@"Sign in to Steam", @"person.crop.circle", nil);
 }
 - (void)steamAccount {
@@ -1420,11 +2495,12 @@ static NSString *RunLogSince(unsigned long long mark) {
     NSDictionary *receipt = receiptURL ? [NSDictionary dictionaryWithContentsOfURL:receiptURL] : nil;
     _checking = YES;
     _server = nil;
-    _status.text = @"Connecting to Steam…";
+    _status.text = @"Connecting to Steamâ€¦";
     [BO2SteamRuntime prepareMode:mode assets:assets legacySteamID:[receipt[@"account"] unsignedLongLongValue]
         completion:^(BO2SteamLaunch *launch, NSError *failure) {
             self->_checking = NO;
             if (!launch) {
+
                 self->_status.text = failure.localizedDescription;
                 NSLog(@"[steam-runtime] preparation failed");
                 return;
@@ -1440,10 +2516,39 @@ static NSString *RunLogSince(unsigned long long mark) {
     if (BO2GameDownload.running) { _status.text=@"Game files are still downloading. Tap Game Files to pause."; return; }
     NSError *error = nil;
     NSURL *game = _steamLaunch ? [NSURL fileURLWithPath:_steamLaunch.gameDirectory isDirectory:YES] : GameDirectory(&error);
+
+    BO2LocalContent *content=_customContent;
+    _customContent=nil;
+    if(content && game) {
+        if(_server || _uncServerID || _onlineRequested || ![mode isEqual:content.usesZombies?@"zms":@"mps"]) {
+            _status.text=@"Custom content requires local play in its selected mode.";return;
+        }
+        game=[content gameRootWithBase:game error:&error];
+    }
     if (!game) { _status.text = error.localizedDescription; return; }
     NSURL *sections = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:
         [NSString stringWithFormat:@"Modes/%@/%@",mode,_server ? @"pluto_pe_sections.bin" : @"pe_sections.bin"]];
     if (![sections checkResourceIsReachableAndReturnError:&error]) { _status.text = error.localizedDescription; return; }
+    // BO2_LOCAL_ZM_HIJACKED belongs to the Hijacked import: set for it, cleared for everything else, so a stale value from
+    // an earlier start in this process cannot leak. A value the app was LAUNCHED with (simulator test runner:
+    // SIMCTL_CHILD_BO2_LOCAL_ZM_HIJACKED, which the old unconditional unsetenv removed before the runtime read it) is
+    // remembered on the first start and put back instead of being cleared. A phone launch carries none, so nothing changes.
+    static char *launchedHijackedFlag = NULL;
+    static dispatch_once_t launchedHijackedOnce;
+    dispatch_once(&launchedHijackedOnce, ^{ const char *v = getenv("BO2_LOCAL_ZM_HIJACKED"); if (v) launchedHijackedFlag = strdup(v); });
+    if (launchedHijackedFlag) setenv("BO2_LOCAL_ZM_HIJACKED",launchedHijackedFlag,1);
+    else unsetenv("BO2_LOCAL_ZM_HIJACKED");
+    // IMPORT-2: the loading-screen labels of an imported map (Hijacked too) come from BO2_LOCAL_LABELS="<map>=<Title>". A value the
+    // app was launched with (simulator runner) is remembered and put back for starts without an imported map.
+    static char *launchedLabels = NULL;
+    static dispatch_once_t launchedLabelsOnce;
+    dispatch_once(&launchedLabelsOnce, ^{ const char *v = getenv("BO2_LOCAL_LABELS"); if (v) launchedLabels = strdup(v); });
+    if ([mode isEqualToString:@"zms"] && [content.zombiesMap isKindOfClass:BO2CustomMap.class])
+        setenv("BO2_LOCAL_LABELS",[(BO2CustomMap *)content.zombiesMap labelSpec].UTF8String,1);
+    else if (launchedLabels)
+        setenv("BO2_LOCAL_LABELS",launchedLabels,1);
+    else
+        unsetenv("BO2_LOCAL_LABELS");
     setenv("BO2_GAME_DIR",game.fileSystemRepresentation,1);
     ConfigureRuntime(mode);
     BOOL assist = !_server && ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]);
@@ -1454,6 +2559,17 @@ static NSString *RunLogSince(unsigned long long mark) {
         [NSString stringWithFormat:@"%@.framework/%@",mode,mode]];
     void *handle = dlopen(library.fileSystemRepresentation, RTLD_NOW|RTLD_LOCAL);
     if (!handle) { _status.text = [NSString stringWithUTF8String:dlerror()]; return; }
+    // A Zombies runtime without the hand-registration entries (bo2_zm_prepare_hijacked_*) loads the imported map's own
+    // unsigned fastfiles (UnsignedZone.cpp) and takes its compiled gameplay scripts by name from BO2_LOCAL_SCRIPTS.
+    const BOOL hijackedMap=[content.zombiesMap isKindOfClass:BO2CustomMap.class];
+    const BOOL nativeHijacked=hijackedMap && !dlsym(handle,"bo2_zm_prepare_hijacked_bank");
+    if(nativeHijacked)   // IMPORT-2: scripts and the entity file come from the map's own files; the app carries none
+        fprintf(stderr,"[hijacked] native map load %s, no script bundle\n",((BO2CustomMap *)content.zombiesMap).name.UTF8String);
+    void (*mapQueue)(const char*)=content.zombiesMap?dlsym(handle,"bo2_cmd_queue"):NULL;
+    const char *(*mapStatus)(void)=content.zombiesMap?dlsym(handle,"bo2_zm_hijacked_status"):NULL;
+    if(content.zombiesMap && (!mapQueue || (!mapStatus && !nativeHijacked) || !content.zombiesMap.startCommands.count)){
+        _status.text=@"This Zombies runtime could not start the custom map.";return;
+    }
     UIView *(*makeSurface)(CGRect) = (UIView *(*)(CGRect))dlsym(handle,"bo2_ios_create_surface");
     int (*entry)(const char *) = (int (*)(const char *))dlsym(handle,"bo2_ios_start");
     if (!makeSurface || !entry) { _status.text=@"Game entry point missing."; return; }
@@ -1464,10 +2580,36 @@ static NSString *RunLogSince(unsigned long long mark) {
     }
     if (_steamLaunch) NSLog(@"[steam-runtime] provider installed before guest entry");
     BOOL fixture=NO, official=_onlineRequested && ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]);
+    // A diagnostic launch can give the stock Local lobby an unlisted LAN
+    // socket. Only endpoints named by this launch can exchange guest packets.
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    BOOL hostLAN=[arguments containsObject:@"-BO2UNCHostBind"] || [arguments containsObject:@"-BO2UNCHostPeers"];
+
 #if TARGET_OS_SIMULATOR
     fixture=[NSProcessInfo.processInfo.arguments containsObject:@"-BO2TransportFixturePort"];
     official |= [mode isEqualToString:@"mps"] && [NSProcessInfo.processInfo.arguments containsObject:@"-BO2ProbeOfficialMP"];
 #endif
+    if(content && (hostLAN || fixture || official)){_status.text=@"Custom content requires local play.";return;}
+    [BO2ScriptMod configureForLocalZombies:[mode isEqual:@"zms"] && !official && !hostLAN && !fixture && !_server && !_uncServerID];
+    if(content.zombiesPerk) {
+        bool (*preparePerk)(const uint8_t *,size_t)=dlsym(handle,"bo2_zm_prepare_local_perk");
+        if(!preparePerk || !preparePerk(content.zombiesPerk.bytes,content.zombiesPerk.length)){
+            _status.text=@"This Zombies framework could not register the selected perk script.";return;
+        }
+    } else if(content && !content.usesZombies) {
+        void (*publish)(const char *)=dlsym(handle,"bo2_unc_menu_data");
+        if(!publish || !PrepareGuestFrontend(handle)){_status.text=@"This build needs the custom Local Multiplayer menu.";return;}
+        NSMutableString *settings=[NSMutableString stringWithString:@"A\tcustom\tlocal\n"];
+        for(NSString *rule in content.rules) {
+            NSArray *parts=[rule componentsSeparatedByString:@" "];
+            [settings appendFormat:@"R\t%@\t%@\n",parts[1],parts[2]];
+        }
+        if(content.mapName)[settings appendFormat:@"M\tmap\t%@\n",content.mapName];
+        publish(settings.UTF8String);
+    }
+    if(hostLAN && (_uncServerID || _server || official || fixture || [mode isEqual:@"sps"])){
+        _status.text=@"Choose Local Multiplayer or Zombies for the unlisted LAN host.";return;
+    }
     if (_steamLaunch && (fixture || official)) {
         bool (*enableAccount)(void)=dlsym(handle,"bo2_dw_enable_account_transport");
         if (!enableAccount || !enableAccount()) {
@@ -1502,27 +2644,25 @@ static NSString *RunLogSince(unsigned long long mark) {
             QueueConnect(handle,queue,command,mp,2);
         });
     }
-    if(_uncServerID || (!_server && [mode isEqual:@"mps"] && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue])) {
+    BOOL zombiesUNC = [mode isEqual:@"zms"] && dlsym(handle,"bo2_unc_set_zombies_map") != NULL;
+    if(!content && !hostLAN && (_uncServerID || (!_server && ([mode isEqual:@"mps"] || (zombiesUNC && !official)) && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"BO2UNCJoiningEnabled"] boolValue]))) {
         // The exports the join needs (looked up again for every join, in runUNCJoin).
         bool (*uncStart)(int,const char*,uint16_t)=dlsym(handle,"bo2_unc_start");
         bool (*compat)(uint32_t)=dlsym(handle,"bo2_unc_set_netfield_checksum");
         bool (*map)(const char*,const char*)=dlsym(handle,"bo2_unc_set_map");
         void (*queue)(const char*)=dlsym(handle,"bo2_cmd_queue");
         void (*post)(uint32_t,uint32_t,uint32_t)=dlsym(handle,"ios_game_event");
-        if(![mode isEqual:@"mps"] || !uncStart || !compat || !map || !queue || !post) {
-            _uncPin=nil;_status.text=@"This runtime does not support UNC Multiplayer joining.";return;
+        if((![mode isEqual:@"mps"] && !zombiesUNC) || !uncStart || !compat || !map || !queue || !post) {
+            _uncPin=nil;_status.text=@"This runtime does not support UNC joins for this game mode.";return;
         }
+        _uncZombies=zombiesUNC;
         _game=handle;_gameFiles=game;_uncRun=YES;_uncBusy=(_uncServerID!=nil);_inLobby=NO;_deliberateLeave=NO;
         bool (*prepareMenu)(const uint8_t *,size_t)=dlsym(handle,"bo2_unc_menu_prepare");
         NSURL *options=[NSBundle.mainBundle URLForResource:@"optionssettings" withExtension:@"luac" subdirectory:@"UNC/ui"];
         NSData *chunk=options?[NSData dataWithContentsOfURL:options]:nil;
-        if(prepareMenu && chunk && !prepareMenu(chunk.bytes,chunk.length))
+        if(!zombiesUNC && prepareMenu && chunk && !prepareMenu(chunk.bytes,chunk.length))
             fprintf(stderr,"[unc-menu] incompatible options bytecode\n");
-        bool (*prepareFrontend)(const uint8_t*,size_t,const uint8_t*,size_t)=dlsym(handle,"bo2_unc_frontend_prepare");
-        NSURL *ui=[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"UNC/ui"];
-        NSData *main=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"mainmenu.luac"]];
-        NSData *directory=[NSData dataWithContentsOfURL:[ui URLByAppendingPathComponent:@"directory.luac"]];
-        _guestMenu=prepareFrontend && prepareFrontend(main.bytes,main.length,directory.bytes,directory.length);
+        _guestMenu=!zombiesUNC && PrepareGuestFrontend(handle);
         void (*publish)(const char *)=dlsym(handle,"bo2_unc_menu_data");
         if (_guestMenu && publish && _steamLaunch && official) publish("I\tstatus\tREFRESH\nA\tsteam\tonline\n");
         if (!_uncPlayerName.length) {
@@ -1547,12 +2687,83 @@ static NSString *RunLogSince(unsigned long long mark) {
             [self runUNCJoin:generation];
         });
     }
+    void (*stopHostLAN)(void)=NULL;
+    if([mode isEqual:@"zms"] && !_server && !official){
+        bool (*prepareReady)(const uint8_t *,size_t)=dlsym(handle,"bo2_zm_ready_prepare");
+        NSURL *resource=[NSBundle.mainBundle URLForResource:@"zombie_ready" withExtension:@"luac" subdirectory:@"UNC/ui"];
+        NSData *chunk=resource?[NSData dataWithContentsOfURL:resource]:nil;
+        if(prepareReady && chunk && !prepareReady(chunk.bytes,chunk.length))
+            fprintf(stderr,"[unc-host] incompatible Zombies ready menu bytecode\n");
+    }
+    id hostBackgroundObserver=nil;
+    if(hostLAN){
+        bool (*openHost)(const char *,const char *)=dlsym(handle,"bo2_unc_host_lan_open");
+        stopHostLAN=dlsym(handle,"bo2_unc_host_lan_stop");
+        NSUInteger bindIndex=[arguments indexOfObject:@"-BO2UNCHostBind"],peerIndex=[arguments indexOfObject:@"-BO2UNCHostPeers"];
+        if(!openHost || !stopHostLAN ||
+           bindIndex==NSNotFound || peerIndex==NSNotFound || bindIndex+1>=arguments.count || peerIndex+1>=arguments.count ||
+           !openHost(arguments[bindIndex+1].UTF8String,arguments[peerIndex+1].UTF8String)){
+            _status.text=@"Could not open the unlisted LAN host. Check the local bind address and peer ports.";
+            return;
+        }
+        hostBackgroundObserver=[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){stopHostLAN();}];
+    }
+    if (hijackedMap && !nativeHijacked) {
+        NSURL *mainZone=[(BO2CustomMap *)content.zombiesMap decodedZoneNamed:@"zm_hijacked"];
+        NSURL *entities=[game URLByAppendingPathComponent:@"mods/zm_hijacked/maps/mp/zm_hijacked.d3dbsp"];
+        NSData *text=[NSData dataWithContentsOfURL:entities options:0 error:&error];
+        bool (*loadEntities)(const char *,const uint8_t *,size_t)=dlsym(handle,"bo2_zm_prepare_hijacked_entities");
+        if (!text || !loadEntities || !loadEntities(mainZone.fileSystemRepresentation,text.bytes,text.length)) {
+            _status.text=error.localizedDescription ?: @"Could not prepare the Hijacked spawn entities.";
+            return;
+        }
+        NSURL *scripts=[NSBundle.mainBundle URLForResource:@"HijackedScripts" withExtension:nil];
+        NSURL *navigation=[NSBundle.mainBundle URLForResource:@"HijackedNavigation" withExtension:@"bin"];
+        NSURL *assets=[NSBundle.mainBundle URLForResource:@"HijackedAssets" withExtension:@"bin"];
+        if (assets) {
+            NSData *package=[NSData dataWithContentsOfURL:assets options:NSDataReadingMappedIfSafe error:&error];
+            bool (*loadAssets)(const uint8_t *,size_t)=dlsym(handle,"bo2_zm_prepare_hijacked_assets");
+            if (!package || !loadAssets || !loadAssets(package.bytes,package.length)) {
+                _status.text=error.localizedDescription ?: @"Could not prepare Hijacked map assets.";
+                return;
+            }
+        }
+        if (navigation) {
+            NSData *graph=[NSData dataWithContentsOfURL:navigation options:0 error:&error];
+            bool (*loadNavigation)(const uint8_t *,size_t)=dlsym(handle,"bo2_zm_prepare_hijacked_navigation");
+            if (!graph || !loadNavigation || !loadNavigation(graph.bytes,graph.length)) {
+                _status.text=error.localizedDescription ?: @"Could not prepare Hijacked navigation.";
+                return;
+            }
+        }
+        if (scripts) {
+            bool (*loadScripts)(const char *)=dlsym(handle,"bo2_zm_prepare_hijacked_scripts");
+            if (!loadScripts || !loadScripts(scripts.fileSystemRepresentation)) {
+                _status.text=@"Could not prepare the Hijacked gameplay scripts.";
+                return;
+            }
+        }
+        NSURL *localized=[(BO2CustomMap *)content.zombiesMap decodedZoneNamed:@"en_zm_hijacked"];
+        NSData *bank=[NSData dataWithContentsOfURL:localized options:NSDataReadingMappedIfSafe error:&error];
+        bool (*prepare)(const uint8_t *,size_t)=dlsym(handle,"bo2_zm_prepare_hijacked_bank");
+        if (!bank || !prepare || !prepare(bank.bytes,bank.length)) {
+            _status.text=error.localizedDescription ?: @"Could not prepare the Hijacked English soundbank.";
+            return;
+        }
+    }
     _started = YES;
+    _runningLocalContent=content;
+    [_launcherPadTimer invalidate];
+    _launcherPadTimer = nil;
+    _launcherPad = nil;
     _gameEnded = NO;
     if (_steamLaunch.personaName.length) setenv("BO2_NAME",_steamLaunch.personaName.UTF8String,1);
     if (_uncPlayerName.length) setenv("BO2_NAME",_uncPlayerName.UTF8String,1);
     if (_steamLaunch) setenv("BO2_DW_TRACE","0",1);   // keep network payloads out of the saved log
     BeginRunLog();
+    BO2InstallTerminationLog();
+    if(hostLAN)fprintf(stderr,"[unc-host] unlisted LAN transport ready for the stock Local lobby\n");
     fprintf(stderr, "[fps-session] build=%s mode=%s\n",
             [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] UTF8String], mode.UTF8String);
     LogDeviceState();
@@ -1569,9 +2780,51 @@ static NSString *RunLogSince(unsigned long long mark) {
     BO2TouchOverlay *touch = [[BO2TouchOverlay alloc] initWithFrame:self.view.bounds handle:handle mode:mode];
     touch.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     if (touch) [self.view addSubview:touch];
+
+    UIButton *startMap=nil;
+    NSString *mapTitle=[content.zombiesMap isKindOfClass:BO2CustomMap.class]?((BO2CustomMap *)content.zombiesMap).title:@"Map";
+    if(content.zombiesMap) {
+        startMap=[UIButton buttonWithType:UIButtonTypeSystem];
+        startMap.configuration=UIButtonConfiguration.filledButtonConfiguration;
+        const CFTimeInterval startedAt=CACurrentMediaTime();
+        startMap.enabled=NO;
+        [startMap setTitle:[NSString stringWithFormat:@"Loading %@…",mapTitle] forState:UIControlStateNormal];
+        NSArray<NSString *> *commands=[content.zombiesMap.startCommands copy];
+        [startMap addAction:[UIAction actionWithHandler:^(UIAction *action){
+            UIButton *button=(UIButton *)action.sender;
+            button.enabled=NO;
+            const uint32_t before=ClientState(handle,NO);
+            for(NSString *command in commands)mapQueue(command.UTF8String);
+            fprintf(stderr,"[hijacked] start commands queued, client state %u\n",before);
+            if(!nativeHijacked || before==UINT32_MAX){[button removeFromSuperview];return;}
+            __block int seconds=0;
+            [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer){
+                if(!button.superview){[timer invalidate];return;}
+                if(ClientState(handle,NO)!=before){[button removeFromSuperview];[timer invalidate];return;}
+                if(++seconds<40)return;
+                [timer invalidate];   // nothing moved: the frontend probably was not ready, offer the start again
+                fprintf(stderr,"[hijacked] start commands had no effect after 40 s, button re-enabled\n");
+                button.enabled=YES;
+                [button setTitle:[NSString stringWithFormat:@"Start %@ (retry)",mapTitle] forState:UIControlStateNormal];
+            }];
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [self.view addSubview:startMap];
+        [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer){
+            if (!startMap.superview) { [timer invalidate]; return; }
+            const char *status=mapStatus?mapStatus():(CACurrentMediaTime()-startedAt>20.0?"":NULL);
+            if (!status) return;
+            [timer invalidate];
+            startMap.enabled=!*status;
+            [startMap setTitle:*status ? [NSString stringWithUTF8String:status] : [@"Start " stringByAppendingString:mapTitle]
+                      forState:UIControlStateNormal];
+        }];
+        startMap.translatesAutoresizingMaskIntoConstraints=NO;
+        [NSLayoutConstraint activateConstraints:@[[startMap.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:6],
+            [startMap.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-8]]];
+    }
     if (_server) {
         UILabel *notice=[UILabel new];
-        notice.text=_wired ? @"Loading private match over USB…" : @"Loading private match over Wi-Fi…";
+        notice.text=_wired ? @"Loading private match over USBâ€¦" : @"Loading private match over Wi-Fiâ€¦";
         notice.textColor=UIColor.whiteColor;
         notice.backgroundColor=[UIColor.blackColor colorWithAlphaComponent:0.75];
         notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleCallout];
@@ -1594,19 +2847,43 @@ static NSString *RunLogSince(unsigned long long mark) {
         _monitor=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer){[weakSelf uncTick];}];
     }
     _menu.hidden = YES;
+    // The game covers the launcher for the entire run. Drop its decoded artwork.
+    _launcherPoster.image = nil;
+    id pressureObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            fprintf(stderr, "[memory] UIKit pressure warning\n");
+            BO2ReportMemory();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                // Ask the allocator to return unused pages without disturbing live game data.
+                size_t released = malloc_zone_pressure_relief(NULL, 0);
+                fprintf(stderr, "[memory] allocator released %zu KiB\n", released >> 10);
+                BO2ReportMemory();
+                fflush(stderr);
+            });
+        }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
         int result = entry(sections.fileSystemRepresentation);
+        if(stopHostLAN)stopHostLAN();
+        if(hostBackgroundObserver)[NSNotificationCenter.defaultCenter removeObserver:hostBackgroundObserver];
         void (*uncStop)(void)=dlsym(handle,"bo2_unc_stop");
         if(uncStop)uncStop();
         if (self->_steamLaunch) NSLog(@"[steam-runtime] guest returned result=%d",result);
         EndRunLog();
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_gameEnded=YES;[self->_menuRequest cancel];self->_menuRows=nil;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
+            self->_gameEnded=YES;
+            [self endUNCMatch];
+            [self->_menuRequest cancel];self->_menuRows=nil;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
             ++self->_joinGeneration;[self->_monitor invalidate];self->_monitor=nil;
             [self clearStay];self->_uncRun=NO;self->_uncBusy=NO;self->_quickActive=NO;[self->_serversChip removeFromSuperview];[self clearUNCNotice];
             [self finishSteamLaunch];
             [touch removeFromSuperview];
+            [startMap removeFromSuperview];
+            self->_runningLocalContent=nil;
             [surface removeFromSuperview];
+            [NSNotificationCenter.defaultCenter removeObserver:pressureObserver];
+            NSURL *poster = [NSBundle.mainBundle URLForResource:@"Launcher" withExtension:@"jpg" subdirectory:@"Artwork"];
+            self->_launcherPoster.image = poster ? [UIImage imageWithContentsOfFile:poster.path] : nil;
             self->_menu.hidden = NO;
             self->_status.text = [NSString stringWithFormat:@"%@ exited (%d). Reopen the app to start again.", Modes()[mode],result];
         });

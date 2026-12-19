@@ -199,6 +199,10 @@ for SideStore or a signing service. The app then downloads your game files from 
 their own. The setup links online play into Multiplayer and Zombies and the private-server transport into Zombies;
 Multiplayer on private servers also needs your own capture of the server's interface scripts.
 
+For local Zombies with **Perk Limit Removed**, choose **Game Files → Play Zombies With Perk Limit Removed** and select
+`Perk_Limit_Removed-compiled.gsc` in Files. The launcher recognizes the tested 492-byte version by SHA-256.
+The stock TranZit map ran in the iPhone simulator with the live perk purchase limit set to nine. Custom sessions use a separate players folder.
+
 Hosting and joining private servers, the Mac relay, the USB fallback and the match verifiers are in
 [docs/PRIVATE-SERVERS.md](docs/PRIVATE-SERVERS.md).
 

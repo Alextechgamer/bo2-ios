@@ -108,6 +108,51 @@ stage_source() {
     git -C "$ROOT/conversion" apply -p1 "$HERE/frame-prep.patch"
     touch "$ROOT/conversion/.ios-frame-prep"
   fi
+  if [ ! -f "$ROOT/conversion/.ios-frame-log-sampling" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/frame-log-sampling.patch"
+    touch "$ROOT/conversion/.ios-frame-log-sampling"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-shader-bind-cost" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/shader-bind-cost.patch"
+    touch "$ROOT/conversion/.ios-shader-bind-cost"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-perf-diag" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/perf-diag.patch"
+    touch "$ROOT/conversion/.ios-perf-diag"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-frame-limiter" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/frame-limiter.patch"
+    touch "$ROOT/conversion/.ios-frame-limiter"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-coalesce-present" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/coalesce-present.patch"
+    touch "$ROOT/conversion/.ios-coalesce-present"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-device-rumble" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/device-rumble.patch"
+    touch "$ROOT/conversion/.ios-device-rumble"
+  fi
+  cp "$HERE/LocalZombiesScript.h" "$HERE/LocalZombiesRuntime.inc" "$ROOT/conversion/runtime/win32/"
+  if [ ! -f "$ROOT/conversion/.ios-local-zombies" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/local-zombies.patch"
+    touch "$ROOT/conversion/.ios-local-zombies"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-hijacked-loading-labels" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/hijacked-loading-labels.patch"
+    touch "$ROOT/conversion/.ios-hijacked-loading-labels"
+  fi
+  # "+set fs_game" makes the engine load weapons from loose files, so every map
+  # (stock TranZit included) fails on the missing default weapon. The map's loose
+  # files are already merged into main, so the mod command line is not applied;
+  # undo it in a tree patched by an earlier setup.
+  if [ -f "$ROOT/conversion/.ios-local-zombies-commandline" ]; then
+    git -C "$ROOT/conversion" apply -R -p1 "$HERE/local-zombies-commandline.patch"
+    rm "$ROOT/conversion/.ios-local-zombies-commandline"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-unc-globe" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/unc-globe.patch"
+    touch "$ROOT/conversion/.ios-unc-globe"
+  fi
   say "source ready"
 }
 
