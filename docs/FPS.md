@@ -1,5 +1,11 @@
 # iPhone frame-rate measurements
 
+## Draw preparation profiling
+
+The Multiplayer V8 capture pointed to CPU time on the draw-list producer. W60's render seam ranking counts static call sites, so use it to shortlist probes and use a live capture to measure their cost.
+
+Normal builds keep the periodic frame-ready and presentation rows. Set `BO2_FULL_FRAME_TRACE=1` before launch to collect detailed draw preparation, draw-list recording, and lock timing on each published frame. `BO2_HS_AB=<frames>` still collects D3D draw preparation timing for the existing cache comparison.
+
 | Build | Mode | Recorded time | Two-second samples | Samples above 60 fresh FPS | Peak fresh FPS | Reported drops |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 2611131501 | Multiplayer | 256.944 s | 128 | 102 | 98.4 | 1 |

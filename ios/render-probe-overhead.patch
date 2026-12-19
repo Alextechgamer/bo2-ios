@@ -1,0 +1,209 @@
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -579,6 +579,10 @@
+ static uint32_t g_hs_stver = 1;      // bumped at every insert into g_blend_states / g_depth_states / g_raster_states
+ static uint32_t g_hs_ringver = 1;    // bumped at every insert into, and every clear of, g_ui_ring_map
+ static bool     g_hs_zero_key = false;   // a g_geo_bufs key 0 was inserted: the obj==0 early-out is off
++static uint32_t hs_ab_interval() {
++    static const uint32_t ab = [] { const char* e = bo2_getenv("BO2_HS_AB"); return e ? (uint32_t)strtoul(e, nullptr, 10) : 0u; }();
++    return ab;
++}
+ static uint64_t g_hs_frame_draws = 0;   // DrawIndexed calls handed to gfx_real_draw since the last Present (BO2_HS_AB)
+ static uint64_t g_hs_dyn_up = 0, g_hs_dyn_same = 0, g_hs_dyn_bytes = 0, g_hs_dyn_same_bytes = 0;   // BO2_HS_VERIFY: dynamic-texture uploads and how many repeat the previous bytes
+ static inline bool hs_on(uint32_t bit) { return !(g_hs_off & bit); }
+@@ -1749,9 +1753,17 @@
+     *waits = prepDeviceWaitNs.exchange(0, std::memory_order_relaxed) / 1000000.;
+     *calls = prepDrawCount.exchange(0, std::memory_order_relaxed);
+ }
++static bool drawPreparationTimingEnabled() {
++    static const bool enabled = bo2_env_on("BO2_FULL_FRAME_TRACE") || hs_ab_interval() != 0;
++    return enabled;
++}
++
+ struct DrawPreparationTiming {
+-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++    using Clock = std::chrono::steady_clock;
++    const bool enabled = drawPreparationTimingEnabled();
++    const Clock::time_point start = enabled ? Clock::now() : Clock::time_point{};
+     ~DrawPreparationTiming() {
++        if (!enabled) return;
+         prepDrawNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
+         prepDrawCount.fetch_add(1, std::memory_order_relaxed);
+@@ -2327,7 +2339,7 @@
+                             "composite resolves to black instead of placeholder white\n");
+         return;
+     }
+-    ++g_hs_frame_draws;
++    if (hs_ab_interval()) ++g_hs_frame_draws;
+     gfx_real_draw(&d);
+ }
+ 
+@@ -3455,7 +3467,8 @@
+         lk.lock();
+         const uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now() - t0).count();
+-        prepDeviceWaitNs.fetch_add(us * 1000, std::memory_order_relaxed);
++        if (drawPreparationTimingEnabled())
++            prepDeviceWaitNs.fetch_add(us * 1000, std::memory_order_relaxed);
+         g_d3d_wait_us += us;
+         const uint64_t k = ++g_d3d_contended;
+         if ((k & (k - 1)) == 0)
+@@ -3706,7 +3719,7 @@
+ // with >= 800 draws count (a match, not a menu) and the first 8 frames after a flip are dropped.
+ struct HsAbStat { uint64_t frames = 0, draws = 0, cpu_ns = 0, rd_ns = 0, rd_calls = 0; };
+ static void hs_frame_tick() {
+-    static const uint32_t ab = [] { const char* e = bo2_getenv("BO2_HS_AB"); return e ? (uint32_t)strtoul(e, nullptr, 10) : 0u; }();
++    const uint32_t ab = hs_ab_interval();
+     if (!ab && !g_hs_verify) return;
+     static HsAbStat st[2]; static uint64_t prev_cpu = 0, n = 0; static int prev_tid = -2; static uint32_t since_flip = 0;
+     const uint64_t rdns = prepDrawNs.load(std::memory_order_relaxed), rdn = prepDrawCount.load(std::memory_order_relaxed);   // wall time inside real_draw (our whole per-draw layer); reset by bo2_draw_timing_take at each published frame
+@@ -6076,23 +6089,26 @@
+                         // Record EVERY bind, including a non-zero StartSlot: the old
+                         // handler dropped those entirely, and the font draws arrive with
+                         // no texture at all.
+-                        g_last_srv_start = arg(1);
+-                        g_last_srv_num   = arg(2);
+-                        g_last_srv_obj   = arg(3) ? win32_mem_read32(arg(3)) : 0;
+-                        uint32_t st0 = arg(1), nn = arg(2), pp2 = arg(3);
++                        const uint32_t st0 = arg(1), nn = arg(2), pp2 = arg(3);
++                        g_last_srv_start = st0;
++                        g_last_srv_num   = nn;
++                        g_last_srv_obj   = pp2 ? win32_mem_read32(pp2) : 0;
+                         for (uint32_t i = 0; i < nn && st0 + i < kMaxPSTex; i++) {
+                             // HOTSPOT-106 (HS_SRV): g_pstex/g_psmip of a slot are written only here, from (sv, g_geo_srv, g_srv_mip);
+                             // the same sv under the same g_hs_srvver gives the same answer, so skip the two finds.
+                             static uint32_t hs_sv[kMaxPSTex] = {0}, hs_ver[kMaxPSTex] = {0};
+-                            {   const uint32_t sv0 = pp2 ? win32_mem_read32(pp2 + i * 4) : 0;
+-                                if (hs_on(HS_SRV) && hs_ver[st0 + i] == g_hs_srvver && hs_sv[st0 + i] == sv0) {
+-                                    if (__builtin_expect(g_hs_verify, 0)) {
+-                                        ++g_hs_verifs; const auto q = g_geo_srv.find(sv0); const auto m = sv0 ? g_srv_mip.find(sv0) : g_srv_mip.end();
+-                                        if (g_pstex[st0 + i] != (q != g_geo_srv.end() ? q->second : 0) || g_psmip[st0 + i] != (m != g_srv_mip.end() ? m->second : 0)) ++g_hs_ecarts;
+-                                    }
+-                                    continue;
+-                                } }
+-                            uint32_t sv = pp2 ? win32_mem_read32(pp2 + i * 4) : 0;
++                            const uint32_t sv = i == 0 ? g_last_srv_obj
++                                : (pp2 ? win32_mem_read32(pp2 + i * 4) : 0);
++                            if (hs_on(HS_SRV) && hs_ver[st0 + i] == g_hs_srvver && hs_sv[st0 + i] == sv) {
++                                if (__builtin_expect(g_hs_verify, 0)) {
++                                    ++g_hs_verifs;
++                                    const auto q = g_geo_srv.find(sv);
++                                    const auto m = sv ? g_srv_mip.find(sv) : g_srv_mip.end();
++                                    if (g_pstex[st0 + i] != (q != g_geo_srv.end() ? q->second : 0) ||
++                                        g_psmip[st0 + i] != (m != g_srv_mip.end() ? m->second : 0)) ++g_hs_ecarts;
++                                }
++                                continue;
++                            }
+                             hs_srv_lookup(sv, &g_pstex[st0 + i], &g_psmip[st0 + i]);
+                             hs_sv[st0 + i] = sv; hs_ver[st0 + i] = g_hs_srvver;
+                         }
+diff --git a/runtime/gfx/metal_backend.mm b/runtime/gfx/metal_backend.mm
+--- a/runtime/gfx/metal_backend.mm
++++ b/runtime/gfx/metal_backend.mm
+@@ -1718,9 +1718,13 @@
+ uint64_t g_rd_seq = 0, g_rd_frame_seq = 0;
+ // Published and consumed with the draw list under g_rd_mu.
+ static double g_ready_time = 0;
++static bool fullFrameTraceEnabled() {
++    static const bool enabled = bo2_env_on("BO2_FULL_FRAME_TRACE");
++    return enabled;
++}
++
+ static bool traceMetalFrame(uint64_t sequence) {
+-    static const bool full = bo2_env_on("BO2_FULL_FRAME_TRACE");
+-    return full || sequence == 1 || (sequence && sequence % 600 == 0);
++    return fullFrameTraceEnabled() || sequence == 1 || (sequence && sequence % 600 == 0);
+ }
+ std::atomic<uint64_t> g_draws_seq{0};
+ // A PER-FRAME RECORD CAP IS A HEAD CUT, NOT A THROTTLE. This list was bounded at
+@@ -2633,17 +2637,23 @@
+ static double prepLockSeconds = 0, prepRecordSeconds = 0, prepFirstDraw = 0;
+ static uint64_t prepDrawCalls = 0;
+ struct DrawRecordTiming {
+-    double entered;
+-    DrawRecordTiming(double requested) : entered(CACurrentMediaTime()) {
++    const bool enabled;
++    const double entered;
++    DrawRecordTiming(bool trace, double requested)
++        : enabled(trace), entered(trace ? CACurrentMediaTime() : 0) {
++        if (!enabled) return;
+         prepLockSeconds += entered - requested;
+         if (!prepFirstDraw) prepFirstDraw = requested;
+         ++prepDrawCalls;
+     }
+-    ~DrawRecordTiming() { prepRecordSeconds += CACurrentMediaTime() - entered; }
++    ~DrawRecordTiming() {
++        if (enabled) prepRecordSeconds += CACurrentMediaTime() - entered;
++    }
+ };
+ extern "C" void bo2_draw_timing_take(double*, double*, uint64_t*);
+ extern "C" void gfx_real_draw(const GfxDraw* d) {
+-    const double requested = CACurrentMediaTime();
++    const bool trace = fullFrameTraceEnabled();
++    const double requested = trace ? CACurrentMediaTime() : 0;
+     static bool layout_checked = false;
+     if (__builtin_expect(!layout_checked, 0)) { layout_checked = true; gfx_check_record_layout(); }
+     if (!g_open.load() || !d) return;
+@@ -2654,7 +2664,7 @@
+     // seuls ses octets ont change de proprietaire (l'arene de g_rd, C35).
+     if (d->is_copy) {
+         std::lock_guard<std::mutex> lk(g_rd_mu);
+-    DrawRecordTiming drawTiming(requested);
++        DrawRecordTiming drawTiming(trace, requested);
+         if (!rd_admit(0)) return;
+         RealDrawRec& c = g_rd.recs.emplace_back();
+         c.is_copy = 1; c.copy_dst = d->copy_dst; c.copy_src = d->copy_src;
+@@ -2663,7 +2673,7 @@
+     }
+     if (d->is_clear) {
+         std::lock_guard<std::mutex> lk(g_rd_mu);
+-    DrawRecordTiming drawTiming(requested);
++        DrawRecordTiming drawTiming(trace, requested);
+         if (!rd_admit(0)) return;
+         RealDrawRec& c = g_rd.recs.emplace_back();
+         c.is_clear = d->is_clear; c.is_copy = 0; c.rtv = d->rtv;
+@@ -2673,7 +2683,7 @@
+         return;
+     }
+     std::lock_guard<std::mutex> lk0(g_rd_mu);
+-    DrawRecordTiming drawTiming(requested);
++    DrawRecordTiming drawTiming(trace, requested);
+     { uint64_t n = (uint64_t)(d->res[0] ? 0u : d->vb_bytes) + d->ib_bytes;   // C50
+       for (int i = 0; i < kMaxCB; i++) n += d->vscb_bytes[i] + d->pscb_bytes[i];
+       if (!rd_admit(n)) return; }
+@@ -2732,9 +2742,10 @@
+ 
+ // Called at Present: the frame's draws are complete, publish them.
+ extern "C" void gfx_real_frame_end() {
+-    const double publishRequested = CACurrentMediaTime();
++    const bool trace = fullFrameTraceEnabled();
++    const double publishRequested = trace ? CACurrentMediaTime() : 0;
+     std::lock_guard<std::mutex> lk(g_rd_mu);
+-    const double publishEntered = CACurrentMediaTime();
++    const double publishEntered = trace ? CACurrentMediaTime() : 0;
+     static uint64_t nf = 0, last_dr = 0, last_db = 0;
+     if ((g_rd_drop_recs != last_dr || g_rd_drop_bytes != last_db) && (++nf % 60) == 1) {
+         fprintf(stderr, "[gfx] frame records: %zu kept, %llu dropped over the count "
+@@ -2784,16 +2795,18 @@
+         g_ready_time = now;
+         double drawMs = 0, deviceWaitMs = 0;
+         uint64_t drawCalls = 0;
++        // Reset the totals on publication even during the D3D-only cache A/B.
+         bo2_draw_timing_take(&drawMs, &deviceWaitMs, &drawCalls);
+-        if (traceMetalFrame(g_rd_frame_seq)) {
++        if (trace) {
+             fprintf(stderr, "[frame-prep] %llu %.3f %.3f %.3f %.3f %.3f %.3f %llu %llu\n",
+                     (unsigned long long)g_rd_frame_seq,
+                     prepFirstDraw ? (now - prepFirstDraw) * 1000 : 0,
+                     drawMs, prepRecordSeconds * 1000, prepLockSeconds * 1000,
+                     (publishEntered - publishRequested) * 1000, deviceWaitMs,
+                     (unsigned long long)drawCalls, (unsigned long long)prepDrawCalls);
++        }
++        if (traceMetalFrame(g_rd_frame_seq))
+             fprintf(stderr, "[frame-ready] %llu %.3f\n", (unsigned long long)g_rd_frame_seq, interval);
+-        }
+         prepFirstDraw = prepRecordSeconds = prepLockSeconds = 0;
+         prepDrawCalls = 0;
+     } else {

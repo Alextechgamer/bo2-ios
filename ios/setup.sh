@@ -155,6 +155,10 @@ stage_source() {
     git -C "$ROOT/conversion" apply --ignore-space-change -p1 "$HERE/metal-state-cache.patch"
     touch "$ROOT/conversion/.ios-metal-state-cache"
   fi
+  if [ ! -f "$ROOT/conversion/.ios-render-probe-overhead" ]; then
+    git -C "$ROOT/conversion" apply --ignore-space-change -p1 "$HERE/render-probe-overhead.patch"
+    touch "$ROOT/conversion/.ios-render-probe-overhead"
+  fi
   say "source ready"
 }
 
