@@ -66,6 +66,9 @@
 !/ios/UNCPing.h
 !/ios/UNCRelay.h
 !/ios/UNCGlobeTexture.mm
+!/ios/BO2CustomMap.h
+!/ios/BO2CustomMap.m
+!/ios/GfxPerfMenu.h
 !/ios/BO2HijackedMap.h
 !/ios/BO2HijackedMap.m
 !/ios/LocalZoneReader/
