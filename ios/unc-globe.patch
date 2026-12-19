@@ -1,13 +1,11 @@
 --- a/runtime/gfx/metal_backend.mm
 +++ b/runtime/gfx/metal_backend.mm
-@@ -22,6 +22,7 @@
- #import <UIKit/UIKit.h>
+@@ -23,4 +23,5 @@
  #import <ImageIO/ImageIO.h>
  #import <Metal/Metal.h>
 +extern "C" id<MTLTexture> ios_unc_globe_texture(id<MTLDevice>) __attribute__((weak_import));
  #include <sys/stat.h>
  #include <sys/time.h>
- #include <mach/mach.h>
 @@ -748,6 +749,7 @@
  // attribute-index map HLSLcc chose (parsed out of the MSL by the bridge).
  struct ShaderRec {

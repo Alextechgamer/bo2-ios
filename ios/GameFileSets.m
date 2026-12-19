@@ -239,7 +239,8 @@ BOOL BO2DLCZonePresent(NSURL *folder, const char *zoneName) {
 // the runtime's DLC table does (BO2_RUNTIME_DLCZM_NAMES 1, the default). The runtime also takes the old Zombies guess
 // dlcN_load_zm.ff (altZone), so the line counts it too. If the app carries game frameworks older than that table
 // (BO2_RUNTIME_DLCZM_NAMES 0), the Zombies part is seen by the game only through the pack's old name (zmOldZone,
-// the MP load file), so the line says so instead of promising a pack the game keeps hidden.
+// the MP load file; older frameworks also took dlcN_load_zm.ff, so this is a conservative approximation), so the line says
+// so instead of promising a pack the game keeps hidden.
 static NSString *DLCPartText(NSURL *folder, unsigned app, const char *zone, const char *oldZone, const char *altZone,
                              NSDictionary *receipt, NSArray *owned, NSArray *installed) {
     BOOL files = BO2DLCZonePresent(folder, zone);

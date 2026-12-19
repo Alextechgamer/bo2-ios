@@ -63,7 +63,8 @@ int main() {
         }
     }
     check("launcher pack table agrees with the runtime table, mode by mode", ok);
-    // The launcher's zmOldZone is what the frameworks before the sets of game files accepted for the Zombies id (dlcN_load_mp.ff).
+    // The launcher's zmOldZone is the file it requires under the older rule: those frameworks accepted dlcN_load_mp.ff or dlcN_load_zm.ff
+    // for the Zombies id; the launcher counts only the MP file (conservative).
     ok = true;
     for (unsigned i = 0; i < kBO2DLCPackCount; ++i) {
         const BO2DLCPack& p = kBO2DLCPacks[i];

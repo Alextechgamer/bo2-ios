@@ -9,13 +9,15 @@ typedef struct {
     unsigned mpApp, zmApp;   // Steam app ids the game asks about (0 = none)
     const char *mpZone;      // the file that shows the Multiplayer part is here (NULL = none)
     const char *zmZone;      // the file that shows the Zombies part is here (NULL = none)
-    const char *zmOldZone;   // the only files game frameworks before the sets of game files accept for the Zombies id (see below)
+    const char *zmOldZone;   // the file the launcher requires under the older rule (see below)
     const char *zmAltZone;   // the old guess dlcN_load_zm.ff, which the rebuilt runtime also accepts for the Zombies id
 } BO2DLCPack;
 // Game frameworks built before the sets of game files (0.8.21 and older) unlock a Zombies pack id only on dlcN_load_mp.ff or
 // dlcN_load_zm.ff, never on dlczmN_load_zm.ff. 1 (the default) = frameworks whose DLC table also accepts dlczmN_load_zm.ff,
 // as the runtime patch ios/release-0.8.23.patch makes them; 0 = this app carries older frameworks, so the launcher's lines
-// follow the older rule (build with -DBO2_RUNTIME_DLCZM_NAMES=0 if you link frameworks without that patch).
+// follow the older rule (build with -DBO2_RUNTIME_DLCZM_NAMES=0 if you link frameworks without that patch). That rule is
+// conservative: those frameworks took either dlcN_load_mp.ff or dlcN_load_zm.ff, but the line counts only the MP load file,
+// so a Zombies-only pack may be called unused when the game would take it.
 #ifndef BO2_RUNTIME_DLCZM_NAMES
 #define BO2_RUNTIME_DLCZM_NAMES 1
 #endif
