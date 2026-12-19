@@ -432,6 +432,89 @@ BOOL BO2GameEntryAllowed(NSString *name) {
     return [l hasPrefix:@"localization"] && [l.pathExtension isEqualToString:@"txt"] && [l rangeOfString:@"/"].location == NSNotFound;
 }
 
+static BOOL AddOnError(NSError **error, NSString *description) {
+    if (error) *error = [NSError errorWithDomain:@"BO2AddOnImport" code:1
+        userInfo:@{NSLocalizedDescriptionKey: description}];
+    return NO;
+}
+
+static BOOL ValidAddOnFolder(NSURL *folder, NSError **error) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    __block NSError *walkError = nil;
+    NSDirectoryEnumerator<NSURL *> *tree = [files enumeratorAtURL:folder includingPropertiesForKeys:nil
+        options:0 errorHandler:^BOOL(NSURL *url, NSError *problem) {
+            walkError = problem;
+            return NO;
+        }];
+    NSUInteger fastfiles = 0;
+    for (NSURL *item in tree) {
+        struct stat st;
+        if (lstat(item.fileSystemRepresentation, &st) != 0)
+            return AddOnError(error, @"A package file could not be read.");
+        if (S_ISDIR(st.st_mode)) continue;
+        if (S_ISREG(st.st_mode) && [item.lastPathComponent isEqualToString:@".DS_Store"]) continue;
+        if (!S_ISREG(st.st_mode) || st.st_size <= 0 || ![item.pathExtension.lowercaseString isEqualToString:@"ff"])
+            return AddOnError(error, @"Choose a folder containing only nonempty .ff files and their subfolders.");
+        fastfiles++;
+    }
+    if (walkError) {
+        if (error) *error = walkError;
+        return NO;
+    }
+    return fastfiles > 0 || AddOnError(error, @"No .ff files were found in that folder.");
+}
+
+BOOL BO2ImportAddOnFolder(NSURL *source, BO2GameSet *set, BO2AddOnKind kind, NSError **error) {
+    if (kind != BO2AddOnMap && kind != BO2AddOnMod)
+        return AddOnError(error, @"Choose whether to import a mod or a custom map.");
+    if (!source.isFileURL || !IsRealDir(source.path))
+        return AddOnError(error, @"Choose an extracted package folder.");
+    if (set.kind == BO2GameSetBundled || !IsRealDir(set.folder.path))
+        return AddOnError(error, @"Choose a writable game-file set first.");
+    NSString *name = source.lastPathComponent;
+    NSCharacterSet *invalid = [[NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"] invertedSet];
+    if (!name.length || name.length > 64 || [name rangeOfCharacterFromSet:invalid].location != NSNotFound)
+        return AddOnError(error, @"Use a package folder name with up to 64 letters, numbers, underscores or hyphens.");
+    // The source must be outside the destination set so the staging directory cannot be copied into itself.
+    NSString *setPath = set.folder.URLByResolvingSymlinksInPath.path;
+    NSString *sourcePath = source.URLByResolvingSymlinksInPath.path;
+    if ([sourcePath isEqualToString:setPath] || [sourcePath hasPrefix:[setPath stringByAppendingString:@"/"]] ||
+        [setPath hasPrefix:[sourcePath stringByAppendingString:@"/"]])
+        return AddOnError(error, @"Choose a package folder outside the destination game-file set.");
+    if (!ValidAddOnFolder(source, error)) return NO;
+
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *directoryName = kind == BO2AddOnMap ? @"usermaps" : @"mods";
+    NSArray<NSString *> *setEntries = [files contentsOfDirectoryAtPath:set.folder.path error:error];
+    if (!setEntries) return NO;
+    NSString *existing = nil;
+    for (NSString *entry in setEntries) {
+        if ([entry caseInsensitiveCompare:directoryName] != NSOrderedSame) continue;
+        if (existing) return AddOnError(error, @"The game set has more than one folder for this content type.");
+        existing = entry;
+    }
+    NSURL *directory = [set.folder URLByAppendingPathComponent:existing ?: directoryName isDirectory:YES];
+    if (!existing && ![files createDirectoryAtURL:directory withIntermediateDirectories:NO attributes:nil error:error]) return NO;
+    if (!IsRealDir(directory.path)) return AddOnError(error, @"The destination must be a real folder in the game set.");
+    NSArray<NSString *> *installed = [files contentsOfDirectoryAtPath:directory.path error:error];
+    if (!installed) return NO;
+    for (NSString *entry in installed)
+        if ([entry caseInsensitiveCompare:name] == NSOrderedSame)
+            return AddOnError(error, @"A package with this name is already in the selected set.");
+
+    NSURL *destination = [directory URLByAppendingPathComponent:name isDirectory:YES];
+    NSURL *stage = [directory URLByAppendingPathComponent:[@".import-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
+    BOOL ready = [files copyItemAtURL:source toURL:stage error:error] &&
+        IsRealDir(stage.path) && ValidAddOnFolder(stage, error);
+    if (ready && renamex_np(stage.fileSystemRepresentation, destination.fileSystemRepresentation, RENAME_EXCL) == 0)
+        return YES;
+    int moveError = errno;
+    [files removeItemAtURL:stage error:nil];
+    if (ready && error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:moveError userInfo:nil];
+    return NO;
+}
+
 BOOL BO2BuildGameFolder(NSURL *root, NSURL *setFolder, NSError **error) {
     NSFileManager *files = NSFileManager.defaultManager;
     if (![files createDirectoryAtURL:root withIntermediateDirectories:YES attributes:nil error:error]) return NO;

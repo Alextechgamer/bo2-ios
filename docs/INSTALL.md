@@ -81,6 +81,12 @@ Each import is a separate folder in `GameFiles`. The app remembers the set you t
 
 **Verify Selected Set** checks files against the catalog. The picker fixes common folder nesting and capitalization problems while preserving existing files. If verification reports missing or damaged files, verify the Steam install on your PC and copy the repaired files again. You can supply a different catalog at package time using `GAME_FILE_CATALOG`.
 
+### Import mod or map fastfiles
+
+In **Game Files**, select a writable game-file set, then tap **Import Mod or Custom Map** and choose an extracted package folder. Use a folder name with letters, numbers, underscores or hyphens and include the package's `.ff` files in their original layout. Mods go into the selected set's `mods` folder and maps go into its `usermaps` folder. To remove an import, delete that package folder in the Files app.
+
+Import copies the files and preserves existing packages. A successful import confirms the copy. The game still verifies fastfiles when it loads them, and the package must be compatible with the game's existing loader for that mode.
+
 ### Multiplayer scorestreak rules
 
 Apply the scorestreak fix to your own Multiplayer `_globallogic.gsc` with `python3 ios/patch_mp_match_rules.py INPUT OUTPUT`. Compile the patched script as a T6 PC server script with a compatible GSC compiler. Keep it under the original logical path `maps/mp/gametypes/_globallogic.gsc` while compiling. Set `MP_MATCH_RULES=/path/to/compiled/script` when running the package stage with Multiplayer enabled.

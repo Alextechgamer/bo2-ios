@@ -1,6 +1,7 @@
 #import "GameFileCheckView.h"
 #import "GameFileCheck.h"
 #import <GameController/GameController.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "GameFileSets.h"
 
 static UIColor *FCOrange(void) { return [UIColor colorWithRed:1 green:0.50 blue:0.12 alpha:1]; }
@@ -31,10 +32,13 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     return look;
 }
 
+@interface BO2GameFilesController () <UIDocumentPickerDelegate>
+@end
+
 @implementation BO2GameFilesController {
     UIScrollView *_scroll;
     UIStackView *_list;
-    UIButton *_download, *_copy, *_openFiles, *_close, *_library, *_verify, *_refresh;
+    UIButton *_download, *_copy, *_openFiles, *_close, *_library, *_verify, *_refresh, *_importAddOn;
     UILabel *_help, *_waiting, *_setsHeading;
     UIStackView *_setRows;
     NSArray<UIButton *> *_setButtons;
@@ -42,6 +46,9 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     NSMutableArray<UIButton *> *_buttons;
     NSTimer *_pollTimer, *_padTimer;
     BOOL _probing, _finished, _havePrevious;
+    BOOL _importing;
+    BO2AddOnKind _addOnKind;
+    BO2GameSet *_addOnSet;
     unsigned long long _previousBytes;
     NSInteger _padDirection;
     BOOL _padConfirm, _padBack, _padArmed;
@@ -121,6 +128,11 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
         [_list addArrangedSubview:_library];
     }
     [_list addArrangedSubview:_copy];
+    if (!self.pendingMode.length) {
+        _importAddOn = [self buttonTitle:@"Import Mod or Custom Map" subtitle:@"Choose an extracted fastfile folder"
+            symbol:@"folder.badge.plus" identifier:@"gamefiles-import-addon" action:^{ [weak chooseAddOnKind]; }];
+        [_list addArrangedSubview:_importAddOn];
+    }
     _verify = [self buttonTitle:@"Verify Selected Set" subtitle:@"Check individual files against the catalog" symbol:@"checkmark.circle"
         identifier:@"gamefiles-verify" action:^{ [weak verifySet]; }];
     [_list addArrangedSubview:_verify];
@@ -214,7 +226,9 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     _buttons = [NSMutableArray arrayWithArray:_setButtons];
     [_buttons addObject:_download];
     if (_library) [_buttons addObject:_library];
-    [_buttons addObjectsFromArray:@[_copy, _verify, _refresh]];
+    [_buttons addObject:_copy];
+    if (_importAddOn) [_buttons addObject:_importAddOn];
+    [_buttons addObjectsFromArray:@[_verify, _refresh]];
     if (!_openFiles.hidden) [_buttons addObject:_openFiles];
     [_buttons addObject:_close];
     BOOL any = NO;
@@ -242,12 +256,94 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     }];
 }
 
+- (BO2GameSetStatus *)selectedSetStatus {
+    NSString *selected = BO2RememberedGameSet();
+    for (BO2GameSetStatus *status in _statuses)
+        if ([status.set.identifier isEqualToString:selected]) return status;
+    return _statuses.count == 1 ? _statuses.firstObject : nil;
+}
+
+- (void)chooseAddOnKind {
+    if (_probing || _importing || _finished || self.presentedViewController) return;
+    BO2GameSetStatus *entry = [self selectedSetStatus];
+    if (!entry || entry.set.kind == BO2GameSetBundled || entry.stillChanging) {
+        _waiting.text = @"Choose a writable game-file set and wait for any copy to finish.";
+        _waiting.hidden = NO;
+        [self showAddOnStatus];
+        return;
+    }
+    UIAlertController *kind = [UIAlertController alertControllerWithTitle:@"Import Mod or Custom Map"
+        message:[NSString stringWithFormat:@"Import into %@. The game verifies fastfiles when it loads them.", entry.set.title]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weak = self;
+    [kind addAction:[UIAlertAction actionWithTitle:@"Mod Folder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weak pickAddOn:BO2AddOnMod forSet:entry.set];
+    }]];
+    [kind addAction:[UIAlertAction actionWithTitle:@"Custom Map Folder" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weak pickAddOn:BO2AddOnMap forSet:entry.set];
+    }]];
+    [kind addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:kind animated:YES completion:nil];
+}
+
+- (void)pickAddOn:(BO2AddOnKind)kind forSet:(BO2GameSet *)set {
+    _addOnKind = kind;
+    _addOnSet = set;
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)showAddOnStatus {
+    [self.view layoutIfNeeded];
+    [_scroll scrollRectToVisible:[_waiting convertRect:_waiting.bounds toView:_scroll] animated:NO];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    _addOnSet = nil;
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    BO2GameSet *set = _addOnSet;
+    BO2AddOnKind kind = _addOnKind;
+    NSURL *url = urls.firstObject;
+    _addOnSet = nil;
+    if (!url || !set || _importing || _finished) return;
+    _importing = YES;
+    for (UIButton *button in _buttons) button.enabled = NO;
+    _waiting.text = @"Importing fastfiles…";
+    _waiting.hidden = NO;
+    [self showAddOnStatus];
+    __weak typeof(self) weak = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *coordinationError = nil;
+        __block NSError *importError = nil;
+        __block BOOL imported = NO;
+        [coordinator coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingWithoutChanges
+            error:&coordinationError byAccessor:^(NSURL *readable) {
+                NSError *error = nil;
+                imported = BO2ImportAddOnFolder(readable, set, kind, &error);
+                importError = error;
+            }];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BO2GameFilesController *self = weak;
+            if (!self) return;
+            self->_importing = NO;
+            for (UIButton *button in self->_buttons) button.enabled = YES;
+            self->_waiting.text = imported ? @"Package copied. The game decides whether it can load it."
+                : ((importError ?: coordinationError).localizedDescription ?: @"The package could not be imported.");
+            [self showAddOnStatus];
+        });
+    });
+}
+
 - (void)verifySet {
     if (_probing) return;
-    NSString *selected = BO2RememberedGameSet();
-    BO2GameSetStatus *entry = _statuses.count == 1 ? _statuses.firstObject : nil;
-    for (BO2GameSetStatus *status in _statuses)
-        if ([status.set.identifier isEqualToString:selected]) { entry = status; break; }
+    BO2GameSetStatus *entry = [self selectedSetStatus];
     if (!entry || entry.stillChanging) {
         _waiting.text = entry ? @"Wait for the copy to finish before verifying it." : @"Choose a game-file set to verify.";
         _waiting.hidden = NO;
@@ -308,7 +404,7 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
 
 - (void)close { [self finish:@"close"]; }
 - (void)finish:(NSString *)action {
-    if (_finished) return;
+    if (_finished || _importing) return;
     _finished = YES;
     void (^report)(NSString *) = self.onAction;
     [self dismissViewControllerAnimated:YES completion:^{ if (report) report(action); }];

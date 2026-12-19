@@ -114,6 +114,14 @@ BOOL BO2GameEntryAllowed(NSString *name);
 // Builds the game folder `root` for `set`: a real players/ (never a link), links to the allowed entries of the set,
 // stale links removed (links only, found with lstat; real folders such as main/ and players/ stay).
 BOOL BO2BuildGameFolder(NSURL *root, NSURL *setFolder, NSError **error);
+
+typedef NS_ENUM(NSInteger, BO2AddOnKind) {
+    BO2AddOnMod,
+    BO2AddOnMap,
+};
+
+// Install one fastfile package into a writable game set. The loader decides whether it can use the files.
+BOOL BO2ImportAddOnFolder(NSURL *source, BO2GameSet *set, BO2AddOnKind kind, NSError **error);
 // Saves of the old Documents source (Application Support/BO2Imported/players) move to BO2/players only when that is
 // empty; otherwise both are kept and it is logged. Returns YES when moved.
 BOOL BO2MoveImportedPlayersIn(BO2GameSetPlaces *places);

@@ -98,7 +98,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                           "SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
                  dependencies=[{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"},
-                               {"sdk":"CoreMotion.framework"},{"sdk":"GameController.framework"}],settings={"base":settings})})
+                               {"sdk":"CoreMotion.framework"},{"sdk":"GameController.framework"},
+                               {"sdk":"UniformTypeIdentifiers.framework"}],settings={"base":settings})})
     if unc_assets:
         target = project["targets"]["BlackOpsII"]
         target["sources"].extend("unc/launcher/" + name for name in UNC_SOURCES)

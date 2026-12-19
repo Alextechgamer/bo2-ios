@@ -64,7 +64,8 @@ full list, with what is left out and why, is in [CHANGELOG.md](CHANGELOG.md). In
 - a GitHub build that checks your files first and a [one-page guide](docs/BUILD-ON-GITHUB.md).
 
 The unreleased source adds optional [UNC crossplay and live Steam switching](docs/INSTALL.md#unc-crossplay-and-steam-switching)
-for stock maps in Multiplayer and Zombies. Custom map and mod support remains outside this build kit.
+for stock maps in Multiplayer and Zombies. **Game Files** can import user-supplied mod and map fastfile folders.
+In-game loading depends on the stock loader's supported formats and verification. [Import instructions](docs/INSTALL.md#import-mod-or-map-fastfiles).
 Credit for four of the fixes goes to [adrbn and the bo2-mac contributors](CHANGELOG.md#credits).
 
 ## Results
