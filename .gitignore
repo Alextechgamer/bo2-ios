@@ -173,6 +173,7 @@
 !/ios/check_inputs.py
 !/ios/release-0.8.21.patch
 !/ios/release-0.8.23.patch
+!/ios/release-0.8.23-hotspot.patch
 !/ios/interp_lift.py
 !/ios/interp_vas_mps.txt
 !/ios/interp_vas_zms.txt

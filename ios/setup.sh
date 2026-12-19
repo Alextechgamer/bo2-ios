@@ -125,6 +125,11 @@ stage_source() {
     git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.23.patch"
     touch "$ROOT/conversion/.ios-release-0.8.23"
   fi
+  # 0.8.23: fewer lookups per draw, a cheaper device lock and recycled texture upload buffers. BO2_HS_OFF switches them off at run time.
+  if [ ! -f "$ROOT/conversion/.ios-release-0.8.23-hotspot" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.23-hotspot.patch"
+    touch "$ROOT/conversion/.ios-release-0.8.23-hotspot"
+  fi
   cp "$HERE/LocalZombiesScript.h" "$HERE/LocalZombiesRuntime.inc" "$ROOT/conversion/runtime/win32/"
   if [ ! -f "$ROOT/conversion/.ios-local-zombies" ]; then
     git -C "$ROOT/conversion" apply -p1 "$HERE/local-zombies.patch"
