@@ -7,6 +7,7 @@
 @property(nonatomic,copy) void (^findMatch)(NSDictionary *mode, NSArray<NSDictionary *> *rows, NSString *playerName);
 // When the game is already running its player name cannot change (it is read once at launch): the name is shown, not editable.
 @property(nonatomic,copy) NSString *lockedName;
+@property(nonatomic,copy) NSString *runningMode;
 // Why the player is back at the list (a failed or cancelled join); shown above the list.
 @property(nonatomic,copy) NSString *message;
 @end

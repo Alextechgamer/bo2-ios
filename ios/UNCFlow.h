@@ -117,20 +117,22 @@ inline DropReason classifyReasonText(std::string text) {
     for(char &c:text)if(c>='A' && c<='Z')c=char(c-'A'+'a');
     for(const char *kick:{"kick","banned","playerkicked"})if(text.find(kick)!=std::string::npos)return DropReason::Kicked;
     const std::string diagnosticPrefix="[outputdebugstring] com_error: ";
-    const std::string timeout=diagnosticPrefix+"exe_err_server_timeout";
     const size_t diagnostic=text.rfind(diagnosticPrefix);
-    if(diagnostic!=std::string::npos && (diagnostic==0 || text[diagnostic-1]=='\n') &&
-       text.compare(diagnostic,timeout.size(),timeout)==0) {
-        const size_t end=diagnostic+timeout.size();
-        if(end==text.size() || text[end]=='\n' || text[end]=='\r')return DropReason::ServerTimeout;
-    }
     const std::string frame="[longjmp-pile] tid=0 [esp+0xc]=";
     const size_t at=text.rfind(frame);
-    if(at!=std::string::npos && (at==0 || text[at-1]=='\n')) {
+    const bool hasDiagnostic=diagnostic!=std::string::npos && (diagnostic==0 || text[diagnostic-1]=='\n');
+    if(at!=std::string::npos && (!hasDiagnostic || at>diagnostic) && (at==0 || text[at-1]=='\n')) {
         const size_t address=at+frame.size();
         if(text.find_first_not_of("0123456789abcdef",address)==address+8) {
             if(text.compare(address+8,17," \"exe_matchended\"")==0)return DropReason::MatchEnded;
         }
+    }
+    if(hasDiagnostic) {
+        const size_t start=diagnostic+diagnosticPrefix.size();
+        const size_t end=text.find_first_of("\r\n",start);
+        const std::string reason=text.substr(start,end==std::string::npos?end:end-start);
+        if(reason=="exe_err_server_timeout")return DropReason::ServerTimeout;
+        if(reason=="exe_matchended")return DropReason::MatchEnded;
     }
     if(text.find("timeout")!=std::string::npos || text.find("timed out")!=std::string::npos)return DropReason::TimedOut;
     return DropReason::None;
@@ -139,6 +141,7 @@ inline DropReason classifyReasonText(std::string text) {
 struct DropFacts {
     bool deliberate=false;         // the launcher issued the leave, or the player chose Servers, Cancel or another server
     bool reachedActive=false;      // the client was really in the match
+    bool returnToLobby=false;      // MP host supports rejoining its waiting room
     int64_t activeMs=0;            // how long it was
     DropReason reason=DropReason::None;
     DropOrigin origin=DropOrigin::Unknown;
@@ -155,6 +158,9 @@ inline Verdict rejoinVerdict(const DropFacts &f) {
     if(f.reason==DropReason::Kicked)return Verdict::Kicked;
     if(f.origin==DropOrigin::ConsoleLeave)return Verdict::UserLeave;
     if(f.reason==DropReason::TimedOut)return Verdict::HostLost;
+    // The host can stop its game socket before its waiting room appears in the directory.
+    if(f.returnToLobby && f.reason==DropReason::MatchEnded)
+        return f.hostHeard && f.hostQuietMs>=0 ? Verdict::WaitForLobby : Verdict::Unsure;
     if(f.reason==DropReason::ServerTimeout) {
         if(f.activeMs<kMinMatchMs)return Verdict::TooShort;
         return f.hostHeard && f.hostQuietMs>kHostLiveMs ? Verdict::WaitForLobby : Verdict::HostLost;
@@ -163,7 +169,7 @@ inline Verdict rejoinVerdict(const DropFacts &f) {
     if(f.origin!=DropOrigin::Other && f.reason!=DropReason::MatchEnded)return Verdict::Unsure;
     if(!f.hostHeard || f.hostQuietMs<0)return Verdict::Unsure;
     if(f.hostQuietMs>kHostLiveMs)return Verdict::HostLost;
-    return Verdict::Rejoin;
+    return f.returnToLobby ? Verdict::WaitForLobby : Verdict::Rejoin;
 }
 inline bool mayRejoin(Verdict v){return v==Verdict::Rejoin || v==Verdict::WaitForLobby;}
 

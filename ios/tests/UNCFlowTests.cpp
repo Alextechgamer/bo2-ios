@@ -90,6 +90,11 @@ int main(){
     assert(classifyReasonText("EXE_DISCONNECTED")==DropReason::None && classifyReasonText("")==DropReason::None);
     assert(classifyReasonText("[LONGJMP-PILE] tid=0 [esp+0xc]=0245aa1e \"EXE_MATCHENDED\"\n")==DropReason::MatchEnded);
     assert(classifyReasonText("chat: EXE_MATCHENDED")==DropReason::None);
+    const std::string ended="[OutputDebugString] Com_ERROR: EXE_MATCHENDED";
+    assert(classifyReasonText(ended+"\r\n")==DropReason::MatchEnded);
+    assert(classifyReasonText("chat: "+ended)!=DropReason::MatchEnded);
+    assert(classifyReasonText(ended+"_OTHER")!=DropReason::MatchEnded);
+    assert(classifyReasonText("[LONGJMP-PILE] tid=0 [esp+0xc]=0245aa1e \"EXE_MATCHENDED\"\n[OutputDebugString] Com_ERROR: EXE_DISCONNECTED")!=DropReason::MatchEnded);
     const std::string timeout="[OutputDebugString] Com_ERROR: EXE_ERR_SERVER_TIMEOUT";
     assert(classifyReasonText(timeout+"\r\n")==DropReason::ServerTimeout);
     assert(classifyReasonText("chat: "+timeout)!=DropReason::ServerTimeout);
@@ -110,6 +115,10 @@ int main(){
         assert(with([](DropFacts &f){f.origin=DropOrigin::ConsoleLeave;})==Verdict::UserLeave);
         assert(with([](DropFacts &f){f.origin=DropOrigin::Unknown;})==Verdict::Unsure);
         assert(with([](DropFacts &f){f.origin=DropOrigin::Unknown;f.reason=DropReason::MatchEnded;})==Verdict::Rejoin);
+        assert(with([](DropFacts &f){f.returnToLobby=true;})==Verdict::WaitForLobby);
+        assert(with([](DropFacts &f){f.returnToLobby=true;f.reason=DropReason::MatchEnded;f.hostQuietMs=7500;})==Verdict::WaitForLobby);
+        assert(with([](DropFacts &f){f.returnToLobby=true;f.reason=DropReason::MatchEnded;f.hostHeard=false;})==Verdict::Unsure);
+        assert(with([](DropFacts &f){f.returnToLobby=true;f.reason=DropReason::MatchEnded;f.origin=DropOrigin::ConsoleLeave;})==Verdict::UserLeave);
         assert(with([](DropFacts &f){f.hostHeard=false;})==Verdict::Unsure);
         assert(with([](DropFacts &f){f.hostQuietMs=-1;})==Verdict::Unsure);
         assert(with([](DropFacts &f){f.hostQuietMs=4001;})==Verdict::HostLost);

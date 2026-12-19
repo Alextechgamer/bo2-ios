@@ -29,6 +29,7 @@ def prepare(kit, stock, compiler, output, frontend=None):
             compile_lua(compiler, browser / (name + ".lua"), ui / (name + ".luac"))
         compile_lua(compiler, kit / "reference/pc/ui/t6/kennel.lua", ui / "kennel.luac")
         compile_lua(compiler, Path(__file__).with_name("unc_mainmenu.lua"), ui / "mainmenu.luac")
+        compile_lua(compiler, Path(__file__).with_name("zombie_ready.lua"), ui / "zombie_ready.luac")
         data_module = work / "directory.lua"
         data_module.write_text('return "' + 'Q' * 65536 + '"\n')
         compile_lua(compiler, data_module, ui / "directory.luac")

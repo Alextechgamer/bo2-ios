@@ -71,18 +71,22 @@ inline std::vector<FindMode> findModes(const std::vector<QuickRow> &rows) {
         if(!known)for(char &c:name)c=char(std::toupper((unsigned char)c));
         modes.push_back({"gt:"+g,name,{g}});
     }
+    modes.push_back({"zombies","Zombies",{}});
     return modes;
 }
 
 inline bool gametypeInMode(const std::string &gametype,const FindMode &mode) {
     const std::string g=detail::lower(gametype);
+    if(mode.key=="zombies")return !g.empty() && !detail::partyGametype(g);
     if(mode.key=="popular")return !g.empty() && !detail::partyGametype(g) && !detail::zombiesGametype(g);
     return !detail::partyGametype(g) && std::find(mode.gametypes.begin(),mode.gametypes.end(),g)!=mode.gametypes.end();
 }
 
 // Why a row is out, or empty when it may be tried. Order of the checks does not matter for the result, only for the text.
 inline std::string quickExclusion(const QuickRow &row,const FindMode &mode,bool allowLobbies) {
-    if(row.mode!="mp")return "not Multiplayer";
+    const bool zombies=mode.key=="zombies";
+    if(row.mode!=(zombies?"zm":"mp"))return "other game";
+    if(zombies && row.state=="lobby")return "Zombies lobby";
     if(row.state!="match" && !(row.state=="lobby" && allowLobbies))return row.state=="lobby"?"lobby joining is off":"not joinable";
     if(!gametypeInMode(row.gametype,mode))return "other mode";
     // The party playlist is never offered, whatever game type a lobby last showed.

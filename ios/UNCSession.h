@@ -6,9 +6,22 @@
 extern "C" {
 #endif
 NSString *BO2UNCInstallID(void);
+// Trim outer spaces and check the UNC hostname grammar. A nil result means the name is invalid.
+NSString *BO2UNCValidatedHostName(NSString *name);
+// nil when both fields can be published. An empty or nil PIN selects a public lobby.
+NSString *BO2UNCHostValidationError(NSString *name,NSString *pin);
 #ifdef __cplusplus
 }
 #endif
+
+// One foreground, stock Multiplayer match. Main thread owns start and stop.
+@interface BO2UNCMatchPublisher : NSObject
+- (NSString *)takeJoinNotice;
+@property(atomic,copy,readonly) NSString *status;
+- (void)startWithHandle:(void *)handle map:(NSString *)map mode:(NSString *)mode name:(NSString *)name pin:(NSString *)pin;
+- (void)updateMap:(NSString *)map mode:(NSString *)mode players:(NSUInteger)players starting:(BOOL)starting active:(BOOL)active;
+- (void)stop;
+@end
 
 @interface BO2UNCRoute : NSObject
 @property(nonatomic,readonly) int socketFD;
@@ -74,7 +87,7 @@ BO2UNCPhase BO2UNCClientPhase(uint32_t state);
 // unknown facts make the answer NO. why names the deciding fact (no PIN or address in it) for the run log.
 BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSString *reasonText,uint32_t caller,
                         NSSet<NSNumber *> *consoleLeaveCallers,NSSet<NSNumber *> *serverDrivenCallers,
-                        BOOL hostHeard,int32_t hostQuietMs,NSString **why);
+                        BOOL hostHeard,int32_t hostQuietMs,BOOL returnToLobby,BOOL *lobbyOnly,NSString **why);
 #ifdef __cplusplus
 }
 #endif
@@ -107,7 +120,7 @@ BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSSt
 @interface BO2UNCRejoinPlan : NSObject
 @property(nonatomic,readonly) BOOL over;
 @property(nonatomic,readonly,copy) NSString *reason;
-- (instancetype)initAt:(int64_t)milliseconds;
+- (instancetype)initAt:(int64_t)milliseconds lobbyOnly:(BOOL)lobbyOnly;
 - (void)cancel;
 - (BOOL)dueAt:(int64_t)milliseconds;
 - (NSInteger)stepForRow:(NSDictionary *)rowOrNil lobbiesAllowed:(BOOL)lobbies hardRefusal:(NSString *)refusal at:(int64_t)milliseconds;

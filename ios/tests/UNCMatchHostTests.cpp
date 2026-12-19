@@ -1,4 +1,5 @@
 #include "../UNCMatchHost.h"
+#include "../UNCJoin.h"
 #include <cassert>
 #include <poll.h>
 using namespace bo2unc;
@@ -33,8 +34,16 @@ struct TestSocket {
 };
 int main(){
     TestSocket directory,peer,stranger;
-    HostLobby lobby{"Test","mp_raid","tdm","mp","","0123456789abcdef",""};
-    lobby.players=1;lobby.capacity=18;lobby.protocol=2091;lobby.checksum=1437611153;
+    HostLobby lobby{"Alex's Lobby","mp_raid","tdm","mp","","0123456789abcdef",""};
+    lobby.players=1;lobby.capacity=18;lobby.protocol=kPartyNetcode;lobby.checksum=kHostNetFields;
+    assert(hostNameValid(std::string(31,'A')) && !hostNameValid(std::string(32,'A')));
+    for(auto bad:{"", "line\nbreak", "delim\\map", "quoted\"", "end;", "\xc3\xa9"})
+        assert(!hostNameValid(bad));
+    assert(!hostNameValid(std::string("name\0rest",9)));
+    assert(hostInfo(lobby)->find("\\pin\\")==std::string::npos);
+    lobby.pin="01x3";
+    assert(!hostInfo(lobby));
+    lobby.pin="0123";
     MatchHost host;
     // A loopback send can complete before the receiver's queue is readable.
     auto pump=[&](int64_t now){
@@ -47,6 +56,8 @@ int main(){
     host.step(0);
     auto hb=directory.read();
     assert(hb.find("T6IX1 hb - 1\n")==0 && hb.find("\\state\\lobby\\phase\\wait")!=hb.npos);
+    assert(hb.find("\\hostname\\Alex's Lobby\\")!=hb.npos && hb.find("\\pin\\0123")!=hb.npos);
+    assert(hb.find("\\protocol\\2091\\netfieldchk\\71093125\\")!=hb.npos);
     peer.host=stranger.host=directory.host;
     directory.write("T6IX1 cookie cookie01");
     pump(50);
@@ -87,6 +98,95 @@ int main(){
     host.roster("mp_raid","tdm",2,HostPhase::Playing);
     pump(3500);
     assert(directory.read().find("\\players\\2\\max\\18")!=std::string::npos);
+    // A second guest gets an independent route. Neither guest can receive the other's reply.
+    TestSocket second;
+    second.host=directory.host;
+    directory.write("T6IX1 punch 0 "+std::to_string(ntohs(second.addr.sin_port))+" cookie01");
+    pump(3600);
+    assert(std::string(host.takeNotice())=="Guest connecting via relay");
+    assert(second.read().substr(0,8)=="T6PUNCH\2");
+    second.write(frame);
+    pump(3610);
+    sockaddr_in secondClient{};
+    socklen_t addressSize=sizeof(secondClient);
+    assert(recvfrom(guest,b,sizeof(b),MSG_DONTWAIT,(sockaddr*)&secondClient,&addressSize)==6);
+    assert(secondClient.sin_port!=client.sin_port);
+    auto replyTo=[&](const sockaddr_in &target,const std::string &message){
+        assert(sendto(guest,message.data(),message.size(),0,(const sockaddr*)&target,sizeof(target))==ssize_t(message.size()));
+    };
+    replyTo(secondClient,answer);
+    pump(3620);
+    assert(std::string(host.takeNotice())=="Guest connection accepted" && !host.takeNotice());
+    assert(second.read()==answer && poll(&pending,1,10)==0);
+    pump(4700);
+    assert(directory.read().find("\\players\\3\\max\\18\\state\\match")!=std::string::npos);
+    // The host retries to the first guest while only the second guest is still sending.
+    directory.write("T6IX1 ok ABC123 10");
+    second.write(frame);
+    replyTo(client,frame);
+    pump(24000);
+    assert(peer.read()==frame);
+    assert(recv(guest,b,sizeof(b),MSG_DONTWAIT)==6);
+    assert(directory.read().find("\\players\\3\\max\\18")!=std::string::npos);
+    pump(30500);
+    assert(directory.read().find("\\players\\2\\max\\18")!=std::string::npos);
+    peer.write(frame);
+    pump(30600);
+    assert(recv(guest,b,sizeof(b),MSG_DONTWAIT)<0);
+    directory.write(punch+" cookie01");
+    pump(30700);
+    assert(peer.read().substr(0,8)=="T6PUNCH\2");
+    peer.write(frame);
+    pump(30710);
+    assert(recv(guest,b,sizeof(b),MSG_DONTWAIT)==6);
+    replyTo(client,answer);
+    pump(30720);
+    assert(peer.read()==answer);
+    pump(31800);
+    assert(directory.read().find("\\players\\3\\max\\18")!=std::string::npos);
+    host.roster("mp_raid","tdm",1,HostPhase::Waiting);
+    pump(33000);
+    assert(directory.read().find("\\players\\1\\max\\18\\state\\lobby")!=std::string::npos);
+    directory.write("T6IX1 ok ABC123 60");
+    pump(34000);
+    host.roster("mp_raid","tdm",1,HostPhase::Playing);
+    pump(64000);
+    assert(!host.hasRoutes());
+    directory.write(punch+" cookie01");
+    pump(65000);
+    assert(!host.hasRoutes() && host.takeNotice());
+    directory.write(punch+" cookie01");
+    pump(84000);
+    assert(std::string(host.takeNotice())=="Guest retrying connection");
+    pump(86000);
+    assert(!host.hasRoutes() && !host.takeNotice());
+    pump(105000);
+    assert(!host.hasRoutes() && std::string(host.takeNotice()).find("No guest traffic")==0);
+    pollfd heartbeats{directory.fd,POLLIN,0};
+    while(poll(&heartbeats,1,5)>0)directory.read();
+    // A party member makes a round trip, then goes quiet for a 55 s map load.
+    directory.write("T6IX1 ok ABC123 10");
+    host.roster("mp_raid","tdm",2,HostPhase::Waiting);
+    directory.write(punch+" cookie01");
+    pump(106000);
+    assert(directory.read().find("\\phase\\wait")!=std::string::npos);
+    peer.write(frame);pump(106100);
+    assert(recv(guest,b,sizeof b,MSG_DONTWAIT)==6);
+    replyTo(client,frame);pump(106200);
+    host.roster("mp_raid","tdm",2,HostPhase::Starting);
+    pump(107200);
+    assert(directory.read().find("\\phase\\start")!=std::string::npos);
+    for(int t=117200;t<=157200;t+=10000){
+        directory.write("T6IX1 ok ABC123 10");
+        pump(t);
+        assert(host.hasRoutes() && directory.read().find("\\phase\\start")!=std::string::npos);
+    }
+    host.roster("mp_raid","tdm",2,HostPhase::Playing);pump(162200);
+    assert(directory.read().find("\\state\\match")!=std::string::npos);
+    peer.write(frame);pump(162300);
+    assert(recv(guest,b,sizeof b,MSG_DONTWAIT)==6);
+    replyTo(client,answer);pump(163400);
+    assert(directory.read().find("\\players\\2\\max\\18\\state\\match")!=std::string::npos);
     host.stop();
     assert(directory.read()=="T6IX1 bye cookie01" && directory.read()=="T6IX1 bye cookie01");
     close(guest);

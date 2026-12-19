@@ -13,9 +13,9 @@
 #include <cstring>
 #include <string>
 namespace bo2unc {
-enum class LobbyPhase {Off,Pending,Starting,Joining,Established};
+enum class LobbyPhase {Off,Pending,Starting,Joining,Established,Playing};
 enum class LobbyOutcome {None,Failed,Left,Cancelled};
-enum class HostMessage {Other,Accept,Refuse};
+enum class HostMessage {Other,Accept,Refuse,StartMatch};
 // Untested guesses: the retail party code retries a join for roughly ten seconds, and a lobby host talks to its
 // members (heartbeats) far more often than every thirty seconds.
 constexpr int64_t kLobbyPendingMs=30000;   // the guest never started the join
@@ -31,6 +31,7 @@ inline HostMessage classifyHostMessage(const uint8_t *payload,size_t size) {
     while(end<size && payload[end]>32 && payload[end]<127)++end;
     const std::string command(reinterpret_cast<const char*>(payload)+begin,end-begin);
     if(command=="partyaccept")return HostMessage::Accept;
+    if(command=="go" && end<size)return HostMessage::StartMatch;
     if(command=="partyJoinFailed")return HostMessage::Refuse;
     return HostMessage::Other;
 }
@@ -82,7 +83,7 @@ public:
     // A join was requested and has not ended.
     bool active() const {return phase_!=LobbyPhase::Off;}
     // The party hooks apply: the guest is starting the join, joining, or in the party.
-    bool joining() const {return phase_==LobbyPhase::Starting || phase_==LobbyPhase::Joining || phase_==LobbyPhase::Established;}
+    bool joining() const {return phase_==LobbyPhase::Starting || phase_==LobbyPhase::Joining || phase_==LobbyPhase::Established || phase_==LobbyPhase::Playing;}
     LobbyOutcome outcome() const {return outcome_;}
     const std::string &reason() const {return reason_;}
     // Consumes the end of a finished join.
@@ -90,7 +91,7 @@ public:
         LobbyOutcome result=outcome_;reasonOut=reason_;outcome_=LobbyOutcome::None;reason_.clear();return result;
     }
 
-    void request(int64_t now) {phase_=LobbyPhase::Pending;since_=now;outcome_=LobbyOutcome::None;reason_.clear();}
+    void request(int64_t now) {phase_=LobbyPhase::Pending;since_=now;goAt_=-1;outcome_=LobbyOutcome::None;reason_.clear();}
     // Claims the start for the guest: true exactly once per request, before its calls begin, so a nested
     // dispatch during them cannot start the join again.
     bool begin() {
@@ -107,8 +108,16 @@ public:
             if(message==HostMessage::Refuse)
                 return finish(LobbyOutcome::Failed,"The lobby host refused the join (full, locked or incompatible).");
             if(message==HostMessage::Accept){phase_=LobbyPhase::Established;since_=now;}
-        } else if(phase_==LobbyPhase::Established)since_=now;
+        } else if(phase_==LobbyPhase::Established){
+            since_=now;
+            if(message==HostMessage::StartMatch)goAt_=now;
+        }
         return false;
+    }
+    // The retail party-to-game connection resets local client zero after the host sends "go".
+    bool enterMatch(uint32_t caller,int64_t now) {
+        if(phase_!=LobbyPhase::Established || caller!=0x5526a5 || goAt_<0 || now-goAt_>5000)return false;
+        phase_=LobbyPhase::Playing;return true;
     }
     // The guest's CL_Disconnect for local client zero. Before the join request is out (Pending, and the
     // guest's own start calls in Starting) the frontend tears down whatever it had and the route is kept;
@@ -146,5 +155,6 @@ private:
     LobbyOutcome outcome_=LobbyOutcome::None;
     std::string reason_;
     int64_t since_=0;
+    int64_t goAt_=-1;
 };
 }

@@ -16,6 +16,7 @@ extern "C" bool bo2_unc_active();
 extern "C" void bo2_unc_stop();
 extern "C" void bo2_unc_disconnected(uint32_t,bool,uint32_t);
 extern "C" bool bo2_unc_set_netfield_checksum(uint32_t);
+extern "C" bool bo2_unc_set_zombies_map(const char*,const char*);
 extern "C" bool bo2_unc_set_map(const char*,const char*);
 extern "C" bool bo2_unc_is_peer_text(const char*);
 extern "C" bool bo2_unc_is_peer_address(uint32_t,uint16_t);
@@ -37,6 +38,10 @@ int main(){
     assert(!bo2_unc_set_map("../mp_hijacked","tdm"));
     assert(!bo2_unc_set_map("mp_hijacked","tdm\nquit"));
     assert(!bo2_unc_set_map(nullptr,"tdm"));
+    assert(bo2_unc_set_zombies_map("zm_transit","zstandard"));
+    assert(!bo2_unc_set_zombies_map("mp_hijacked","tdm"));
+    assert(!bo2_unc_set_zombies_map("zm_","zstandard"));
+    assert(!bo2_unc_set_map("zm_transit","zstandard"));
     assert(bo2_unc_set_map("mp_hijacked","tdm"));
     assert(bo2_unc_set_netfield_checksum(71093125));
     assert(bo2_unc_start(client,"127.0.0.1",ntohs(address.sin_port)));
@@ -82,6 +87,9 @@ int main(){
     bo2_unc_send(&state,0,nullptr);assert(state.gpr.rax.dword==1);
     char joined[256]{};
     ssize_t joinedLength=recvfrom(server,joined,sizeof(joined)-1,0,(sockaddr*)&sender,&size);
+    // Receiving the first game reply may also have scheduled the transport's latency probe.
+    if(joinedLength==12 && !memcmp(joined,"T6PUNCH\2",8))
+        joinedLength=recvfrom(server,joined,sizeof(joined)-1,0,(sockaddr*)&sender,&size);
     assert(joinedLength==ssize_t(sizeof(connect)-1-2+5));
     assert(strstr(joined+7,"\\netfieldchk\\71093125\\name\\test"));
     auto sendConnect=[&](const char *info) {

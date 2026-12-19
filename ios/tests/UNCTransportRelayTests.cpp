@@ -1,5 +1,5 @@
 // The relay fallback in the UNC transport: the direct-failed detector (counts, time bound, reset by any datagram, match
-// joins only), the single claim, the held socket, and the redirect to the relay endpoint with the game none the wiser.
+// or lobby joins), the single claim, the held socket, and the redirect to the relay endpoint with the game none the wiser.
 // Build as the transport test in docs/UNC.md, with this file in its place.
 #include "win32_shim.h"
 #include "UNCJoin.h"
@@ -87,9 +87,9 @@ int main() {
     // Quick bounds so the test need not wait seconds: 300 ms and 3 probes.
     bo2_unc_relay_set_timing(300,3,400);
 
-    // ---- Not UNC play, a lobby join and an acknowledged punch are not watched ----
+    // A silent lobby route can be watched. An absent route or an acknowledged punch cannot.
     assert(!bo2_unc_watch_direct(false) && bo2_unc_relay_begin()==-2 && !bo2_unc_relay_ready(loopback,relayPort));
-    assert(bo2_unc_join_lobby(client,loopback,hostPort) && !bo2_unc_watch_direct(false) && bo2_unc_relay_begin()==-2);
+    assert(bo2_unc_join_lobby(client,loopback,hostPort) && bo2_unc_watch_direct(false) && bo2_unc_relay_begin()==-1);
     bo2_unc_stop();
     start();assert(!bo2_unc_watch_direct(true) && bo2_unc_relay_begin()==-2);
     for(int i=0;i<4;++i)challenge();

@@ -1,4 +1,8 @@
 #import "UNCSession.h"
+#import <TargetConditionals.h>
+#if !TARGET_OS_OSX
+#import "RunMemory.h"
+#endif
 #import <Security/Security.h>
 // NSLog does not reach the saved run log on a phone, so these milestones are written to it as well.
 #define UNCLog(...) do{NSLog(__VA_ARGS__);fprintf(stderr,"%s\n",[NSString stringWithFormat:__VA_ARGS__].UTF8String);}while(0)
@@ -13,6 +17,159 @@
 #include <chrono>
 #include <set>
 #include <algorithm>
+#include <dlfcn.h>
+#include "UNCJoin.h"
+#include "UNCMatchHost.h"
+
+NSString *BO2UNCValidatedHostName(NSString *name) {
+    NSString *trimmed=[name stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" "]];
+    if(!trimmed.length || trimmed.length>31)return nil;
+    const char *bytes=trimmed.UTF8String;
+    if(!bytes || !bo2unc::hostNameValid(std::string(bytes,[trimmed lengthOfBytesUsingEncoding:NSUTF8StringEncoding])))return nil;
+    return trimmed;
+}
+
+NSString *BO2UNCHostValidationError(NSString *name,NSString *pin) {
+    if(!BO2UNCValidatedHostName(name))
+        return @"Use 1–31 printable ASCII characters. Leave out backslashes, double quotes and semicolons.";
+    if(pin.length && (pin.length!=4 || !bo2unc::pinValid(pin.UTF8String?:"")))
+        return @"Enter four digits from 0 to 9, or leave the PIN empty.";
+    return nil;
+}
+
+@interface BO2UNCMatchPublisher ()
+@property(atomic,copy,readwrite) NSString *status;
+@end
+
+@implementation BO2UNCMatchPublisher {
+    bo2unc::MatchHost _host;
+    NSString *_joinNotice;
+    dispatch_queue_t _worker;
+    dispatch_source_t _timer;
+    dispatch_source_t _readers[18];
+    BOOL _workerClosed;
+    void (*_detach)(void);
+    BOOL _stopped;
+}
+- (void)startWithHandle:(void *)handle map:(NSString *)map mode:(NSString *)mode name:(NSString *)name pin:(NSString *)pin {
+    if(_stopped || _worker)return;
+    NSString *validation=BO2UNCHostValidationError(name,pin);
+    if(validation){self.status=validation;return;}
+    NSString *displayName=[BO2UNCValidatedHostName(name) copy], *lobbyPIN=[pin copy];
+    NSString *identity=BO2UNCInstallID();
+    auto attach=(bool(*)(int,const BO2UNCHostPeer *,size_t))dlsym(handle,"bo2_unc_host_crossplay_start");
+    auto detach=(void(*)(void))dlsym(handle,"bo2_unc_host_lan_stop");
+    if(!identity){self.status=@"UNC player ID unavailable. Reopen the game.";fprintf(stderr,"[unc-host] identity unavailable\n");return;}
+    if(!attach || !detach){self.status=@"Update the app to host crossplay.";fprintf(stderr,"[unc-host] crossplay transport unavailable\n");return;}
+    self.status=@"Finding UNC directory…";
+    _worker=dispatch_queue_create("org.bo2.unc.publish",DISPATCH_QUEUE_SERIAL);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        addrinfo hints{},*resolved=nullptr;
+        hints.ai_family=AF_INET;hints.ai_socktype=SOCK_DGRAM;
+        sockaddr_in index{};
+        const char *host="connect.unc-bo2.fun", *port="20800";
+#if TARGET_OS_SIMULATOR
+        const char *live=getenv("BO2_UNC_LIVE_DIRECTORY");
+        if(!live || strcmp(live,"1")){host="127.0.0.1";port="36291";}
+#endif
+        if(!getaddrinfo(host,port,&hints,&resolved) && resolved){
+            index=*(sockaddr_in *)resolved->ai_addr;
+            freeaddrinfo(resolved);
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(self->_stopped)return;
+            if(!index.sin_port){self.status=@"Directory offline. Check your connection and recreate the lobby.";fprintf(stderr,"[unc-host] directory lookup failed\n");return;}
+            bo2unc::HostLobby lobby{displayName.UTF8String,map.UTF8String?:"",mode.UTF8String?:"","mp","",identity.UTF8String,lobbyPIN.UTF8String?:""};
+            lobby.players=1;lobby.capacity=18;lobby.protocol=bo2unc::kPartyNetcode;lobby.checksum=bo2unc::kHostNetFields;
+            lobby.phase=bo2unc::HostPhase::Waiting;
+            if(!self->_host.open(index,lobby,attach)){
+                self.status=@"Could not open host. Leave and create the lobby again.";
+                fprintf(stderr,"[unc-host] transport setup failed\n");return;
+            }
+            self->_detach=detach;
+            self.status=@"Registering match…";
+            fprintf(stderr,"[unc-host] registering protocol=%u netfields=%u\n",lobby.protocol,lobby.checksum);
+            self->_timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self->_worker);
+            __weak BO2UNCMatchPublisher *weak=self;
+            const auto firstReplyDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
+            __block bool awaitingFirstReply=true;
+            void (^pump)(int)=^(int ready){
+                BO2UNCMatchPublisher *owner=weak;
+                if(!owner || owner->_workerClosed)return;
+                using namespace std::chrono;
+                auto now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+                auto &host=owner->_host;
+                auto before=host.id();
+                bool rejected=host.rejected();
+                host.step(now,ready);
+                if(const char *event=host.takeNotice()){
+                    @synchronized(owner){owner->_joinNotice=[NSString stringWithUTF8String:event];}
+                }
+                if(before!=host.id() || rejected!=host.rejected()){
+                    awaitingFirstReply=false;
+                    owner.status=host.rejected()?@"UNC declined the listing. Try creating it again.":host.id().empty()?@"Reconnecting…":
+                        [NSString stringWithFormat:@"Live · %s",host.id().c_str()];
+                    fprintf(stderr,"[unc-host] %s\n",host.rejected()?"listing declined":host.id().empty()?"reconnecting":"listing confirmed");
+                }else if(awaitingFirstReply && steady_clock::now()>=firstReplyDeadline){
+                    awaitingFirstReply=false;
+                    owner.status=@"No directory reply. Check your connection. Retrying…";
+                    fprintf(stderr,"[unc-host] registration pending after 10 seconds\n");
+                }
+                if(host.closed()){
+                    owner->_workerClosed=YES;
+                    for(dispatch_source_t reader:owner->_readers)if(reader)dispatch_source_cancel(reader);
+                    dispatch_source_cancel(owner->_timer);
+                }
+            };
+            // Readiness wakes the serial worker immediately, including for the
+            // first packet after an idle period. Keep a bounded timer fallback.
+            BOOL complete=YES;
+            for(int i=0;i<18;++i){
+                int fd=self->_host.copySocket(i);
+                if(fd<0){complete=NO;break;}
+                dispatch_source_t reader=dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,fd,0,self->_worker);
+                if(!reader){close(fd);complete=NO;break;}
+                self->_readers[i]=reader;
+                dispatch_source_set_event_handler(reader,^{pump(i);});
+                dispatch_source_set_cancel_handler(reader,^{close(fd);});
+            }
+            for(dispatch_source_t reader:self->_readers)if(reader){
+                if(!complete)dispatch_source_cancel(reader);
+                dispatch_resume(reader);
+            }
+            dispatch_source_set_event_handler(self->_timer,^{pump(complete?-2:-1);});
+            dispatch_source_set_timer(self->_timer,DISPATCH_TIME_NOW,(complete?100:5)*NSEC_PER_MSEC,NSEC_PER_MSEC);
+            fprintf(stderr,"[unc-host] socket events=%d\n",complete);
+            dispatch_resume(self->_timer);
+        });
+    });
+}
+- (void)updateMap:(NSString *)map mode:(NSString *)mode players:(NSUInteger)players starting:(BOOL)starting active:(BOOL)active {
+    if(!_timer || _stopped)return;
+    dispatch_async(_worker,^{
+        self->_host.roster(map.UTF8String,mode.UTF8String,(unsigned)players,
+            active?bo2unc::HostPhase::Playing:starting?bo2unc::HostPhase::Starting:bo2unc::HostPhase::Waiting);
+    });
+}
+- (NSString *)takeJoinNotice {
+    @synchronized(self){NSString *event=_joinNotice;_joinNotice=nil;return event;}
+}
+- (void)stop {
+    if(_stopped)return;
+    _stopped=YES;
+    if(_timer){
+        dispatch_source_cancel(_timer);
+        dispatch_sync(_worker,^{
+            self->_workerClosed=YES;
+            for(dispatch_source_t reader:self->_readers)if(reader)dispatch_source_cancel(reader);
+            self->_host.stop();
+        });
+        _timer=nil;
+    }
+    if(_detach){_detach();_detach=nullptr;}
+    self.status=@"Offline";
+}
+@end
 
 // The player id of this install: 16 lowercase hex digits from the system's secure generator, kept in the app's own
 // defaults (its sandbox), not derived from any device or account identifier, and never logged. A stored value that is
@@ -194,12 +351,14 @@ NSString *BO2UNCInstallID(void) {
                     failure=[NSString stringWithUTF8String:kennel->c_str()];return;
                 }
                 // The indexer's own address (joinok address 0) or an explicit relay endpoint; never one a relay cannot be at.
-                if(relay && onRouteSocket && !bo2unc::relayAnswer(*route)){failure=@"The UNC relay answer was not usable. Try again later.";return;}
+                if(route->relay && !bo2unc::relayAnswer(*route)){failure=@"The UNC relay answer was not usable. Try again later.";return;}
                 if(!route->relay) {
                     sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(route->port);
                     if(inet_pton(AF_INET,route->ip.c_str(),&peer.sin_addr)!=1)return;
-                    acknowledged=bo2unc::punch(socket.fd,peer,deadline,[&]{return bool(self.cancelled);});
-                    UNCLog(@"[unc-session] NAT punch %@",acknowledged?@"acknowledged":@"sent without acknowledgement");
+                    std::optional<double> directRTT;
+                    acknowledged=bo2unc::punch(socket.fd,peer,deadline,[&]{return bool(self.cancelled);},directRTT);
+                    if(directRTT)UNCLog(@"[unc-session] NAT punch acknowledged, direct host RTT %.2f ms",*directRTT);
+                    else UNCLog(@"[unc-session] NAT punch %@",acknowledged?@"acknowledged after retry (RTT unavailable)":@"sent without acknowledgement");
                     if(self.cancelled || Clock::now()>=deadline)return;
                 }
                 NSMutableDictionary *metadata=[NSMutableDictionary new];
@@ -282,17 +441,18 @@ static bo2unc::ClientPhase CppPhase(BO2UNCPhase p) {
 }
 BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSString *reasonText,uint32_t caller,
                         NSSet<NSNumber *> *consoleLeaveCallers,NSSet<NSNumber *> *serverDrivenCallers,
-                        BOOL hostHeard,int32_t hostQuietMs,NSString **why) {
+                        BOOL hostHeard,int32_t hostQuietMs,BOOL returnToLobby,BOOL *lobbyOnly,NSString **why) {
     bo2unc::CallerTable table;
     for(NSNumber *n in consoleLeaveCallers)table.consoleLeave.insert(n.unsignedIntValue);
     for(NSNumber *n in serverDrivenCallers)table.serverDriven.insert(n.unsignedIntValue);
     bo2unc::DropFacts facts;
-    facts.deliberate=deliberate;facts.reachedActive=reachedActive;facts.activeMs=activeMs;
+    facts.deliberate=deliberate;facts.reachedActive=reachedActive;facts.activeMs=activeMs;facts.returnToLobby=returnToLobby;
     facts.reason=bo2unc::classifyReasonText(reasonText.UTF8String?:"");
     facts.origin=bo2unc::classifyCaller(table,caller);
     facts.hostHeard=hostHeard;facts.hostQuietMs=hostQuietMs;
     const bo2unc::Verdict verdict=bo2unc::rejoinVerdict(facts);
-    static const char *names[]={"match ended","deliberate leave","never joined","match too short","kicked","host lost","player left","unsure"};
+    static const char *names[]={"server ended session","deliberate leave","never joined","match too short","kicked","host lost","player left","unsure","waiting for same lobby"};
+    if(lobbyOnly)*lobbyOnly=verdict==bo2unc::Verdict::WaitForLobby;
     if(why)*why=[NSString stringWithUTF8String:names[int(verdict)]];
     return bo2unc::mayRejoin(verdict);
 }
@@ -315,7 +475,7 @@ BOOL BO2UNCShouldRejoin(BOOL deliberate,BOOL reachedActive,int64_t activeMs,NSSt
 - (int64_t)tickPhase:(BO2UNCPhase)phase at:(int64_t)ms routeOpen:(NSInteger)route{auto d=_watch.tick(CppPhase(phase),ms,CppRoute(route));return d?*d:-1;}
 @end
 @implementation BO2UNCRejoinPlan {bo2unc::RejoinPlan _plan;}
-- (instancetype)initAt:(int64_t)ms{if((self=[super init]))_plan=bo2unc::RejoinPlan(ms);return self;}
+- (instancetype)initAt:(int64_t)ms lobbyOnly:(BOOL)lobbyOnly{if((self=[super init]))_plan=bo2unc::RejoinPlan(ms,lobbyOnly);return self;}
 - (BOOL)over{return _plan.over();}
 - (NSString *)reason{return [NSString stringWithUTF8String:_plan.reason().c_str()];}
 - (void)cancel{_plan.cancel();}

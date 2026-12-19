@@ -38,7 +38,10 @@ NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
     NSCharacterSet *allowed=[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"];
     if(!Text(identifier,7) || [identifier rangeOfCharacterFromSet:allowed.invertedSet].location!=NSNotFound)
         return @"This server identifier is not supported.";
-    if(![server[@"mode"] isEqual:@"mp"])return @"Zombies joining is not supported yet.";
+    BOOL zombies = [server[@"mode"] isEqual:@"zm"];
+    if (!zombies && ![server[@"mode"] isEqual:@"mp"]) return @"Unknown game mode.";
+    if (zombies && [server[@"state"] isEqual:@"lobby"]) return @"Choose a Zombies match already in progress.";
+    if (zombies && ![server[@"mapname"] hasPrefix:@"zm_"]) return @"This server did not report a Zombies map.";
     if(![server[@"state"] isEqual:@"match"] && ![server[@"state"] isEqual:@"lobby"])return @"This server is in a state this app cannot join yet.";
     // Project Kennel (k9) needs content this app does not have. The session also checks the host's playlist.
     // A row carries no playlist id, so a missing game type cannot be vouched for by one: refuse it.
@@ -51,8 +54,8 @@ NSString *BO2UNCJoinUnavailableReason(NSDictionary *server) {
     if([server[@"players"] integerValue]>=[server[@"max"] integerValue])return @"This server is full. Refresh to check for a free slot.";
     return nil;
 }
-BOOL BO2UNCHasMapFiles(NSURL *gameDirectory, NSString *mapName) {
-    return gameDirectory.isFileURL && BO2MPMapFilePresent(gameDirectory.path,mapName);
+BOOL BO2UNCHasMapFiles(NSURL *gameDirectory, NSString *mapName, NSString *mode) {
+    return gameDirectory.isFileURL && BO2MapFilePresent(gameDirectory.path,mapName,mode);
 }
 NSArray<NSDictionary *> *BO2UNCDecodeDirectory(NSData *data, NSError **error) {
     if (error) *error=nil;

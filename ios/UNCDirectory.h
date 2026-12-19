@@ -7,7 +7,7 @@ BOOL BO2UNCPlayerNameValid(NSString *name);
 BOOL BO2UNCPinValid(NSString *pin);
 // YES for a row the directory marks as locked: joining it needs a PIN.
 BOOL BO2UNCServerNeedsPIN(NSDictionary *decodedServer);
-BOOL BO2UNCHasMapFiles(NSURL *gameDirectory, NSString *mapName);
+BOOL BO2UNCHasMapFiles(NSURL *gameDirectory, NSString *mapName, NSString *mode);
 
 // Main-thread API. Cancellation suppresses completion. No Steam/session dependency.
 @interface BO2UNCDirectoryRequest : NSObject

@@ -49,6 +49,10 @@ int main(void) { @autoreleasepool {
         NSMutableDictionary *candidate=[locked mutableCopy];[candidate addEntriesFromDictionary:change];
         assert(BO2UNCJoinUnavailableReason(candidate));
     }
+    NSMutableDictionary *transitMatch=[locked mutableCopy];
+    [transitMatch addEntriesFromDictionary:@{@"mode":@"zm",@"state":@"match",@"mapname":@"zm_transit",@"gametype":@"zstandard"}];
+    assert(!BO2UNCJoinUnavailableReason(transitMatch));
+    transitMatch[@"state"]=@"lobby"; assert(BO2UNCJoinUnavailableReason(transitMatch));
     NSMutableDictionary *wireLocked=[row mutableCopy];wireLocked[@"lock"]=@"1";
     NSArray *lockedRows=BO2UNCDecodeDirectory(JSON(@[wireLocked]),nil);
     assert(lockedRows.count==1 && BO2UNCServerNeedsPIN(lockedRows[0]) && !BO2UNCJoinUnavailableReason(lockedRows[0]));
@@ -60,13 +64,19 @@ int main(void) { @autoreleasepool {
     NSURL *assets=[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NSURL *zone=[assets URLByAppendingPathComponent:@"zone/all" isDirectory:YES];
     assert([NSFileManager.defaultManager createDirectoryAtURL:zone withIntermediateDirectories:YES attributes:nil error:nil]);
-    assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked"));
+    assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked",@"mp"));
     NSURL *map=[zone URLByAppendingPathComponent:@"mp_hijacked.ff"];
-    assert([[NSData data] writeToURL:map atomically:YES]);assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked"));
+    assert([[NSData data] writeToURL:map atomically:YES]);assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked",@"mp"));
     assert([[@"fixture" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:map atomically:YES]);
-    assert(BO2UNCHasMapFiles(assets,@"mp_hijacked"));
-    assert(!BO2UNCHasMapFiles(assets,@"../mp_hijacked"));assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked\nquit"));
-    assert(!BO2UNCHasMapFiles(assets,@"mp_skate"));
+    assert(BO2UNCHasMapFiles(assets,@"mp_hijacked",@"mp"));
+    assert(!BO2UNCHasMapFiles(assets,@"../mp_hijacked",@"mp"));assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked\nquit",@"mp"));
+    assert(!BO2UNCHasMapFiles(assets,@"mp_skate",@"mp"));
+    NSURL *transit=[zone URLByAppendingPathComponent:@"zm_transit.ff"];
+    assert([[@"fixture" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:transit atomically:YES]);
+    assert(BO2UNCHasMapFiles(assets,@"zm_transit",@"zm"));
+    assert(!BO2UNCHasMapFiles(assets,@"zm_transit",@"mp"));
+    assert(!BO2UNCHasMapFiles(assets,@"mp_hijacked",@"zm"));
+    assert(!BO2UNCHasMapFiles(assets,@"zm_transit",@"unknown"));
     assert(!BO2NuketownMPInstalled(assets.path,YES));
     NSURL *nuketown=[zone URLByAppendingPathComponent:@"mp_nuketown_2020.ff"];
     assert([[@"fixture" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:nuketown atomically:YES]);
@@ -75,7 +85,7 @@ int main(void) { @autoreleasepool {
     NSURL *localized=[assets URLByAppendingPathComponent:@"zone/french" isDirectory:YES];
     assert([NSFileManager.defaultManager createDirectoryAtURL:localized withIntermediateDirectories:YES attributes:nil error:nil]);
     assert([NSFileManager.defaultManager moveItemAtURL:nuketown toURL:[localized URLByAppendingPathComponent:nuketown.lastPathComponent] error:nil]);
-    assert(BO2UNCHasMapFiles(assets,@"mp_nuketown_2020") && BO2NuketownMPInstalled(assets.path,YES));
+    assert(BO2UNCHasMapFiles(assets,@"mp_nuketown_2020",@"mp") && BO2NuketownMPInstalled(assets.path,YES));
     assert(!BO2NuketownMPInstalled(assets.path,NO));
     // The app runs from a folder of links to the installed folders, and at launch from links to those links.
     NSURL *linked=[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -87,8 +97,8 @@ int main(void) { @autoreleasepool {
     assert([NSFileManager.defaultManager createSymbolicLinkAtURL:[relinked URLByAppendingPathComponent:@"zone"]
         withDestinationURL:[linked URLByAppendingPathComponent:@"zone"] error:nil]);
     for(NSURL *folder in @[linked,relinked]) {
-        assert(BO2UNCHasMapFiles(folder,@"mp_hijacked") && BO2NuketownMPInstalled(folder.path,YES));
-        assert(!BO2UNCHasMapFiles(folder,@"mp_skate"));
+        assert(BO2UNCHasMapFiles(folder,@"mp_hijacked",@"mp") && BO2NuketownMPInstalled(folder.path,YES));
+        assert(!BO2UNCHasMapFiles(folder,@"mp_skate",@"mp"));
     }
     for(NSURL *folder in @[relinked,linked])assert([NSFileManager.defaultManager removeItemAtURL:folder error:nil]);
     assert([NSFileManager.defaultManager removeItemAtURL:assets error:nil]);

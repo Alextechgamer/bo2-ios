@@ -40,7 +40,7 @@ What the app does with a PIN, following the reference client:
 - Cancelling the prompt that appears after a refusal ends the join and returns to the server list with
   that reason (see "Switching servers without restarting").
 - All the other refusals still apply to a private server first: Zombies, mods, protocol mismatch, Project
-  Kennel (k9), full servers, a row that no longer matches the server's state, and relay lobbies.
+  Kennel (k9), full servers, and a row that no longer matches the server's state.
 
 The wrong-PIN prompt appears after the game has loaded, because the route request runs once the game is
 up (nothing is sent to the game until a route is ready, so asking again is safe).
@@ -169,7 +169,9 @@ local map fastfile; local files alone never establish ownership.
 
 NAT punching has been exercised against an Android host. A Switch host reached an active
 world in an earlier build, but a playable Switch-hosted spawn has not been retested with
-the final setup fixes. Relay routes (including the match fallback above), Zombies, lobbies and round-to-lobby transitions still
+the final setup fixes. An iOS simulator joined an Android-hosted Multiplayer waiting room through
+the relay after the direct route timed out. The game showed the host, another player and the
+iOS client together before the match started. Zombies and round-to-lobby transitions still
 need implementation or live verification. The Multiplayer disconnect hook now closes the
 UNC socket and clears peer, pending-map and checksum state after retail disconnect cleanup.
 It preserves only the initial console-connect reset before the first packet; later connects

@@ -14,7 +14,7 @@ int main(){
     assert(joinRequest("cookie","ABC123",true,"own-id")=="T6IX1 join cookie ABC123 relay own-id");
     assert(!joinRequest("cookie","ABC123",true,"own-id","12a4") && !joinRequest("cookie","ABC123",true,"own-id","123"));
     // The relay fallback: joinok ... relay with address 0 is the indexer's address (and keeps its port), an explicit
-    // address is its own endpoint; a direct joinok, a lobby, or a special-purpose address is no answer to a relay request.
+    // address is its own endpoint; a direct joinok or a special-purpose address is no answer to a relay request.
     {
         auto zero=route(*decode("T6IX1 joinok ABC123 0 21500 match relay\n\\mm\\ffa\\mmrev\\f7ca7aef944f6a18"),"ABC123","192.0.2.1");
         assert(zero && zero->relay && !zero->lobby && zero->ip=="192.0.2.1" && zero->port==21500 && relayAnswer(*zero));
@@ -23,7 +23,7 @@ int main(){
         auto direct=route(*decode("T6IX1 joinok ABC123 0 28960 match direct"),"ABC123","192.0.2.1");
         assert(direct && !relayAnswer(*direct));
         auto lobbyRelay=route(*decode("T6IX1 joinok ABC123 0 28960 lobby relay"),"ABC123","192.0.2.1");
-        assert(lobbyRelay && !relayAnswer(*lobbyRelay));
+        assert(lobbyRelay && relayAnswer(*lobbyRelay));
         for(const char *bad:{"127.0.0.1","224.0.0.1","255.255.255.255","240.1.2.3"}) {
             auto odd=route(*decode(std::string("T6IX1 joinok ABC123 ")+bad+" 20801 match relay"),"ABC123","192.0.2.1");
             assert(odd && !relayAnswer(*odd));
@@ -116,13 +116,13 @@ int main(){
     assert(lobbyReply);
     auto lobby=route(*lobbyReply,"ABC123","192.0.2.1");
     assert(lobby && lobby->lobby && lobby->port==28960 && lobby->info.at("mm")=="party");
-    // Row state against route flag: both directions refuse, and a lobby never joins through a relay.
+    // Row state against route flag: both directions refuse, and both relay and direct lobby routes are valid.
     auto matchRoute=route(*decode("T6IX1 joinok ABC123 0 28960 match direct"),"ABC123","192.0.2.1");
     auto relayLobby=route(*decode("T6IX1 joinok ABC123 0 28960 lobby relay"),"ABC123","192.0.2.1");
     assert(matchRoute && relayLobby);
     assert(!routeRefusal("lobby",*lobby) && !routeRefusal("match",*matchRoute));
     assert(routeRefusal("match",*lobby) && routeRefusal("lobby",*matchRoute) && routeRefusal("loading",*matchRoute));
-    assert(routeRefusal("lobby",*relayLobby)->find("relay")!=std::string::npos);
+    assert(!routeRefusal("lobby",*relayLobby));
     assert(routeRefusal("match",*lobby)->find("changed state")!=std::string::npos);
     // Match joins check the playlist's maps and modes, whatever state the row claimed.
     Playlist ffa{"ffa",{"dm"},{"mp_la"}};

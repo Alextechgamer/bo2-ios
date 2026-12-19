@@ -93,12 +93,11 @@ std::optional<std::string> playlistMembershipRefusal(const Info &info,const Play
 std::optional<std::string> routeRefusal(const std::string &rowState,const Route &route) {
     if((rowState=="lobby")!=route.lobby || (rowState!="lobby" && rowState!="match"))
         return std::string("The server changed state. Refresh the list and retry.");
-    if(route.lobby && route.relay)return std::string("Joining a lobby through a relay is not supported yet.");
     return {};
 }
 bool relayAnswer(const Route &route) {
     in_addr address{};
-    if(!route.relay || route.lobby || !route.port || inet_pton(AF_INET,route.ip.c_str(),&address)!=1)return false;
+    if(!route.relay || !route.port || inet_pton(AF_INET,route.ip.c_str(),&address)!=1)return false;
     const uint32_t ip=ntohl(address.s_addr);
     return (ip>>24)!=0 && (ip>>24)!=127 && (ip>>24)<224;
 }

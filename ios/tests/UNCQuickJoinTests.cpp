@@ -67,7 +67,12 @@ int main(){
                                     row("E","hlnd","match",1),row("F","zclassic","match",1)};
         rows[5].mode="zm";
         const auto all=findModes(rows);
-        assert(all.size()==5 && all[3].key=="gt:hlnd" && all[3].name=="Hardpoint Lockdown" && all[4].key=="gt:oneflag" && all[4].name=="One-Flag CTF");
+        assert(all.size()==6 && all[3].key=="gt:hlnd" && all[3].name=="Hardpoint Lockdown" && all[4].key=="gt:oneflag" && all[4].name=="One-Flag CTF");
+        const auto &zombies=all.back();
+        assert(zombies.key=="zombies");
+        auto extra=rows.back();extra.id="G";extra.players=3;extra.gametype="zstandard";rows.push_back(extra);
+        extra.id="H";extra.players=4;extra.state="lobby";rows.push_back(extra);
+        assert(ids(quickJoinCandidates(rows,zombies,true))==(std::vector<std::string>{"G","F"}));
         for(const auto &m:all)assert(m.key!="gt:gun" && m.key!="gt:k9" && m.key!="gt:zclassic");
         assert(ids(quickJoinCandidates(rows,all[4],false))==(std::vector<std::string>{"B"}));
         assert(findModes({row("X","fancymode","match",1)})[3].name=="FANCYMODE");

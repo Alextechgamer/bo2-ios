@@ -7,6 +7,9 @@
     NSArray<NSDictionary *> *_rows;
     BO2UNCDirectoryRequest *_request;
     UISegmentedControl *_filter;
+    UISegmentedControl *_serverOrder;
+    UIBarButtonItem *_filterButton;
+    NSMutableDictionary<NSString *,NSString *> *_criteria;
     UILabel *_status;
     UILabel *_reason;
     NSTimer *_timer;
@@ -21,18 +24,31 @@
     refresh.accessibilityIdentifier=@"unc-refresh";
     UIBarButtonItem *find=self.findMatch?[[UIBarButtonItem alloc] initWithTitle:@"Find Match" style:UIBarButtonItemStylePlain target:self action:@selector(chooseMode:)]:nil;
     find.accessibilityIdentifier=@"unc-find-match";
-    self.navigationItem.rightBarButtonItems=find?@[refresh,find]:@[refresh];
+    _criteria=[NSMutableDictionary new];
+    _filterButton=[[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"line.3.horizontal.decrease.circle"] menu:nil];
+    _filterButton.accessibilityLabel=@"Server Filters";
+    _filterButton.accessibilityIdentifier=@"unc-server-filters";
+    [self updateFilterMenu];
+    self.navigationItem.rightBarButtonItems=find?@[refresh,find,_filterButton]:@[refresh,_filterButton];
     _filter=[[UISegmentedControl alloc] initWithItems:@[@"All",@"Multiplayer",@"Zombies"]];
     _filter.selectedSegmentIndex=0;[_filter addTarget:self action:@selector(filterChanged) forControlEvents:UIControlEventValueChanged];
     _filter.accessibilityIdentifier=@"unc-filter";
+    if (self.runningMode) {
+        _filter.selectedSegmentIndex=[self.runningMode isEqual:@"zm"] ? 2 : 1;
+        _filter.enabled=NO;
+    }
     _status=[UILabel new];_status.numberOfLines=0;_status.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     _status.text=@"Loading server list…";_status.accessibilityIdentifier=@"unc-status";
     // The reason the player is back here (a failed or cancelled join), above everything else.
     _reason=[UILabel new];_reason.numberOfLines=0;_reason.font=[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     _reason.textColor=UIColor.systemRedColor;_reason.text=self.message;_reason.hidden=!self.message.length;_reason.accessibilityIdentifier=@"unc-reason";
     UILabel *notice=[UILabel new];notice.numberOfLines=0;notice.font=[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    notice.text=self.joinServer?@"Experimental Multiplayer joining. Select a server to try connecting, or use Find Match to be put into an open server for a mode. A private server (lock) asks for its PIN. Crossplay is still being tested.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
-    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_reason,_filter,notice,_status]];
+    notice.text=self.joinServer?@"Select a server or use Find Match. Private servers require a PIN. For Zombies, choose a match in progress.":@"Browse only. Joining UNC matches is not available in this build. Steam play remains available from the launcher.";
+    _serverOrder=[[UISegmentedControl alloc] initWithItems:@[@"Popular",@"Recent"]];
+    _serverOrder.selectedSegmentIndex=0;
+    _serverOrder.accessibilityIdentifier=@"unc-server-order";
+    [_serverOrder addTarget:self action:@selector(filterChanged) forControlEvents:UIControlEventValueChanged];
+    UIStackView *header=[[UIStackView alloc] initWithArrangedSubviews:@[_reason,_filter,_serverOrder,notice,_status]];
     header.axis=UILayoutConstraintAxisVertical;header.spacing=8;header.layoutMargins=UIEdgeInsetsMake(12,16,12,16);header.layoutMarginsRelativeArrangement=YES;
     self.tableView.tableHeaderView=header;
     self.tableView.rowHeight=UITableViewAutomaticDimension;self.tableView.estimatedRowHeight=80;
@@ -64,10 +80,57 @@
     _timer=[NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer){[weakSelf refreshServers];}];
     [self refreshServers];
 }
+- (void)updateFilterMenu {
+    NSMutableArray *groups=[NSMutableArray new];
+    __weak typeof(self) weakSelf=self;
+    for (NSArray *group in @[@[@"Status",@"All",@"In Lobby",@"In Match"],
+                             @[@"Access",@"All",@"Public",@"PIN Required"],
+                             @[@"Capacity",@"All",@"Has Space",@"Full"]]) {
+        NSString *key=group.firstObject;
+        NSMutableArray *choices=[NSMutableArray new];
+        for (NSUInteger i=1;i<group.count;i++) {
+            NSString *choice=group[i];
+            UIAction *action=[UIAction actionWithTitle:choice image:nil identifier:nil handler:^(UIAction *sender){
+                typeof(self) self=weakSelf;
+                if (!self) return;
+                self->_criteria[key]=[choice isEqual:@"All"]?nil:choice;
+                [self updateFilterMenu];
+                [self filterChanged];
+            }];
+            action.state=[choice isEqual:(_criteria[key]?:@"All")]?UIMenuElementStateOn:UIMenuElementStateOff;
+            [choices addObject:action];
+        }
+        [groups addObject:[UIMenu menuWithTitle:key children:choices]];
+    }
+    _filterButton.menu=[UIMenu menuWithTitle:@"Server Filters" children:groups];
+    _filterButton.image=[UIImage systemImageNamed:_criteria.count?@"line.3.horizontal.decrease.circle.fill":@"line.3.horizontal.decrease.circle"];
+}
 - (void)rebuildRows {
     NSString *mode=_filter.selectedSegmentIndex==1?@"mp":_filter.selectedSegmentIndex==2?@"zm":nil;
     NSMutableArray *result=[NSMutableArray new];
-    for(NSDictionary *row in _servers)if(!mode || [row[@"mode"] isEqual:mode])[result addObject:row];
+    for (NSDictionary *row in _servers) {
+        if (mode && ![row[@"mode"] isEqual:mode]) continue;
+        NSString *state=_criteria[@"Status"];
+        if (state && ![row[@"state"] isEqual:([state isEqual:@"In Lobby"]?@"lobby":@"match")]) continue;
+        NSString *access=_criteria[@"Access"];
+        if (access && [access isEqual:@"PIN Required"]!=[row[@"locked"] boolValue]) continue;
+        NSString *capacity=_criteria[@"Capacity"];
+        BOOL full=[row[@"players"] integerValue]>=[row[@"max"] integerValue];
+        if (capacity && [capacity isEqual:@"Full"]!=full) continue;
+        [result addObject:row];
+    }
+    if (_serverOrder.selectedSegmentIndex==1) {
+        NSArray *history=[NSUserDefaults.standardUserDefaults stringArrayForKey:@"BO2UNCRecentServerIDs"];
+        NSMutableDictionary *available=[NSMutableDictionary new];
+        for (NSDictionary *row in result) available[row[@"id"]]=row;
+        [result removeAllObjects];
+        for (NSString *serverID in history) {
+            NSDictionary *row=available[serverID];
+            if (row) [result addObject:row];
+        }
+        _rows=[result copy];
+        return;
+    }
     _rows=[result sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){
         NSComparisonResult c=[b[@"players"] compare:a[@"players"]];
         if(c==NSOrderedSame)c=[a[@"hostname"] compare:b[@"hostname"]];
@@ -78,7 +141,9 @@
 - (void)updateEmpty {
     if(_rows.count) {self.tableView.backgroundView=nil;return;}
     UILabel *label=[UILabel new];label.textAlignment=NSTextAlignmentCenter;label.numberOfLines=0;
-    label.text=_servers?@"No servers match this filter.":@"No server list loaded.";self.tableView.backgroundView=label;
+    label.text=!_servers?@"No server list loaded.":_serverOrder.selectedSegmentIndex==1?
+        @"No recently joined servers are listed for this filter.":@"No servers match this filter.";
+    self.tableView.backgroundView=label;
 }
 - (void)refreshServers {
     if(!_visible || _request || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) { [self.refreshControl endRefreshing];return; }
@@ -100,6 +165,8 @@
     UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Find Match" message:@"Choose a mode. You are put into the best open server for it; Party Modes are not included." preferredStyle:UIAlertControllerStyleActionSheet];
     menu.popoverPresentationController.barButtonItem=sender;
     for(NSDictionary *mode in BO2UNCFindModes(_servers)) {
+        BOOL zombies=[mode[@"key"] isEqual:@"zombies"];
+        if ((_filter.selectedSegmentIndex==1 && zombies) || (_filter.selectedSegmentIndex==2 && !zombies)) continue;
         [menu addAction:[UIAlertAction actionWithTitle:mode[@"name"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){[self nameThenFind:mode];}]];
     }
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];

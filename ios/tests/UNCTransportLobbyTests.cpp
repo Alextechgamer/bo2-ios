@@ -1,6 +1,7 @@
 // Lobby mode of the UNC transport: its life cycle (every way a join ends), the peer-only send rule, the joinParty
 // rewrite and the stamped host address. Build as the transport test in docs/UNC.md, with this file in its place.
 #include "win32_shim.h"
+#include "UNCFlow.h"
 #include "UNCJoin.h"
 #include "UNCLobby.h"
 #include <arpa/inet.h>
@@ -23,8 +24,13 @@ extern "C" bool bo2_unc_join_lobby(int,const char*,uint16_t);
 extern "C" bool bo2_unc_active();
 extern "C" void bo2_unc_stop();
 extern "C" void bo2_unc_disconnected(uint32_t,bool,uint32_t);
+extern "C" bool bo2_unc_last_disconnect(uint32_t*,uint32_t*,bool*,int32_t*);
 extern "C" bool bo2_unc_set_netfield_checksum(uint32_t);
 extern "C" bool bo2_unc_lobby_active();
+extern "C" bool bo2_unc_watch_direct(bool);
+extern "C" int bo2_unc_relay_begin();
+extern "C" bool bo2_unc_relay_ready(const char*,uint16_t);
+extern "C" void bo2_unc_relay_set_timing(int64_t,unsigned,int64_t);
 extern "C" bool bo2_unc_lobby_start_pending();
 extern "C" bool bo2_unc_lobby_start_begin();
 extern "C" void bo2_unc_lobby_start_done();
@@ -114,6 +120,27 @@ int main() {
 
     // ---- A joined lobby: sends, the rewrite, the stamped host address, accept ----
     assert(bo2_unc_set_netfield_checksum(kHostNetFields));
+    // The party request itself must trigger the fallback before there is a match.
+    startLobby();
+    assert(bo2_unc_watch_direct(false));
+    bo2_unc_relay_set_timing(5,1,0);
+    assert(send(joinPartyBody(),hostIp,kPartyDirectPort,4)==1);
+    sleepMs(15);
+    int resolver=bo2_unc_relay_begin();assert(resolver>=0);close(resolver);
+    int direct=server;
+    server=socket(AF_INET,SOCK_DGRAM,0);
+    sockaddr_in relay=address;relay.sin_port=0;
+    assert(!bind(server,(sockaddr*)&relay,sizeof(relay)));
+    assert(!getsockname(server,(sockaddr*)&relay,&size));
+    setsockopt(server,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));
+    assert(bo2_unc_relay_ready(loopback,ntohs(relay.sin_port)));
+    std::vector<uint8_t> relayed;
+    assert(send(joinPartyBody(),hostIp,kPartyDirectPort,4)==1 && serverRecv(relayed));
+    fromServer(fromHost("\xff\xff\xff\xff" "2partyaccept 1a2b 3"));
+    assert(receive() && bo2_unc_lobby_poll(reason,sizeof reason)==2);
+    bo2_unc_stop();close(server);server=direct;drain();
+    assert(bo2_unc_lobby_poll(reason,sizeof reason)==4);
+    assert(bo2_unc_set_netfield_checksum(kHostNetFields));
     assert(!bo2_unc_lobby_start_pending() && !bo2_unc_lobby_start_begin() && !bo2_unc_lobby_active() && bo2_unc_lobby_poll(reason,sizeof reason)==0);
     startLobby();
     assert(bo2_unc_lobby_poll(reason,sizeof reason)==1);
@@ -178,6 +205,29 @@ int main() {
     bo2_unc_lobby_start_done();
     bo2_unc_disconnected(0,false,0x5555);assert(!bo2_unc_active());                                   // now it is the user
     assert(bo2_unc_lobby_poll(reason,sizeof reason)==4);
+
+    // Two rounds with one loopback host. Its directory row can still say "match" after the game socket closes.
+    for(int round=0;round<2;++round) {
+        startLobby();
+        assert(send(body,hostIp,kPartyDirectPort,4)==1 && serverRecv(got));
+        fromServer(fromHost("\xff\xff\xff\xff" "0partyaccept 1 1"));assert(receive());
+        fromServer(fromHost("\xff\xff\xff\xff" "0go 1"));assert(receive());
+        bo2_unc_disconnected(0,false,0x5526a5);
+        assert(bo2_unc_active() && bo2_unc_lobby_poll(reason,sizeof reason)==2);
+        assert(send({'g'},hostIp,kPartyDirectPort,4)==1 && serverRecv(got) && got.size()==1);
+        bo2_unc_disconnected(0,false,0x6c703c);assert(!bo2_unc_active());
+        uint32_t seq=0,caller=0;int32_t quiet=-1;bool heard=false;
+        assert(bo2_unc_last_disconnect(&seq,&caller,&heard,&quiet) && caller==0x6c703c && heard);
+        DropFacts drop;drop.reachedActive=true;drop.returnToLobby=true;drop.activeMs=41000;drop.hostHeard=heard;drop.hostQuietMs=quiet;
+        drop.reason=classifyReasonText("[LONGJMP-PILE] tid=0 [esp+0xc]=0245aa1e \"EXE_MATCHENDED\"");
+        assert(rejoinVerdict(drop)==Verdict::WaitForLobby);
+        RejoinPlan plan(0,true);
+        ListSight sameRoom;sameRoom.listed=true;sameRoom.state="match";sameRoom.lobbiesAllowed=true;
+        assert(plan.onList(sameRoom,10000)==RejoinStep::Wait);
+        sameRoom.state="lobby";
+        assert(plan.onList(sameRoom,15000)==RejoinStep::Attempt && plan.over());
+        drain();
+    }
 
     // ---- The host refuses ----
     startLobby();

@@ -3,6 +3,7 @@
 #include "win32_shim.h"
 #include "UNCJoin.h"
 #include "UNCLobby.h"
+#include "UNCHostLAN.h"
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -36,6 +37,7 @@ extern "C" void *pluto_original_send(State*, uint32_t, void*);
 extern "C" void *pluto_original_receive(State*, uint32_t, void*);
 #if !BO2_PLUTONIUM_ZOMBIES
 namespace { void lobbyFrame(State*,void*); }   // the per-frame UNC lobby start trigger (defined with the lobby code)
+namespace { bool lobbyStart(State*,void*,const char*); bool lobbyRestore(State*,void*); void setUNCMatchMode(State*,void*); }
 #endif
 extern "C" void *pluto_original_ui_dispatch(State*, uint32_t, void*);
 extern "C" void *pluto_original_allocate(State*, uint32_t, void*);
@@ -47,17 +49,23 @@ extern "C" void *pluto_original_packet_event(State*, uint32_t, void*);
 extern "C" void *pluto_original_lua_init(State*, uint32_t, void*);
 #if BO2_PLUTONIUM_ZOMBIES
 extern "C" void *sub_9664a0(State*, uint32_t, void*);
+extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
+extern "C" void *pluto_original_lua_lookup(State*, uint32_t, void*);
+extern "C" uint32_t win32_shim_alloc(uint32_t,uint32_t);
 #else
 extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
 extern "C" void *pluto_original_cbuf(State*, uint32_t, void*);
 extern "C" void *pluto_original_lua_lookup(State*, uint32_t, void*);
 extern "C" void *pluto_original_disconnect(State*, uint32_t, void*);
 extern "C" void *pluto_original_usercmd_byte(State*, uint32_t, void*);
+extern "C" void *pluto_original_read_usercmd_byte(State*, uint32_t, void*);
 extern "C" void *sub_6cf850(State*, uint32_t, void*);
 extern "C" void bo2_unc_disconnected(uint32_t,bool,uint32_t);
 extern "C" void *sub_969120(State*, uint32_t, void*);
 // Party join hooks (retail t6mp addresses in the comments at each hook) and the retail functions the join start calls.
 extern "C" void *pluto_original_convert(State*, uint32_t, void*);
+#include "UNCAddress.h"
+extern "C" void *pluto_original_incoming_address(State*,uint32_t,void*);
 extern "C" void *pluto_original_conn_status(State*, uint32_t, void*);
 extern "C" void *pluto_original_dw_register(State*, uint32_t, void*);
 extern "C" void *pluto_original_session_mode(State*, uint32_t, void*);
@@ -286,7 +294,7 @@ Member tableValue(uint32_t table,const char *key) {
 extern "C" bool bo2_pluto_active(){return configured;}
 extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB) {
     std::lock_guard<std::mutex> guard(lock);
-    if(configured || bo2_unc_active() || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
+    if(configured || bo2_unc_active() || bo2_unc_host_lan_active() || !ip || !port || inet_pton(AF_INET,ip,&peerIP)!=1) return false;
     peerPort=port;usb=useUSB;
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_len=sizeof(addr);
     int fd=socket(AF_INET,useUSB?SOCK_STREAM:SOCK_DGRAM,0);
@@ -306,7 +314,7 @@ extern "C" bool bo2_pluto_start(const char *ip,uint16_t port,bool useUSB) {
 }
 
 extern "C" void *bo2_pluto_send(State *s,uint32_t pc,void *mem){
-    if(bo2_unc_active())return bo2_unc_send(s,pc,mem);
+    if(bo2_unc_active() || bo2_unc_host_lan_active())return bo2_unc_send(s,pc,mem);
     uint32_t addr=s->gpr.rsp.dword+16;
     if(!configured || win32_mem_read32(addr)!=peerIP.s_addr ||
        (win32_mem_read32(addr+4)&65535)!=peerPort || win32_mem_read32(addr+8)!=4)
@@ -353,7 +361,7 @@ extern "C" void *bo2_pluto_receive(State *s,uint32_t pc,void *mem){
 #if !BO2_PLUTONIUM_ZOMBIES
     lobbyFrame(s,mem);
 #endif
-    if(bo2_unc_active())return bo2_unc_receive(s,pc,mem);
+    if(bo2_unc_active() || bo2_unc_host_lan_active())return bo2_unc_receive(s,pc,mem);
     if(!configured) return pluto_original_receive(s,pc,mem);
     Packet p;
     std::array<uint8_t,20> sender;
@@ -557,6 +565,7 @@ extern "C" void *bo2_pluto_audio_fill(State *s,uint32_t pc,void *mem){
     return pluto_original_audio_fill(s,pc,mem);
 }
 
+#include "GfxPerfMenu.h"
 extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
     uint32_t clientState=win32_mem_read32(BO2_PLUTONIUM_ZOMBIES?0x10e7e18:0x10e9d88);
     bool uncLoading=bo2_unc_active() && clientState>=6 && clientState<=9;
@@ -576,7 +585,51 @@ extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
     return pluto_original_lua_init(s,pc,mem);
 }
 
-#if !BO2_PLUTONIUM_ZOMBIES
+#if BO2_PLUTONIUM_ZOMBIES
+namespace {
+std::vector<uint8_t> zombieReadyMenu;
+uint32_t zombieMenuAlias=0,zombieMenuChunk=0;
+}
+// Called before starting the Zombies guest. A missing optional resource leaves
+// the stock private lobby intact.
+extern "C" bool bo2_zm_ready_prepare(const uint8_t *bytes,size_t size){
+    const uint8_t header[]={0x1b,'L','u','a',0x51,0x0d,1,4,4,4,4};
+    if(!bytes || size<sizeof(header) || size>1024*1024 || memcmp(bytes,header,sizeof(header)))return false;
+    zombieReadyMenu.assign(bytes,bytes+size);return true;
+}
+extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
+    if(gfxPerfLookup(s))return mem;
+    const char *name=(const char*)win32_guest_ptr(win32_arg(*s,0));
+    if(zombieMenuAlias && name && (!strcasecmp(name,"ui/t6/bo2stockzombiemainmenu.lua") ||
+       !strcasecmp(name,"ui_zm/t6/bo2stockzombiemainmenu.lua") || !strcasecmp(name,"ui_mp/t6/bo2stockzombiemainmenu.lua"))){
+        returns(*s,zombieMenuAlias);return mem;
+    }
+    return pluto_original_lua_lookup(s,pc,mem);
+}
+extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
+    { void *gfxResult; if(gfxPerfRead(s,pc,mem,&gfxResult))return gfxResult; }
+    const uint32_t raw=win32_arg(*s,1),sizeOut=win32_arg(*s,2);
+    const char *name=raw && raw!=zombieMenuAlias && !zombieReadyMenu.empty() ?
+        (const char*)win32_guest_ptr(win32_mem_read32(raw)):nullptr;
+    if(name && sizeOut && (!strcasecmp(name,"ui/t6/mainmenu.lua") || !strcasecmp(name,"ui_zm/t6/mainmenu.lua") ||
+       !strcasecmp(name,"ui_mp/t6/mainmenu.lua"))){
+        if(!zombieMenuAlias){
+            zombieMenuAlias=win32_shim_alloc(uint32_t(12+zombieReadyMenu.size()),4);
+            if(zombieMenuAlias){
+                zombieMenuChunk=zombieMenuAlias+12;
+                memcpy(win32_guest_ptr(zombieMenuChunk),zombieReadyMenu.data(),zombieReadyMenu.size());
+            }
+        }
+        if(zombieMenuAlias)memcpy(win32_guest_ptr(zombieMenuAlias),win32_guest_ptr(raw),12);
+        void *result=pluto_original_lua_read(s,pc,mem);
+        if(zombieMenuChunk && s->gpr.rax.dword){
+            s->gpr.rax.dword=zombieMenuChunk;win32_mem_write32(sizeOut,uint32_t(zombieReadyMenu.size()));
+        }
+        return result;
+    }
+    return pluto_original_lua_read(s,pc,mem);
+}
+#else
 
 // UNC hosts read five one-byte movement fields in each usercmd where the retail client writes
 // four: theirs has one more at usercmd+0x26, between the two this client writes at +0x25 and
@@ -586,7 +639,7 @@ extern "C" void *bo2_pluto_usercmd_byte(State *s,uint32_t pc,void *mem){
     uint32_t caller=win32_mem_read32(s->gpr.rsp.dword),msg=win32_arg(*s,0);
     void *result=pluto_original_usercmd_byte(s,pc,mem);
     // The two calls in MSG_WriteDeltaUsercmdKey that write usercmd+0x25.
-    if(bo2_unc_active() && (caller==0x6d1875 || caller==0x6d1961)){
+    if((caller==0x6d1875 || caller==0x6d1961) && (bo2_unc_host_crossplay_active() || bo2_unc_active())){
         State saved=*s;
         uint32_t sp=(s->gpr.rsp.dword&~15u)-64;
         win32_mem_write32(sp,0xdead0004);
@@ -607,6 +660,9 @@ extern "C" void *bo2_pluto_disconnect(State *s,uint32_t pc,void *mem){
     void *result=pluto_original_disconnect(s,pc,mem);
     if(!localClient && !connectReset)directFeedKnown=false;
     bo2_unc_disconnected(localClient,connectReset,caller);
+    if(!localClient && connectReset && bo2_unc_active() && !bo2_unc_lobby_active())
+        setUNCMatchMode(s,mem);
+    if(!localClient && !bo2_unc_active())lobbyRestore(s,mem);
     return result;
 }
 
@@ -641,6 +697,7 @@ extern "C" bool bo2_unc_menu_action(char *out,size_t capacity){
 
 // Two private require() names. The stock alias uses the game's own bytecode.
 extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
+    if(gfxPerfLookup(s))return mem;
     if(uncMainMenu.empty())return pluto_original_lua_lookup(s,pc,mem);
     const char *name=(const char*)win32_guest_ptr(win32_arg(*s,0));
     if(name && (!strcasecmp(name,"ui/t6/bo2stockmainmenu.lua") || !strcasecmp(name,"ui_mp/t6/bo2stockmainmenu.lua")) && stockMenuRecord){
@@ -704,6 +761,14 @@ extern "C" bool bo2_unc_menu_prepare(const uint8_t *bytes,size_t size){
 extern "C" bool bo2_unc_take_browser_request(){return uncBrowserRequested.exchange(false);}
 extern "C" void *bo2_pluto_cbuf(State *s,uint32_t pc,void *mem){
     const uint32_t text=win32_arg(*s,1);
+    if(text){
+        const char *cmd=(const char*)win32_guest_ptr(text);
+        if(cmd && !strcmp(cmd,"bo2_unc_party_tick\n")){
+            if(bo2_unc_lobby_start_pending())lobbyStart(s,mem,"frontend command");
+            else if(!bo2_unc_active())lobbyRestore(s,mem);
+            win32_cdecl_ret(*s);return mem;
+        }
+    }
     if((!uncOptions.empty() || !uncMainMenu.empty()) && text){
         const char *line=(const char*)win32_guest_ptr(text);
         if(line && !strncmp(line,"bo2_unc_",8) && !uncMainMenu.empty()){
@@ -728,6 +793,7 @@ extern "C" void *bo2_pluto_cbuf(State *s,uint32_t pc,void *mem){
 }
 
 extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
+    { void *gfxResult; if(gfxPerfRead(s,pc,mem,&gfxResult))return gfxResult; }
     struct Script { const char *name; uint32_t offset,size,compiledSize,rawfile; };
     static Script scripts[]={
 #include "mp-lua.inc"
@@ -838,6 +904,15 @@ constexpr uint32_t kSessionModeWord=0x24848c4,kGameModeWord=0x2482690,kSessionLo
 // runs every frame whatever menu is open): the per-frame trigger that does not depend on any UI event.
 constexpr uint32_t kClientPacketLoopCaller=0x55d0a7;
 bool lobbyRestoreOwed(){return lobbyFlips.applied;}
+// Private-match stats belong to the game connection. Preserve the frontend's mode
+// so rebuilding its menus after a disconnect uses the same state as the first launch.
+void setUNCMatchMode(State *s,void *mem) {
+    if(win32_mem_read8(kSessionLock) || win32_mem_read8(kGameModeLock))return;
+    if(!lobbyFlips.applied)lobbyFlips={true,win32_mem_read32(kSessionModeWord),win32_mem_read32(kGameModeWord)};
+    guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{2,0});
+    guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{1,1});
+    guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,1});
+}
 
 // ---- Tracing: one throttled line per gate (at most one a second, and one when what it tests changes) ----------
 // The log names the gate and the values it tested; it holds no address, name or PIN.
@@ -932,14 +1007,8 @@ bool lobbyStart(State *s,void *mem,const char *source) {
     fprintf(stderr,"[unc-lobby] start running from the %s trigger after %lld ms pending (frontend root seen %d)\n",
         source,(long long)lastPendingAge,int(uiRootSeen.load()));
     // (A restore still owed from an earlier join keeps its saved values: the words now are not the original ones.)
-    if(!lobbyFlips.applied)lobbyFlips={true,win32_mem_read32(kSessionModeWord),win32_mem_read32(kGameModeWord)};
-    uint32_t result=guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{2,0});
-    fprintf(stderr,"[unc-lobby] call session mode bit 2 off -> %u\n",result);
-    result=guestCall(s,mem,sub_6bf6b0,0x6bf6b0,{1,1});
-    fprintf(stderr,"[unc-lobby] call session mode bit 1 on -> %u\n",result);
-    result=guestCall(s,mem,sub_6bddf0,0x6bddf0,{1,1});
-    fprintf(stderr,"[unc-lobby] call game mode private match on -> %u\n",result);
-    result=guestCall(s,mem,sub_578e60,0x578e60,{prober,0,info,18,1,0});
+    setUNCMatchMode(s,mem);
+    uint32_t result=guestCall(s,mem,sub_578e60,0x578e60,{prober,0,info,18,1,0});
     fprintf(stderr,"[unc-lobby] call StartInvite(prober present, controller 0, info present, 18, 1, 0) -> %u\n",result);
     // The retry budget of the prober's JoinFrame state 6 (one more second of joinParty each): 8 as the UNC
     // client uses for a join found through the directory.
@@ -989,8 +1058,25 @@ void lobbyFrame(State *s,void *mem) {
             fprintf(stderr,"[unc-lobby] waiting to start: pending %lld ms, ui dispatch calls %u, process_events on UIRoot0 %u, frontend root seen %d, frame trigger calls %u\n",
                 (long long)age,calls,pumps,int(rootSeen),frameCalls.load());
         if(bo2unc::lobbyStartReady(rootSeen,age))lobbyStart(s,mem,"frame");
-    } else if(owed && !bo2_unc_lobby_active())lobbyRestore(s,mem);
+    } else if(owed && !bo2_unc_active())lobbyRestore(s,mem);
 }
+}
+
+// Both branches of MSG_ReadDeltaUsercmdKey skip offset 0x26 in retail.
+// Consume its full delta (presence bit and optional keyed byte) before
+// reading 0x27. The retail command has no action bound to the extra byte.
+extern "C" void *bo2_pluto_read_usercmd_byte(State *s,uint32_t pc,void *mem){
+    uint32_t caller=win32_mem_read32(s->gpr.rsp.dword);
+    if((caller==0x6d13fb || caller==0x6d14a2) && bo2_unc_host_crossplay_active()){
+        guestCall(s,mem,pluto_original_read_usercmd_byte,0x6cde10,
+                  {win32_arg(*s,0),win32_arg(*s,1),0u});
+    }
+    return pluto_original_read_usercmd_byte(s,pc,mem);
+}
+
+extern "C" void *bo2_pluto_incoming_address(State *s,uint32_t pc,void *mem){
+    if(!uncIncomingAddress(s))return pluto_original_incoming_address(s,pc,mem);
+    returns(*s,1);return mem;
 }
 
 // Retail 0x77fa10 (cdecl: XSESSION_INFO*, netadr* out; al = success): the host or member address of a
@@ -999,16 +1085,21 @@ void lobbyFrame(State *s,void *mem) {
 // form the prober's host slot has after the retail clobber (port 0x1370), which the transport answers for.
 extern "C" void *bo2_pluto_convert(State *s,uint32_t pc,void *mem){
     uint32_t ip=0;uint16_t port=0;
-    if(!bo2_unc_lobby_active() || !bo2_unc_peer(&ip,&port))return pluto_original_convert(s,pc,mem);
+    const bool hosting=bo2_unc_host_lan_active();
+    if(!hosting && (!bo2_unc_lobby_active() || !bo2_unc_peer(&ip,&port)))return pluto_original_convert(s,pc,mem);
     uint32_t caller=win32_mem_read32(s->gpr.rsp.dword),info=win32_arg(*s,0),out=win32_arg(*s,1);
     if(!info || !out){returns(*s,0);return mem;}
     // 0x56649e: ParsePartyStateHeaderData; 0x5694a9: DoneParsingPartyState's resend.
-    if(caller==0x56649e || caller==0x5694a9){writeNetadr(out,ip,bo2unc::kPartyDirectPort);returns(*s,1);return mem;}
+    if(!hosting && (caller==0x56649e || caller==0x5694a9)){writeNetadr(out,ip,bo2unc::kPartyDirectPort);returns(*s,1);return mem;}
     uint8_t record[bo2unc::kNdirSize],address[4];
     for(size_t i=0;i<sizeof record;++i)record[i]=win32_mem_read8(info+8+i);
     uint16_t memberPort=0;
-    if(!bo2unc::parseNdir(record,address,memberPort)){returns(*s,0);return mem;}
+    if(!bo2unc::parseNdir(record,address,memberPort)){
+        if(hosting)return pluto_original_convert(s,pc,mem);
+        returns(*s,0);return mem;
+    }
     uint32_t memberIp=0;memcpy(&memberIp,address,4);
+    if(hosting && !bo2_unc_host_lan_peer(memberIp,memberPort)){returns(*s,0);return mem;}
     writeNetadr(out,memberIp,memberPort);
     returns(*s,1);return mem;
 }
@@ -1017,6 +1108,11 @@ extern "C" void *bo2_pluto_convert(State *s,uint32_t pc,void *mem){
 // UNC host has no Demonware connection: its packets go out over the game socket at once.
 extern "C" void *bo2_pluto_conn_status(State *s,uint32_t pc,void *mem){
     uint32_t ip=0;uint16_t port=0;
+    const uint32_t address=win32_arg(*s,0);
+    if(bo2_unc_host_lan_active() && address && win32_mem_read32(address+8)==4 &&
+       bo2_unc_host_lan_peer(win32_mem_read32(address),uint16_t(win32_mem_read32(address+4)))){
+        returns(*s,2);return mem;
+    }
     if(bo2_unc_lobby_active() && bo2_unc_peer(&ip,&port)) {
         uint32_t adr=win32_arg(*s,0);
         if(adr && win32_mem_read32(adr)==ip){returns(*s,2);return mem;}
@@ -1078,7 +1174,7 @@ extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
             // A UNC lobby join starts here, on the guest UI thread, once the frontend's root exists.
             if(target.inspected && target.tag && bo2_unc_lobby_start_pending()) lobbyStart(s,mem,"ui");
             // A join that has ended (failed, refused, timed out, left, cancelled): restore the flips from the start.
-            if(restoreOwed && target.inspected && target.tag && !bo2_unc_lobby_active()) lobbyRestore(s,mem);
+            if(restoreOwed && target.inspected && target.tag && !bo2_unc_active()) lobbyRestore(s,mem);
 #endif
             if(wanted && target.inspected && !target.tag){returns(*s,0);return mem;}
         }
