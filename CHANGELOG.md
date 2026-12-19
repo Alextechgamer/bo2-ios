@@ -35,6 +35,18 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
   `runtime/win32/steam_dlc_table.h`: Multiplayer packs count on `dlcN_load_mp.ff`, Zombies packs on `dlczmN_load_zm.ff` or the older
   `dlcN_load_zm.ff`, each mode only on its own files. `ios/tests/steam_dlc_table_test.cpp` (run with
   `sh ios/tests/run_steam_dlc_table_test.sh <conversion folder>`) checks it against the launcher's pack table.
+- **Performance** (`ios/release-0.8.23-hotspot.patch`, applied by `setup.sh` after `release-0.8.23.patch`): less work on the thread that
+  issues draw calls. The lock around the game's graphics-device calls is an unfair lock instead of a mutex; small caches replace the repeated table lookups a
+  draw made (buffers, constant buffers, input layouts, shader sets, texture views, blend/depth/raster states, shader binds, buffer maps);
+  the 2 MB per-frame lighting volume is handed to the renderer without an extra copy; and the staging buffers of per-frame textures are
+  reused instead of allocated each frame (`runtime/gfx/metal_backend.mm`). Results are meant to be identical. The caches are checked
+  against the original lookups by `BO2_HS_VERIFY=1`, and `BO2_HS_OFF=<hex mask>` switches parts off in the same build (set it as an
+  environment variable of the game process; the value is hex): 1 buffers, 2 constant buffers, 4 input layouts, 8 shader sets, 10 texture
+  views, 20 shader binds, 40 the lighting-volume copy, 80 blend/depth/raster states, 100 buffer maps, 200 the lock, 400 the texture
+  staging pool (the lock and the pool are chosen once at start); `1ff` turns off every cache but not the lock and the pool. `BO2_HS_AB=<n>` flips the caches on and off every n frames and logs the draw thread's CPU time per
+  frame for each mode, so you can measure it on your own phone. We give no speed-up figure for the kit: none was measured on a build made from it.
+- `ios/interp_vas_mps.txt` lists six more code addresses that an iPhone Multiplayer match ran through the interpreter; they are translated
+  ahead of time like the others (`NO_INTERP_LIFT=1` still leaves them out).
 - `BO2_RUNTIME_DLCZM_NAMES` (`ios/InstalledContent.h`, default 1) says whether the game's runtime also accepts `dlczmN_load_zm.ff`
   for Zombies packs. It is 1 because the runtime patch above adds that; build the launcher with `-DBO2_RUNTIME_DLCZM_NAMES=0` if you
   link game frameworks without the patch, so the screen and the game agree.
@@ -43,8 +55,8 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
 
 ### Not in the kit
 
-As for 0.8.21; the sets screen above lists, chooses and downloads, but the screen that checks files against a list of checksums and repairs a PC copy is still not in the kit. The runtime changes of the project's 0.8.23 (graphics and sound caches, the DLC table that accepts the Zombies load file
-names, extra translated code addresses) are against bo2-mac's runtime, not the launcher, and are not part of this change.
+As for 0.8.21; the sets screen above lists, chooses and downloads, but the screen that checks files against a list of checksums and repairs a PC copy is still not in the kit. Of the project's 0.8.23 runtime changes, the DLC table and the draw-path performance work are in the kit (the two release patches
+above); anything else it changed in bo2-mac's runtime is not part of this change.
 
 ## 0.8.21 (December 2026)
 
