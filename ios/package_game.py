@@ -83,13 +83,13 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                   GENERATE_INFOPLIST_FILE="YES",
                   INFOPLIST_KEY_UILaunchScreen_Generation="YES",INFOPLIST_KEY_UIRequiresFullScreen="YES",
                   INFOPLIST_KEY_UISupportedInterfaceOrientations="UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
-                  CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.8.21",IPHONEOS_DEPLOYMENT_TARGET="16.0",
+                  CURRENT_PROJECT_VERSION="1",MARKETING_VERSION="0.8.23",IPHONEOS_DEPLOYMENT_TARGET="16.0",
                   SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h",
                   CLANG_CXX_LANGUAGE_STANDARD="c++17")
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
-                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","UNCSession.mm","UNCProtocol.cpp","GameFileImport.m","LocalContent.m","BO2CustomMap.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
+                 sources=["FullGame.m","TouchOverlay.m","UNCDirectory.m","UNCServerBrowser.m","UNCSession.mm","UNCProtocol.cpp","GameFileImport.m","GameFileSets.m","GameFileCheck.m","GameFileCheckView.m","LocalContent.m","BO2CustomMap.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
                  dependencies=[{"sdk":"Security.framework"},{"sdk":"GameController.framework"},{"sdk":"CoreMotion.framework"},{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"}],settings={"base":settings})})
     out.parent.mkdir(parents=True,exist_ok=True)
@@ -112,7 +112,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         for name in ("TouchOverlay.h","TouchOverlay.m"): shutil.copyfile(src/name,stage/name)
         for name in ("UNCDirectory.h","UNCDirectory.m","UNCServerBrowser.h","UNCServerBrowser.m"): shutil.copyfile(src/name,stage/name)
         for name in ("RunMemory.h","UNCMatchHost.h","UNCHost.h","UNCHostLAN.h","UNCHostForm.h","UNCJoin.h","UNCMatchMenu.inc","UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCQuickJoin.h","UNCFlow.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
-        for name in ("GameFileImport.h","GameFileImport.m"): shutil.copyfile(src/name,stage/name)
+        for name in ("GameFileImport.h","GameFileImport.m","GameFileSets.h","GameFileSets.m","GameFileCheck.h","GameFileCheck.m","GameFileCheckView.h","GameFileCheckView.m"): shutil.copyfile(src/name,stage/name)
         for name in ("LocalContent.h","LocalContent.m","BO2CustomMap.h","BO2CustomMap.m","BO2HijackedMap.h"): shutil.copyfile(src/name,stage/name)
         for name in ("BO2FrameCap.h","BO2TouchSprint.h","RunLogs.h"): shutil.copyfile(src/name,stage/name)
         shutil.copyfile(src/"SteamSignInBridge.h",stage/"SteamSignInBridge.h")

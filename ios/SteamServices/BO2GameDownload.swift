@@ -27,6 +27,9 @@ final class BO2GameDownload: NSObject {
     private static var task: Task<Void, Never>?
 
     @objc(isRunning) static var isRunning: Bool { task != nil }
+    /// True only when the last run went all the way through (not paused, not failed). A paused run can leave files at
+    /// full size with holes, so the files alone do not say a run is complete.
+    @objc(lastRunSucceeded) private(set) static var lastRunSucceeded = false
 
     @objc(startWithStatus:)
     static func start(status: @escaping (String, Bool) -> Void) {
@@ -36,10 +39,12 @@ final class BO2GameDownload: NSObject {
             return
         }
         UIApplication.shared.isIdleTimerDisabled = true
+        lastRunSucceeded = false
         task = Task { @MainActor in
             let message: String
             do {
                 try await run { status($0, false) }
+                lastRunSucceeded = true
                 message = "Game files and owned DLC installed. Choose a mode to play."
             } catch is CancellationError {
                 message = "Download paused. Tap Game Files to continue."
@@ -59,8 +64,11 @@ final class BO2GameDownload: NSObject {
         let files = FileManager.default
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                     appropriateFor: nil, create: true)
-        let installed = support.appendingPathComponent("BO2GameFiles", isDirectory: true)
-        let partial = support.appendingPathComponent("BO2GameFiles.partial", isDirectory: true)
+        // FILES-107: the download is the set Documents/GameFiles/Steam, which the Files app can see. A first download is
+        // assembled in GameFiles/.Steam.partial (hidden) and renamed when every part is there. The journals stay in
+        // Application Support (they name files by their place in Steam's manifest, not by path).
+        let installed = BO2SteamDownloadFolder()
+        let partial = BO2SteamPartialFolder()
         let journals = support.appendingPathComponent("BO2GameFiles.download", isDirectory: true)
         // An existing install is checked and repaired in place; a first
         // download only becomes the game folder once every part is there.

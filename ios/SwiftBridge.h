@@ -4,6 +4,8 @@
 #pragma once
 #include "SteamRuntimeProvider.h"
 #include "InstalledContent.h"
+#import "GameFileImport.h"
+#import "GameFileSets.h"
 #include "SteamServices/Content/chunk_zip.h"
 #include "SteamServices/Content/lzma_shim.h"
 #include "SteamServices/Content/zstd_edu.h"

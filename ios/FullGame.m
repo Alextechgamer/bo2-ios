@@ -12,6 +12,8 @@
 #import "RunMemory.h"
 #import <malloc/malloc.h>
 #import "GameFileImport.h"
+#import "GameFileSets.h"
+#import "GameFileCheckView.h"
 #import "LocalContent.h"
 #import "BO2CustomMap.h"
 #import "RunLogs.h"
@@ -156,49 +158,36 @@ static void ConfigureRuntime(NSString *mode) {
 }
 
 // Keep assets in their source folder, with writable players beside links.
-static NSURL *GameDirectory(NSError **error) {
+// FILES-107: the files come from the chosen set of game files (Documents/GameFiles/<name>, the bundle, or the old hidden
+// Steam folder; BO2ChooseGameSet). The game always runs from Application Support/BO2: the real players/ (saves, stats,
+// config) shared by every set, plus links to the few names the engine reads from the set (BO2GameEntryAllowed).
+// nil mode: any mode, never asks. Missing files: domain BO2Files, code 1. More than one usable set and none chosen:
+// domain BO2Files, code 2 (the Game Files screen lets the player choose).
+// Once a game has started, the folder is pinned: one game per process, and its root was fixed when the mode loaded.
+static NSURL *gPinnedGameDirectory;
+static NSURL *GameDirectoryForMode(NSString *mode, NSError **error) {
+    if (gPinnedGameDirectory) return gPinnedGameDirectory;
     NSFileManager *files = NSFileManager.defaultManager;
-    NSURL *assets = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"];
     NSURL *support = [files URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                            appropriateForURL:nil create:YES error:error];
     if (!support) return nil;
-    BOOL imported=[NSUserDefaults.standardUserDefaults boolForKey:@"BO2UseImportedFiles"];
-    if(imported) {
-        assets=BO2ImportFolder(error);
-        if(!assets || !BO2ValidateImportFolder(assets,error))return nil;
+    BO2FilesChoice *choice = BO2ChooseAppGameFiles(mode);
+    if (!choice.folder) {
+        if (error) *error = [NSError errorWithDomain:@"BO2Files" code:choice.needsPick ? 2 : 1
+                                            userInfo:@{NSLocalizedDescriptionKey:choice.problem ?: @"The game files are missing or incomplete."}];
+        return nil;
     }
-    if (![assets checkResourceIsReachableAndReturnError:nil]) {
-        assets = [support URLByAppendingPathComponent:@"BO2GameFiles"];
-        if (![assets checkResourceIsReachableAndReturnError:nil]) {
-            if (error) *error = [NSError errorWithDomain:@"BO2" code:1 userInfo:@{
-                NSLocalizedDescriptionKey:@"Tap Game Files to import your files or download them from Steam."
-            }];
-            return nil;
-        }
-    }
-    NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:assets includingPropertiesForKeys:nil options:0 error:error];
-    if (!entries) return nil;
-    NSURL *root = [support URLByAppendingPathComponent:imported?@"BO2Imported":@"BO2"];
-    if (![files createDirectoryAtURL:[root URLByAppendingPathComponent:@"players"] withIntermediateDirectories:YES
-                           attributes:nil error:error]) return nil;
-    if(imported) {
-        // Do not leave links to files removed from a previous import.
-        NSArray<NSURL *> *oldLinks=[files contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil options:0 error:error];
-        if(!oldLinks)return nil;
-        for(NSURL *oldLink in oldLinks)if([files destinationOfSymbolicLinkAtPath:oldLink.path error:nil])
-            if(![files removeItemAtURL:oldLink error:error])return nil;
-    }
-    for (NSURL *entry in entries) {
-        if ([entry.lastPathComponent.lowercaseString isEqualToString:@"players"]) continue;
-        NSURL *link = [root URLByAppendingPathComponent:entry.lastPathComponent];
-        // iOS may assign a fresh bundle path on update. Replace stale links only.
-        NSString *old = [files destinationOfSymbolicLinkAtPath:link.path error:nil];
-        if ([old isEqualToString:entry.path]) continue;
-        if (old && ![files removeItemAtURL:link error:error]) return nil;
-        if (![files createSymbolicLinkAtURL:link withDestinationURL:entry error:error]) return nil;
+    BO2MoveImportedPlayersIn(BO2GameSetPlaces.app);
+    NSURL *root = [support URLByAppendingPathComponent:@"BO2" isDirectory:YES];
+    if (!BO2BuildGameFolder(root, choice.folder, error)) return nil;
+    static NSString *logged;
+    if (![logged isEqualToString:choice.setIdentifier]) {
+        logged = [choice.setIdentifier copy];
+        fprintf(stderr, "[files] game files: %s (%s)\n", choice.setIdentifier.UTF8String, choice.folder.path.UTF8String);
     }
     return root;
 }
+static NSURL *GameDirectory(NSError **error) { return GameDirectoryForMode(nil, error); }
 
 static UIColor *MenuOrange(void) {
     return [UIColor colorWithRed:1 green:0.50 blue:0.12 alpha:1];
@@ -630,6 +619,10 @@ static NSString *const kMapDownloadText = @"github.com/Liam-McCormack-Github/bo2
     NSTimer *_mapImportTimer;
     SteamInstaller *_installer;
     UIButton *_steamAccount;
+    UIButton *_gameFilesChip;          // top right, left of the Steam chip: opens the Game Files menu
+    NSString *_filesMode;              // FILES-099: the mode waiting for game files (nil: none)
+    void (^_filesRetry)(void);         // what to do once the files are there (start that mode again)
+    NSTimeInterval _downloadAskedAt;   // the player chose Download in the App while signed out; the sign-in finishes it
     BO2SteamLaunch *_steamLaunch;
     BOOL _onlineRequested;
     BO2LocalContent *_customContent;
@@ -776,6 +769,30 @@ static NSString *const kMapDownloadText = @"github.com/Liam-McCormack-Github/bo2
         [title.heightAnchor constraintEqualToConstant:54],
         [_status.heightAnchor constraintEqualToConstant:32]
     ]];
+    // Steam sign-in and Game Files sit top right: the launcher's rows have no room for more chips on a landscape phone.
+    _steamAccount = Chip(@"Sign in to Steam", @"person.crop.circle");
+    _steamAccount.accessibilityIdentifier = @"launcher-steam";
+    [_steamAccount addTarget:self action:@selector(steamAccount) forControlEvents:UIControlEventTouchUpInside];
+    [_steamAccount addTarget:self action:@selector(highlightMode:) forControlEvents:UIControlEventTouchDown];
+    _steamAccount.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_steamAccount];
+    [NSLayoutConstraint activateConstraints:@[
+        [_steamAccount.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [_steamAccount.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
+        [_steamAccount.heightAnchor constraintEqualToConstant:36]
+    ]];
+    // The Game Files menu opens any time from this chip, not only when a mode was chosen without files.
+    _gameFilesChip = Chip(@"Game Files", @"folder");
+    _gameFilesChip.accessibilityIdentifier = @"launcher-gamefiles";
+    [_gameFilesChip addTarget:self action:@selector(gameFilesChip) forControlEvents:UIControlEventTouchUpInside];
+    [_gameFilesChip addTarget:self action:@selector(highlightMode:) forControlEvents:UIControlEventTouchDown];
+    _gameFilesChip.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_gameFilesChip];
+    [NSLayoutConstraint activateConstraints:@[
+        [_gameFilesChip.trailingAnchor constraintEqualToAnchor:_steamAccount.leadingAnchor constant:-8],
+        [_gameFilesChip.centerYAnchor constraintEqualToAnchor:_steamAccount.centerYAnchor],
+        [_gameFilesChip.heightAnchor constraintEqualToConstant:36]
+    ]];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateSteamAccount:)
         name:@"BO2SteamSignInDidChange" object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(steamLibraryPlay:)
@@ -802,6 +819,9 @@ static NSString *const kMapDownloadText = @"github.com/Liam-McCormack-Github/bo2
             for (UIView *chip in ((UIStackView *)row).arrangedSubviews)
                 if ([chip isKindOfClass:UIButton.class]) [buttons addObject:(UIButton *)chip];
     }
+    // The Game Files and Steam chips (top right) come last.
+    if (_gameFilesChip) [buttons addObject:_gameFilesChip];
+    if (_steamAccount) [buttons addObject:_steamAccount];
     return buttons;
 }
 - (void)highlightMode:(UIButton *)button {
@@ -2185,8 +2205,10 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     _uncServerID=nil;_uncPlayerName=nil;_uncPin=nil;_uncLobby=NO;
     _server=nil;
     NSString *mode = sender.accessibilityIdentifier;
-    NSError *problem=nil;
-    if (!GameDirectory(&problem)) { _status.text=problem.localizedDescription; [self steamInstall]; return; }
+    // FILES-107: without files for this mode (or with several sets and none chosen) the Game Files screen opens, and the
+    // choice goes on by itself once the files are there.
+    __weak ModePicker *weakSelf = self;
+    if (![self gameFolderForMode:mode retry:^{ [weakSelf choose:sender]; }]) return;
     if ([mode isEqual:@"sps"]) {
         [self startLocal:mode];
         return;
@@ -2229,17 +2251,10 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     if(BO2GameDownload.running){ [BO2GameDownload cancel]; return; }
     NSString *origin=[NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
     UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Game Files"
-        message:@"Import: copy your extracted game files into Files â†’ On My iPhone â†’ BlackOpsII â†’ GameFiles, then choose Use Imported Files. Keep zone directly inside GameFiles."
+        message:@"Game files live in Files > On My iPhone > BlackOpsII > GameFiles, one folder per set. Choose which set to use, or download the game from Steam."
         preferredStyle:UIAlertControllerStyleAlert];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Use Imported Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-        NSError *error=nil;NSURL *folder=BO2ImportFolder(&error);
-        if(!folder || !BO2ValidateImportFolder(folder,&error)){self->_status.text=error.localizedDescription;return;}
-        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"BO2UseImportedFiles"];
-        self->_status.text=@"Imported folder selected. Choose a mode to play. Steam sign-in is still required. Complete game files are needed for that mode.";
-    }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Use Bundled or Downloaded Files" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
-        [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"BO2UseImportedFiles"];
-        self->_status.text=@"Using bundled or downloaded game files.";
+    [menu addAction:[UIAlertAction actionWithTitle:@"Game File Sets" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){
+        dispatch_async(dispatch_get_main_queue(),^{ [self presentGameFilesForMode:nil sentence:[self gameFilesSentence] retry:nil]; });
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Download from Steam" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self steamDownload]; }]];
     [self addModActionsToMenu:menu];
@@ -2247,6 +2262,79 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         [menu addAction:[UIAlertAction actionWithTitle:@"Private Library" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self libraryInstall]; }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:menu animated:YES completion:nil];
+}
+// One sentence for the Game Files screen opened without a mode waiting: which modes have files on this iPhone.
+- (NSString *)gameFilesSentence {
+    NSMutableArray *built=[NSMutableArray array];
+    for(NSString *mode in @[@"sps",@"mps",@"zms"])if(Modes()[mode])[built addObject:mode];
+    NSMutableArray *names=[NSMutableArray array];
+    for(NSString *mode in BO2ReadyModes(built))[names addObject:Modes()[mode]];
+    return names.count?[NSString stringWithFormat:@"The game files are on this iPhone and ready for %@.",[names componentsJoinedByString:@", "]]
+                      :@"The game files are not on this iPhone yet.";
+}
+- (void)gameFilesChip {
+    if (self.presentedViewController) return;
+    [self steamInstall];   // a download in progress is paused by this tap, as before
+}
+// The mode's game folder, or nil after the Game Files screen was opened with one sentence about what is missing.
+- (NSURL *)gameFolderForMode:(NSString *)mode retry:(void (^)(void))retry {
+    NSError *problem=nil;
+    NSURL *folder=GameDirectoryForMode(mode,&problem);
+    if (folder) return folder;
+    _status.text=problem.localizedDescription;
+    if ([problem.domain isEqual:@"BO2Files"]) [self presentGameFilesForMode:mode sentence:problem.localizedDescription retry:retry];
+    return nil;
+}
+// The Game Files screen. mode != nil: that mode was chosen and its files are missing; the screen watches the folder and the
+// game starts as soon as the files are there (a copy from a PC) or when the in-app download ends.
+- (void)presentGameFilesForMode:(NSString *)mode sentence:(NSString *)sentence retry:(void (^)(void))retry {
+    if(_installer || _started || _checking || self.presentedViewController) return;
+    BO2GameFilesController *screen=[BO2GameFilesController new];
+    screen.message=sentence;
+    screen.pendingMode=mode;
+    screen.probe=^BO2FilesChoice *{ return BO2ChooseAppGameFiles(mode); };
+    NSMutableArray *built=[NSMutableArray array];
+    for(NSString *m in @[@"sps",@"mps",@"zms"])if(Modes()[m])[built addObject:m];
+    screen.modes=built;
+    screen.modalPresentationStyle=UIModalPresentationFullScreen;
+    _filesMode=mode;
+    _filesRetry=retry;
+    __weak ModePicker *weak=self;
+    screen.onAction=^(NSString *action){
+        ModePicker *picker=weak;
+        if(!picker)return;
+        if([action isEqual:@"download"]) [picker downloadInApp];
+        else if([action isEqual:@"ready"]){
+            void (^go)(void)=picker->_filesRetry;
+            picker->_filesRetry=nil;
+            if(go)go();
+        } else picker->_filesRetry=nil;   // closed
+    };
+    [self presentViewController:screen animated:YES completion:nil];
+}
+// Download in the App: signed in it starts at once; signed out it opens the sign-in and starts when the sign-in is done.
+- (void)downloadInApp {
+    if(_installer || _started || _checking || BO2GameDownload.running) return;
+    if(![BO2SteamSignIn accountName].length){
+        _downloadAskedAt=NSDate.timeIntervalSinceReferenceDate;
+        _status.text=@"Sign in to Steam to download the game files.";
+        [BO2SteamSignIn presentFromViewController:self];
+        return;
+    }
+    _downloadAskedAt=0;
+    // The sign-in sheet may still be closing: an alert cannot be presented over it, so start without the question then.
+    if(self.presentedViewController) [self beginSteamDownload];
+    else [self steamDownload];
+}
+// The download ended (finished, paused or failed): when the mode that was waiting has its files now, it starts.
+- (void)downloadEnded {
+    void (^go)(void)=_filesRetry;
+    if(!go || _started || _checking || self.presentedViewController) return;
+    if(!BO2GameDownload.lastRunSucceeded) return;   // paused or failed: a paused run can leave files at full size with holes
+    NSError *problem=nil;
+    if(!GameDirectoryForMode(_filesMode,&problem)) return;   // paused or failed: the message stays on screen
+    _filesRetry=nil;
+    go();
 }
 - (void)showMods {
     if (_installer || _started || _checking || self.presentedViewController) return;
@@ -2437,9 +2525,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
     // Installed files are checked in place and any that differ from Steam's are replaced, so ask first.
-    NSURL *support=[NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
-                                              appropriateForURL:nil create:NO error:nil];
-    if(![[support URLByAppendingPathComponent:@"BO2GameFiles"] checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
+    if(![BO2SteamDownloadFolder() checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
     UIAlertController *ask=[UIAlertController alertControllerWithTitle:@"Check game files with Steam?"
         message:@"Download missing DLC owned by your signed-in Steam account and check existing game files. Files that already match are kept; files that differ from Steam's copy are replaced."
         preferredStyle:UIAlertControllerStyleAlert];
@@ -2452,7 +2538,9 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     __weak ModePicker *weakSelf=self;
     [BO2GameDownload startWithStatus:^(NSString *text,BOOL done){
         ModePicker *picker=weakSelf;
-        if(picker) picker->_status.text=text;
+        if(!picker)return;
+        picker->_status.text=text;
+        if(done)[picker downloadEnded];
     }];
 }
 - (void)libraryInstall {
@@ -2471,6 +2559,11 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 - (void)updateSteamAccount:(NSNotification *)notification {
     // Show only whether a session exists. The account name stays off the screen.
     BOOL signedIn = [BO2SteamSignIn accountName].length > 0;
+    if (signedIn && _downloadAskedAt > 0) {
+        BOOL fresh = NSDate.timeIntervalSinceReferenceDate - _downloadAskedAt < 900;
+        _downloadAskedAt = 0;
+        if (fresh) dispatch_async(dispatch_get_main_queue(), ^{ [self downloadInApp]; });
+    }
     _steamAccount.configuration = signedIn
         ? ChipLook(@"Steam · Signed in", @"checkmark.circle.fill", [UIColor colorWithRed:0.45 green:0.85 blue:0.5 alpha:1])
         : ChipLook(@"Sign in to Steam", @"person.crop.circle", nil);
@@ -2500,9 +2593,9 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 - (void)startSteam:(NSString *)mode online:(BOOL)online {
     if (_installer || _started || _checking || !Modes()[mode]) return;
     if (BO2GameDownload.running) { _status.text=@"Game files are still downloading. Tap Game Files to pause."; return; }
-    NSError *error = nil;
-    NSURL *assets = GameDirectory(&error);
-    if (!assets) { _status.text = error.localizedDescription; return; }
+    __weak ModePicker *weakSelf = self;
+    NSURL *assets = [self gameFolderForMode:mode retry:^{ [weakSelf startSteam:mode online:online]; }];
+    if (!assets) return;
     NSURL *receiptURL = [NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"];
     NSDictionary *receipt = receiptURL ? [NSDictionary dictionaryWithContentsOfURL:receiptURL] : nil;
     _checking = YES;
@@ -2527,7 +2620,11 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
     if (_installer || _started || !Modes()[mode]) return;
     if (BO2GameDownload.running) { _status.text=@"Game files are still downloading. Tap Game Files to pause."; return; }
     NSError *error = nil;
-    NSURL *game = _steamLaunch ? [NSURL fileURLWithPath:_steamLaunch.gameDirectory isDirectory:YES] : GameDirectory(&error);
+    if (!_steamLaunch) {
+        __weak ModePicker *weakSelf = self;
+        if (![self gameFolderForMode:mode retry:^{ [weakSelf start:mode]; }]) return;
+    }
+    NSURL *game = _steamLaunch ? [NSURL fileURLWithPath:_steamLaunch.gameDirectory isDirectory:YES] : GameDirectoryForMode(mode, &error);
 
     BO2LocalContent *content=_customContent;
     _customContent=nil;
@@ -2571,6 +2668,8 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         [NSString stringWithFormat:@"%@.framework/%@",mode,mode]];
     void *handle = dlopen(library.fileSystemRepresentation, RTLD_NOW|RTLD_LOCAL);
     if (!handle) { _status.text = [NSString stringWithUTF8String:dlerror()]; return; }
+    // FILES-107: the runtime fixed its root when the mode loaded; later lookups (Steam switch, UNC, mods) keep this set.
+    if (!gPinnedGameDirectory) gPinnedGameDirectory = GameDirectoryForMode(mode, NULL);
     // A Zombies runtime without the hand-registration entries (bo2_zm_prepare_hijacked_*) loads the imported map's own
     // unsigned fastfiles (UnsignedZone.cpp) and takes its compiled gameplay scripts by name from BO2_LOCAL_SCRIPTS.
     const BOOL hijackedMap=[content.zombiesMap isKindOfClass:BO2CustomMap.class];
@@ -2910,6 +3009,10 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 @implementation GameApp
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)options {
     BO2RL_Launch();   // this session's own log file, lifecycle, thermal state, network, heartbeat
+    // FILES-107: one visible folder. The Steam download moves out of hidden Application Support (one rename), and a PC copy
+    // put straight into GameFiles becomes the set "PC copy".
+    BO2MigrateHiddenGameFiles();
+    BO2MoveFlatCopyIn(BO2GameSetPlaces.app);
     // Game audio should play with the ring switch on silent, as other games do.
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];

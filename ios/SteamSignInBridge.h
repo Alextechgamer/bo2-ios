@@ -11,6 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Downloads the signed-in account's own game files from Steam's content servers.
 @interface BO2GameDownload : NSObject
 @property(class, nonatomic, readonly, getter=isRunning) BOOL running;
+// YES only when the last run finished completely (not paused, not failed).
+@property(class, nonatomic, readonly) BOOL lastRunSucceeded;
 // The block runs on the main queue; done is YES for the last message of a run.
 + (void)startWithStatus:(void (^)(NSString *text, BOOL done))status;
 + (void)cancel;
