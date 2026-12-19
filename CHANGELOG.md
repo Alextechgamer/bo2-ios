@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.8.23 (December 2026)
+
+Brings the launcher's game-file handling of the project's 0.8.22 and 0.8.23 releases into the kit (0.8.22 is folded in here; it had
+no kit release of its own). Like 0.8.21 it ships no app: each player builds their own from their own Steam copy.
+
+### What is new for players
+
+- **One Game Files folder.** Everything lives in **Files > On My iPhone > BlackOpsII > GameFiles**. The in-app Steam download is the set
+  `GameFiles/Steam`; a copy from a PC is any other folder there (a copy put straight into `GameFiles` moves once into `PC copy`).
+  An older build's hidden download folder moves to `GameFiles/Steam` with one rename on first launch (no copy, no extra space).
+- **Sets of game files, with a picker.** **Game Files > Game File Sets** lists every set with one line per mode and per DLC pack. With
+  more than one usable set the app asks which to use and remembers the choice. A build that carries the files no longer always wins.
+- **Saves are shared.** The game always runs from one folder in the app's own storage with the real `players` folder in it (saves,
+  stats, settings); sets only supply the game files. Switching sets keeps your saves. Saves of the earlier import folder move over when
+  the new folder has none.
+- **Extra PC files are ignored.** Only the names the game reads are linked from a set (`zone`, `sound`, `video`, `mods`, `usermaps`, the
+  localization lists, `codlogo.bmp`, the PC executables and DLLs); `Plugins`, `data`, `.ini` files and installers are never seen by the game.
+- **A copy that is still running is left alone.** A set being copied into is shown as "still copying" and is not used or changed until it
+  settles. A copy one folder too deep, or with the wrong letter case, is fixed by renaming inside the set.
+- **DLC lines.** Each set shows one line per DLC pack: files here, owned, playable. A pack unlocks when you **own it and its files are
+  there**. Outside a Steam session only Nuketown 2025 is offered. Zombies packs are recognised by `dlczmN_load_zm.ff` and, when the
+  game's runtime accepts it, the older name `dlcN_load_zm.ff` (see the next section).
+- **Launcher chips.** **Sign in to Steam** and **Game Files** sit at the top right of the launcher.
+
+### For people who build
+
+- New launcher sources: `ios/GameFileSets.{h,m}` (sets, status, DLC lines, choice, migration), `ios/GameFileCheck.{h,m}` (the file-list
+  model they use) and `ios/GameFileCheckView.{h,m}` (the sets screen). `ios/GameFileImport.{h,m}` and `ios/InstalledContent.h` grew with
+  them. `ios/package_game.py` builds and stages all of them and sets the app version to 0.8.23.
+- `ios/tests/GameFileSetsTests.m` and `ios/tests/run_gamefilesets_tests.sh` test the sets on fake files in a temporary folder (macOS,
+  Foundation only); the runner also builds `GameFileImportTests.m`.
+- `BO2_RUNTIME_DLCZM_NAMES` (`ios/InstalledContent.h`, default 0) says whether the game's runtime also accepts `dlcN_load_zm.ff`
+  for Zombies packs. It is 0 here because this kit's runtime patch does not change the DLC table; build the launcher with
+  `-DBO2_RUNTIME_DLCZM_NAMES=1` once the runtime does, so the screen and the game agree.
+- The kit has no `GameFileCatalog.json` (a list of file names, sizes and checksums made from Steam's depot data), so a set is judged by
+  the older rule: a `zone` folder with at least one non-empty `.ff` file. With such a list the screen would also name the missing files.
+
+### Not in the kit
+
+As for 0.8.21; the sets screen above lists, chooses and downloads, but the screen that checks files against a list of checksums and repairs a PC copy is still not in the kit. The runtime changes of the project's 0.8.23 (graphics and sound caches, the DLC table that accepts the Zombies load file
+names, extra translated code addresses) are against bo2-mac's runtime, not the launcher, and are not part of this change.
+
 ## 0.8.21 (December 2026)
 
 This release brings the build kit up to the fixes and improvements of the 0.8.x line that **can be built from your own

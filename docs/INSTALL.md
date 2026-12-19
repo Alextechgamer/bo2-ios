@@ -200,25 +200,38 @@ Installing over an existing copy keeps its game data and saves. Deleting the app
    - **Multiplayer** asks for **Play Online with Steam** or **Play Local**.
    - **Join Private Server** connects to a LAN-mode server by address. See [PRIVATE-SERVERS.md](PRIVATE-SERVERS.md) for hosting one.
 
-## Download the game files
+## Game files
+
+All game files live in **one visible folder**: **Files > On My iPhone > BlackOpsII > GameFiles** (the app's `Documents/GameFiles`). Each **set** of game files is one folder inside it. The app creates the folder when it first opens.
+
+- **Steam** is the set the in-app download fills.
+- Any other folder you put there (for example `PC copy`) is a set of its own. If you copy a Black Ops II installation straight into `GameFiles` (so that `zone` sits directly in it), the app moves it once into `GameFiles/PC copy`.
+- A build made with `GAME_ZIP` carries one more set, **Built into the app**.
+
+When more than one set can run the mode you choose, a screen opens and you pick one; the app remembers it. Tap **Game Files > Game File Sets** at any time to see every set with one line per mode (complete, or what is missing), one line per DLC pack, and to change the choice. Saves and settings stay the same whichever set you use: the game always runs from one folder in the app's own storage, with the saves in it, and only links to the few names it needs from the chosen set. Anything else in a set (`Plugins`, `data`, `.ini` files, installers) is ignored, so extra PC files do no harm.
+
+### Download the game files
 
 If the app was built without `GAME_ZIP`, it has no game files yet.
 
 1. Sign in to Steam (above).
-2. Tap **Game Files**. The app asks Steam for the Campaign, Multiplayer and Zombies files your account owns and downloads them from Steam's content servers into its own storage: the base game in English, plus the DLC your account owns (0.8.21; the Windows installer files are skipped). Allow well over 10 GB, more with DLC; the size has not been measured. The line under the cards shows the mode, the percentage and the speed.
+2. Tap **Game Files > Download from Steam** (on the sets screen, **Download in the App** does the same). The app asks Steam for the Campaign, Multiplayer and Zombies files your account owns and downloads them from Steam's content servers into `GameFiles/Steam`: the base game in English, plus the DLC your account owns (the Windows installer files are skipped). Allow well over 10 GB, more with DLC; the size has not been measured. The line under the cards shows the mode, the percentage and the speed.
 3. Keep the app open and the phone on Wi-Fi and power. Tapping **Game Files** again pauses; so does leaving the app. Tap it once more to carry on: finished parts are kept and checked, not downloaded again.
 4. When it says **Game files and owned DLC installed**, pick a mode.
 
-Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs.
+Steam only hands the files to an account that owns the game. Nothing is downloaded from anywhere else, and the files are stored as Steam delivers them. Tapping **Game Files** on an app that already has downloaded files asks first, then checks them against Steam and replaces any file that differs. An older build kept the download in a hidden folder; the first launch of this one moves it to `GameFiles/Steam` with one rename (nothing is copied, so no extra space is needed). If that rename fails, the old folder stays in use as a set called **Steam download (old place)**.
 
-## Import files without downloading
+### Copy files from a PC
 
-1. Open the app once to create its folder. In **Files > On My iPhone > BlackOpsII > GameFiles**, copy the extracted contents of your own Black Ops II installation. Finder file sharing can also copy them into the app's Documents folder.
-2. Put `zone` directly inside `GameFiles`, alongside the rest of the installation's files and folders. Preserve subfolders and names. Extract ZIP archives first; do not leave an extra parent installation folder around the contents.
-3. In the launcher, tap **Game Files > Use Imported Files**, then select a mode. This uses the files in place without another large copy. Steam sign-in and ownership checks still apply.
-4. To return to your previous source, choose **Game Files > Use Bundled or Downloaded Files**. The Steam download option remains available and does not overwrite the import folder.
+1. In **Files > On My iPhone > BlackOpsII > GameFiles**, make a folder for the set (any name except `Steam`) and copy the extracted contents of your own Black Ops II installation into it. Finder or Apple Devices file sharing can also copy them into the app's Documents folder. Extract ZIP archives first; do not leave an extra parent folder around the contents (a copy one folder too deep, or with the wrong letter case, is fixed by renaming inside the set; nothing is overwritten or deleted).
+2. Keep `zone` directly inside the set's folder, alongside the rest of the installation, and keep subfolders and names as they are.
+3. Tap **Game Files > Game File Sets**. A set is listed as soon as the folder exists; while a copy is still running its line says so and the app does not use it yet. Tap the set to use it, or pick a mode and let the screen start the game by itself when the files are complete.
 
-The importer checks the basic folder layout, not every file or checksum. Copy all assets needed for the selected mode, maps and language. Importing assets does not replace the signed game frameworks built into the app. Do not modify the folder while playing. The app keeps player saves separately; deleting the app also removes its imported files and saves.
+The app checks that the files each mode needs are there and not empty. It does not compare checksums. Copy everything the mode needs, including the maps and the language. Importing files does not replace the signed game frameworks built into the app. Do not modify a set while playing. Deleting the app also removes its game files and saves.
+
+### DLC maps
+
+The sets screen shows one line per DLC pack for each set. A pack is unlocked in the game when **you own it and its files are in the set**: Steam ownership alone, or files alone, unlock nothing. Ownership is only known in a Steam session; outside one, only Nuketown 2025 is offered. Multiplayer packs count on their `dlcN_load_mp.ff` file and Zombies packs on `dlczmN_load_zm.ff`, or on the older name `dlcN_load_zm.ff` when the game's runtime accepts it (this kit's lines follow the older rule, see the [changelog](../CHANGELOG.md#0823-december-2026)).
 
 ## Controls
 

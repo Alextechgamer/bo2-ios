@@ -17,7 +17,7 @@ The statically recompiled game from [bo2-mac](https://github.com/adrbn/bo2-mac),
 ![status: experimental](https://img.shields.io/badge/status-experimental-f4f1ea?style=flat-square&labelColor=0b0b0c)
 
 <sub>[Abstract](#abstract) · [Controls](#controls) · [Repository](#repository) · [Legal](#legal)</sub><br>
-<sub>Experimental, kit release 0.8.21, updated 2026-12-16 · tried on one iPhone 17 Pro Max and the iOS 26 simulator</sub>
+<sub>Experimental, kit release 0.8.23, updated 2026-12-19 · tried on one iPhone 17 Pro Max and the iOS 26 simulator</sub>
 
 </div>
 
@@ -55,6 +55,13 @@ crossplay are still in development.
 
 Because iOS forbids JIT, the static translation is what makes this possible at all: the app is ordinary signed
 ARM64 code.
+
+## What's new in 0.8.23
+
+One **GameFiles** folder in the Files app now holds every set of game files (the Steam download in `GameFiles/Steam`, a copy from a PC in
+a folder of its own). **Game Files** lists the sets, shows what each is missing, and the app remembers the one you pick. Saves are shared
+between sets, extra PC files in a set are ignored, and DLC packs show whether their files are there and whether your account owns them.
+See [docs/INSTALL.md](docs/INSTALL.md#game-files) and [CHANGELOG.md](CHANGELOG.md).
 
 ## What's new in 0.8.21
 
