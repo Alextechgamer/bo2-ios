@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Game Files** can open and check a copy of your Steam installation transferred from a PC. It repairs common folder nesting and capitalization problems and keeps the existing Steam download option.
+- Multiplayer builds can apply the scorestreak match-rules fix when the builder supplies a compiled script. See [the installation guide](docs/INSTALL.md#multiplayer-scorestreak-rules).
+- The Multiplayer build translates six more blocks that used the interpreter in the V8 iPhone profile.
+- Owned Zombies DLC is recognized by its Zombies load-zone filename. Multiplayer load zones qualify for Multiplayer packs.
+
 ## 0.8.21 (December 2026)
 
 This release brings the build kit up to the fixes and improvements of the 0.8.x line that **can be built from your own

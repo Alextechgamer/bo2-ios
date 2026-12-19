@@ -1,5 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <AVFAudio/AVFAudio.h>
+#import "GameFileCheck.h"
+#import "GameFileCheckView.h"
 #import "SteamInstaller.h"
 #import "SteamSignInBridge.h"
 #import "TouchOverlay.h"
@@ -123,28 +125,34 @@ static void ConfigureRuntime(NSString *mode) {
     }
 }
 
-// Keep game assets in the sealed bundle, with a writable players directory
-// beside links to the immutable files. The guest sees a normal install tree.
-static NSURL *GameDirectory(NSError **error) {
+// Keep saves beside a writable view of whichever game folder this mode uses.
+static NSURL *GameDirectory(NSString *mode, NSError **error) {
     NSFileManager *files = NSFileManager.defaultManager;
-    NSURL *assets = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"];
     NSURL *support = [files URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
                            appropriateForURL:nil create:YES error:error];
     if (!support) return nil;
-    if (![assets checkResourceIsReachableAndReturnError:nil]) {
-        assets = [support URLByAppendingPathComponent:@"BO2GameFiles"];
-        if (![assets checkResourceIsReachableAndReturnError:nil]) {
-            if (error) *error = [NSError errorWithDomain:@"BO2" code:1 userInfo:@{
-                NSLocalizedDescriptionKey:@"Sign in to Steam, then tap Game Files to download your game."
-            }];
-            return nil;
-        }
+    BO2FilesChoice *choice = BO2ChooseAppGameFiles(mode);
+    if (!choice.folder) {
+        if (error) *error = [NSError errorWithDomain:@"BO2Files" code:1 userInfo:@{
+            NSLocalizedDescriptionKey:choice.problem ?: @"Open Game Files to add your files."
+        }];
+        return nil;
     }
+    NSURL *assets = choice.folder;
     NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:assets includingPropertiesForKeys:nil options:0 error:error];
     if (!entries) return nil;
     NSURL *root = [support URLByAppendingPathComponent:@"BO2"];
     if (![files createDirectoryAtURL:[root URLByAppendingPathComponent:@"players"] withIntermediateDirectories:YES
                            attributes:nil error:error]) return nil;
+    // Drop links that do not exist in the newly selected source without touching the saves.
+    NSArray<NSURL *> *links = [files contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil options:0 error:error];
+    if (!links) return nil;
+    NSSet *names = [NSSet setWithArray:[entries valueForKey:@"lastPathComponent"]];
+    for (NSURL *link in links) {
+        if (![names containsObject:link.lastPathComponent] &&
+            [files destinationOfSymbolicLinkAtPath:link.path error:nil] &&
+            ![files removeItemAtURL:link error:error]) return nil;
+    }
     for (NSURL *entry in entries) {
         if ([entry.lastPathComponent.lowercaseString isEqualToString:@"players"]) continue;
         NSURL *link = [root URLByAppendingPathComponent:entry.lastPathComponent];
@@ -607,17 +615,33 @@ static void EndRunLog(void) {
     if(_installer || _started || _checking) return;
     // A second tap pauses a running download; finished parts are kept.
     if(BO2GameDownload.running){ [BO2GameDownload cancel]; return; }
-    if([NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"].hasDirectoryPath &&
-       [[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"] checkResourceIsReachableAndReturnError:nil]){
-        _status.text=@"This app already contains its game files."; return;
-    }
-    NSString *origin=[NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
-    if(![origin isKindOfClass:NSString.class] || !origin.length){ [self steamDownload]; return; }
-    UIAlertController *menu=[UIAlertController alertControllerWithTitle:@"Game Files" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Download from Steam" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self steamDownload]; }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Private Library" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self libraryInstall]; }]];
-    [menu addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:menu animated:YES completion:nil];
+    [self showGameFilesForMode:nil message:@"Use Steam or copy your game folder from a PC." retry:nil];
+}
+- (void)showGameFilesForMode:(NSString *)mode message:(NSString *)message retry:(void (^)(void))retry {
+    if (self.presentedViewController) return;
+    BO2ImportFolder(nil);
+    BO2GameFilesController *screen = [BO2GameFilesController new];
+    screen.modalPresentationStyle = UIModalPresentationFullScreen;
+    screen.message = message;
+    screen.pendingMode = mode;
+    screen.probe = ^BO2FilesChoice *{ return BO2ChooseAppGameFiles(mode); };
+    NSString *origin = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
+    screen.privateLibraryAvailable = [origin isKindOfClass:NSString.class] && origin.length;
+    screen.pcCopySelectable = ![[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"
+        isDirectory:YES] checkResourceIsReachableAndReturnError:nil];
+    screen.modes = Modes().allKeys;
+    __weak ModePicker *weakSelf = self;
+    screen.onAction = ^(NSString *action) {
+        if ([action isEqualToString:@"download"]) [weakSelf steamDownload];
+        else if ([action isEqualToString:@"library"]) [weakSelf libraryInstall];
+        else if ([action isEqualToString:@"pc"]) {
+            BO2PreferPCGameFiles();
+            ModePicker *picker = weakSelf;
+            if (picker) picker->_status.text = @"PC copy selected. Choose a mode to play.";
+        }
+        else if (retry && [action isEqualToString:@"ready"]) retry();
+    };
+    [self presentViewController:screen animated:YES completion:nil];
 }
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
@@ -684,8 +708,14 @@ static void EndRunLog(void) {
     if (_installer || _started || _checking || !Modes()[mode]) return;
     if (BO2GameDownload.running) { _status.text=@"Game files are still downloading. Tap Game Files to pause."; return; }
     NSError *error = nil;
-    NSURL *assets = GameDirectory(&error);
-    if (!assets) { _status.text = error.localizedDescription; return; }
+    NSURL *assets = GameDirectory(mode, &error);
+    if (!assets) {
+        _status.text = error.localizedDescription;
+        __weak ModePicker *weakSelf = self;
+        if ([error.domain isEqualToString:@"BO2Files"])
+            [self showGameFilesForMode:mode message:error.localizedDescription retry:^{ [weakSelf startSteam:mode online:online]; }];
+        return;
+    }
     NSURL *receiptURL = [NSBundle.mainBundle URLForResource:@"SteamOwnership" withExtension:@"plist"];
     NSDictionary *receipt = receiptURL ? [NSDictionary dictionaryWithContentsOfURL:receiptURL] : nil;
     _checking = YES;
@@ -709,13 +739,23 @@ static void EndRunLog(void) {
     if (_installer || _started || !Modes()[mode]) return;
     if (BO2GameDownload.running) { _status.text=@"Game files are still downloading. Tap Game Files to pause."; return; }
     NSError *error = nil;
-    NSURL *game = _steamLaunch ? [NSURL fileURLWithPath:_steamLaunch.gameDirectory isDirectory:YES] : GameDirectory(&error);
-    if (!game) { _status.text = error.localizedDescription; return; }
+    NSURL *game = _steamLaunch ? [NSURL fileURLWithPath:_steamLaunch.gameDirectory isDirectory:YES] : GameDirectory(mode, &error);
+    if (!game) {
+        _status.text = error.localizedDescription;
+        __weak ModePicker *weakSelf = self;
+        if ([error.domain isEqualToString:@"BO2Files"])
+            [self showGameFilesForMode:mode message:error.localizedDescription retry:^{ [weakSelf start:mode]; }];
+        return;
+    }
     NSURL *sections = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:
         [NSString stringWithFormat:@"Modes/%@/%@",mode,_server ? @"pluto_pe_sections.bin" : @"pe_sections.bin"]];
     if (![sections checkResourceIsReachableAndReturnError:&error]) { _status.text = error.localizedDescription; return; }
     setenv("BO2_GAME_DIR",game.fileSystemRepresentation,1);
     ConfigureRuntime(mode);
+    if ([mode isEqualToString:@"mps"] && !getenv("BO2_MATCH_RULES")) {
+        NSURL *rules = [NSBundle.mainBundle URLForResource:@"match-rules" withExtension:@"gsc" subdirectory:@"Modes/mps"];
+        if (rules) setenv("BO2_MATCH_RULES", rules.fileSystemRepresentation, 1);
+    }
     BOOL assist = !_server && ([mode isEqualToString:@"mps"] || [mode isEqualToString:@"zms"]);
     setenv("BO2_CONTROLLER_ASSIST", assist ? "1" : "0", 1);
     if (setenv("BO2_DW_TRANSPORT","local",1)) { _status.text=@"Could not configure game networking."; return; }

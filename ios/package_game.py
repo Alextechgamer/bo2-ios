@@ -27,10 +27,12 @@ def command(*args):
 
 
 def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin, lan_root, private_server,
-            unsigned=False, shell_only=False, modes=ALL_MODES):
+            unsigned=False, shell_only=False, modes=ALL_MODES, game_file_catalog=None, mp_match_rules=None):
     MODES = tuple(mode for mode in ALL_MODES if mode in modes)
     if not MODES:
         raise ValueError("No game mode to package")
+    if mp_match_rules and ("mps" not in MODES or not 0 < mp_match_rules.stat().st_size <= 1024 * 1024):
+        raise ValueError("MP match rules require Multiplayer and a compiled script of at most 1 MiB")
     root, out, work = root.resolve(), out.resolve(), work.resolve()
     src = Path(__file__).resolve().parent
     # Require the linked game binary and generated memory sections of every listed mode before packaging.
@@ -58,8 +60,10 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
                   SWIFT_VERSION="5.0",SWIFT_OBJC_BRIDGING_HEADER="SwiftBridge.h")
     settings.update(dict(CODE_SIGNING_ALLOWED="NO") if unsigned else
                     dict(DEVELOPMENT_TEAM=team,CODE_SIGN_STYLE="Automatic"))
+    file_sources = ("GameFileCheck", "GameFileCheckView", "GameFileImport")
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
-                 sources=["FullGame.m","TouchOverlay.m","SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
+                 sources=["FullGame.m","TouchOverlay.m",*[name+".m" for name in file_sources],
+                          "SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
                  dependencies=[{"sdk":"AuthenticationServices.framework"},{"sdk":"AVFAudio.framework"},
                                {"sdk":"liblzma.tbd"},{"sdk":"libz.tbd"},
                                {"sdk":"CoreMotion.framework"},{"sdk":"GameController.framework"}],settings={"base":settings})})
@@ -79,6 +83,9 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             if shutil.disk_usage(work).free < total+2*1024**3:
                 raise RuntimeError("Insufficient space to stage the complete game on the selected volume")
         shutil.copyfile(src/"FullGame.m",stage/"FullGame.m")
+        for name in file_sources:
+            for suffix in (".h", ".m"):
+                shutil.copyfile(src/(name+suffix), stage/(name+suffix))
         shutil.copyfile(src/"SteamInstaller.h",stage/"SteamInstaller.h")
         for name in ("TouchOverlay.h","TouchOverlay.m","BO2FrameCap.h","BO2TouchSprint.h","RunLogs.h","RunMemory.h"):
             shutil.copyfile(src/name,stage/name)
@@ -141,6 +148,8 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         if shaders.is_file():
             shutil.copyfile(shaders, app/shaders.name)
         if game: game.extractall(app/"Game")
+        shutil.copyfile(game_file_catalog or src/"GameFileCatalog.json", app/"GameFileCatalog.json")
+        if mp_match_rules: shutil.copyfile(mp_match_rules, app/"Modes/mps/match-rules.gsc")
         write_catalog(app, root, MODES)
         if not unsigned:
             command("codesign","--force","--sign",identity,"--entitlements",ent,app)
@@ -174,7 +183,9 @@ if __name__=="__main__":
     p.add_argument("--modes", nargs="+", choices=ALL_MODES, default=list(ALL_MODES),
                    help="The modes to put in the app; each one listed must be linked")
     p.add_argument("--private-server", type=IPv4Address, help="Private IPv4 gateway preset for the Join menu and USB fallback")
+    p.add_argument("--game-file-catalog", type=Path, help="Optional GameFileCatalog.json for checking your PC copy")
+    p.add_argument("--mp-match-rules", type=Path, help="Your compiled Multiplayer match-rules script")
     a=p.parse_args()
     if not a.unsigned and not a.team: p.error("--team is required unless --unsigned")
     package(a.root,a.game_zip,a.output,a.team,a.work,a.bundle_id,a.receipt,a.library_origin,a.lan_root,a.private_server,
-            a.unsigned,a.shell_only,a.modes)
+            a.unsigned,a.shell_only,a.modes,a.game_file_catalog,a.mp_match_rules)

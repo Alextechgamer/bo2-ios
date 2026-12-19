@@ -1,0 +1,27 @@
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -2311,11 +2311,15 @@
+ static bool steam_dlc_answer(uint32_t id, bool owned, bool installed) {
+-    static const struct { uint32_t id; const char* mp; const char* zm; } kPacks[] = {
+-        {219097u, "dlc1_load_mp.ff", "dlc1_load_zm.ff"}, {219098u, "dlc2_load_mp.ff", "dlc2_load_zm.ff"},
+-        {219101u, "dlc3_load_mp.ff", "dlc3_load_zm.ff"}, {219103u, "dlc4_load_mp.ff", "dlc4_load_zm.ff"},
+-        // Zombies asks its own five ids (simulator, ZM start): the packs in the same order, dlc0 = 219092 (the Nuketown pack)
+-        {219092u, "dlc0_load_mp.ff", "dlc0_load_zm.ff"}, {219096u, "dlc1_load_mp.ff", "dlc1_load_zm.ff"},
+-        {219099u, "dlc2_load_mp.ff", "dlc2_load_zm.ff"}, {219102u, "dlc3_load_mp.ff", "dlc3_load_zm.ff"},
+-        {219104u, "dlc4_load_mp.ff", "dlc4_load_zm.ff"}};
++    static const struct { uint32_t id; const char* zone; const char* alternate; } kPacks[] = {
++        {219097u, "dlc1_load_mp.ff", nullptr}, {219098u, "dlc2_load_mp.ff", nullptr},
++        {219101u, "dlc3_load_mp.ff", nullptr}, {219103u, "dlc4_load_mp.ff", nullptr},
++        {219092u, "dlczm0_load_zm.ff", "dlc0_load_zm.ff"}, {219096u, "dlczm1_load_zm.ff", "dlc1_load_zm.ff"},
++        {219099u, "dlczm2_load_zm.ff", "dlc2_load_zm.ff"}, {219102u, "dlczm3_load_zm.ff", "dlc3_load_zm.ff"},
++        {219104u, "dlczm4_load_zm.ff", "dlc4_load_zm.ff"}};
+     bool files = false, pack = false;
+-    for (const auto& k : kPacks) if (k.id == id) { pack = true; files = steam_dlc_zone_present(k.mp) || steam_dlc_zone_present(k.zm); }
++    for (const auto& k : kPacks) {
++        if (k.id != id) continue;
++        pack = true;
++        files = steam_dlc_zone_present(k.zone) || (k.alternate && steam_dlc_zone_present(k.alternate));
++        break;
++    }
+     const bool by_ownership = owned && id != 219091u && !bo2_env_on("BO2_DLC_INSTALLED_ONLY") && (!pack || files);

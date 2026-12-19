@@ -135,6 +135,21 @@ jobs:
           [ -n "$modes" ] || { echo "::error title=No game executables::The 'inputs' release holds none of t6sp, t6mp or t6zm .exe.unpacked.exe."; exit 1; }
           echo "Building: $modes"
           echo "MODES=$modes" >> "$GITHUB_ENV"
+          files=$(gh release view inputs --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          optional="$RUNNER_TEMP/bo2-user-inputs"
+          mkdir -p "$optional"
+          if printf '%s\n' "$files" | grep -Fxq GameFileCatalog.json; then
+            gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$optional" --pattern GameFileCatalog.json
+            echo "GAME_FILE_CATALOG=$optional/GameFileCatalog.json" >> "$GITHUB_ENV"
+          fi
+          if printf '%s\n' "$files" | grep -Fxq mp-match-rules.gsc; then
+            case " $modes " in
+              *" mps "*) ;;
+              *) echo "::error::mp-match-rules.gsc requires the Multiplayer executable."; exit 1 ;;
+            esac
+            gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$optional" --pattern mp-match-rules.gsc
+            echo "MP_MATCH_RULES=$optional/mp-match-rules.gsc" >> "$GITHUB_ENV"
+          fi
 
       - name: Build
         env:

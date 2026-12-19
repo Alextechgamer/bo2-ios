@@ -16,6 +16,14 @@
 !/docs/assets/*.jpg
 !/ios/
 !/ios/FullGame.m
+!/ios/GameFileCheck.h
+!/ios/GameFileCheck.m
+!/ios/GameFileCheckView.h
+!/ios/GameFileCheckView.m
+!/ios/GameFileImport.h
+!/ios/GameFileImport.m
+!/ios/GameFileCatalog.json
+!/ios/patch_mp_match_rules.py
 !/ios/GameSurface.mm
 !/ios/PlutoniumLAN.cpp
 !/ios/SteamInstaller.h
@@ -66,6 +74,7 @@
 !/ios/setup.sh
 !/ios/check_inputs.py
 !/ios/release-0.8.21.patch
+!/ios/dlc-zone-names.patch
 !/ios/interp_lift.py
 !/ios/interp_vas_mps.txt
 !/ios/interp_vas_zms.txt

@@ -29,6 +29,8 @@
 #   BUNDLE_ID    your bundle identifier, for example com.example.bo2        (package)
 #   TEAM         your Apple team. Leave unset for an unsigned IPA to sign with SideStore or a signing service.
 #   GAME_ZIP     a ZIP of your game folder to put inside the app. Without it the app starts with no game files.
+#   GAME_FILE_CATALOG  optional path to your GameFileCatalog.json (package)
+#   MP_MATCH_RULES  optional path to your compiled Multiplayer match-rules script (package)
 #   LIBRARY_ORIGIN  HTTPS origin of your private library installer (docs/PRIVATE-SERVERS.md), for use without GAME_ZIP
 #   ONLINE       1 (default) links the Steam network transport into Multiplayer and Zombies; 0 leaves it out
 #   PRIVATE_SERVER  1 (default) links the LAN-mode server transport into Zombies, and into Multiplayer
@@ -55,7 +57,7 @@ UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
 VPX=v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
-LINK_REV=0.8.21
+LINK_REV=0.8.21-r2
 ONLINE=${ONLINE:-1}
 PRIVATE_SERVER=${PRIVATE_SERVER:-1}
 # The link stage changes folder, so the scripts' path is made absolute here.
@@ -119,6 +121,10 @@ stage_source() {
   if [ ! -f "$ROOT/conversion/.ios-release-0.8.21" ]; then
     git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.21.patch"
     touch "$ROOT/conversion/.ios-release-0.8.21"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-dlc-zone-names" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/dlc-zone-names.patch"
+    touch "$ROOT/conversion/.ios-dlc-zone-names"
   fi
   say "source ready"
 }
@@ -219,15 +225,17 @@ stage_link() {
 stage_package() {
   [ -n "${BUNDLE_ID:-}" ] || die "set BUNDLE_ID for the package stage"
   mkdir -p "$ROOT/out" "$ROOT/package-work"
-  options=""
-  [ -n "${TEAM:-}" ] && options="--team $TEAM" || options="--unsigned"
-  [ -n "${GAME_ZIP:-}" ] || options="$options --shell-only"
-  [ -z "${LIBRARY_ORIGIN:-}" ] || options="$options --library-origin $LIBRARY_ORIGIN"
-  [ -z "${SERVER_IP:-}" ] || options="$options --private-server $SERVER_IP"
-  [ -z "${RECEIPT:-}" ] || options="$options --receipt $RECEIPT"
+  local options=()
+  if [ -n "${TEAM:-}" ]; then options+=(--team "$TEAM"); else options+=(--unsigned); fi
+  [ -n "${GAME_ZIP:-}" ] || options+=(--shell-only)
+  [ -z "${LIBRARY_ORIGIN:-}" ] || options+=(--library-origin "$LIBRARY_ORIGIN")
+  [ -z "${SERVER_IP:-}" ] || options+=(--private-server "$SERVER_IP")
+  [ -z "${RECEIPT:-}" ] || options+=(--receipt "$RECEIPT")
+  [ -z "${GAME_FILE_CATALOG:-}" ] || options+=(--game-file-catalog "$GAME_FILE_CATALOG")
+  [ -z "${MP_MATCH_RULES:-}" ] || options+=(--mp-match-rules "$MP_MATCH_RULES")
   # shellcheck disable=SC2086
   python3 "$HERE/package_game.py" "$ROOT" "${GAME_ZIP:-none}" "$ROOT/out/BlackOpsII.ipa" "$ROOT/package-work" \
-    --bundle-id "$BUNDLE_ID" --modes $MODES $options
+    --bundle-id "$BUNDLE_ID" --modes $MODES "${options[@]}"
   say "IPA: $ROOT/out/BlackOpsII.ipa"
 }
 

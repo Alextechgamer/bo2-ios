@@ -69,9 +69,21 @@ IPA: /Users/<you>/bo2-ios-build/out/BlackOpsII.ipa
 
 A free Apple ID works, but the app stops opening after 7 days and must be installed again.
 
-**8. On the phone.** Open the app, tap **Sign in to Steam**, then tap **Game Files** and let it download your game (well over 10 GB; stay on Wi-Fi and power). When it says **Game files installed**, pick a mode.
+**8. On the phone.** Open the app and tap **Game Files**. Choose **Download in the App** to install with your signed-in Steam account, or **Copy from PC** to use your own existing Steam installation. When the files are ready, pick a mode.
 
 Read [Before you play online](#before-you-play-online) first.
+
+### Copying an existing Steam install
+
+Open **Game Files → Copy from PC** to create the `GameFiles` folder. In Apple Devices on Windows, open your iPhone, select **Files → BlackOpsII**, and copy your installed game folder into `GameFiles`. You can also move it there in the iOS Files app. Keep the copy extracted and wait for the transfer to finish.
+
+**Check PC Copy** checks the files included in the catalog and repairs folder nesting and capitalization where it can preserve the existing files. If you also have a Steam download on your iPhone, tap **Use PC Copy** to prefer the copy you transferred. If the check still reports missing or damaged files, use Steam's installed-file verification on the PC and copy the repaired files again. You can supply a different file catalog at package time using `GAME_FILE_CATALOG`.
+
+### Multiplayer scorestreak rules
+
+Apply the scorestreak fix to your own Multiplayer `_globallogic.gsc` with `python3 ios/patch_mp_match_rules.py INPUT OUTPUT`. Compile the patched script as a T6 PC server script with a compatible GSC compiler. Keep it under the original logical path `maps/mp/gametypes/_globallogic.gsc` while compiling. Set `MP_MATCH_RULES=/path/to/compiled/script` when running the package stage with Multiplayer enabled.
+
+For **Build IPA** on GitHub, attach the compiled script as `mp-match-rules.gsc` to the `inputs` release of your private build repository. You can also attach a custom `GameFileCatalog.json` there.
 
 ### If the build stops
 

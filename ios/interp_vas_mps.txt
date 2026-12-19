@@ -39,3 +39,10 @@
 0x5f1b39  # saut sim
 0x627df0  # appel sim
 0x6c622a  # deroule sim
+# Blocks seen in the V8 iPhone Multiplayer profile, also included in the 0.8.23 test build.
+0x4fcfd0
+0x61a510
+0x633d10
+0x806720
+0x810a20
+0x812520
