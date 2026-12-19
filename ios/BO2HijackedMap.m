@@ -2,6 +2,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import "SteamServices/Content/chunk_zip.h"
 #import "LocalZoneReader/local_zone.h"
+#import "LocalZoneReader/hijacked_zip.h"
 
 static id Fail(NSError **error, NSString *message) {
     if (error) *error = [NSError errorWithDomain:@"BO2HijackedMap" code:1
@@ -105,11 +106,22 @@ static BOOL ExpandHijackedIWD(NSURL *folder, NSError **error) {
 }
 - (NSURL *)decodedZoneNamed:(NSString *)zone {
     if (![zone isEqual:@"zm_hijacked"] && ![zone isEqual:@"en_zm_hijacked"]) return nil;
-    return [_decoded URLByAppendingPathComponent:[zone stringByAppendingPathExtension:@"xfile"]];
+    // Only the hand-registration runtime reads these; the native loader reads the map's own fastfiles. Decoded on first use.
+    @synchronized (self) {
+        if (!_decoded) { _decoded = NewFolder(NULL); if (!_decoded) return nil; }
+        NSURL *dest = [_decoded URLByAppendingPathComponent:[zone stringByAppendingPathExtension:@"xfile"]];
+        if (![NSFileManager.defaultManager fileExistsAtPath:dest.path]) {
+            if (![self decodeZone:zone size:[zone isEqual:@"zm_hijacked"] ? 429987952 : 6687 error:NULL]) {
+                [NSFileManager.defaultManager removeItemAtURL:dest error:nil];
+                return nil;
+            }
+        }
+        return dest;
+    }
 }
 - (BOOL)decodeZone:(NSString *)zone size:(size_t)size error:(NSError **)error {
     NSURL *source=[_files URLByAppendingPathComponent:[zone stringByAppendingPathExtension:@"ff"]];
-    NSURL *dest=[self decodedZoneNamed:zone];
+    NSURL *dest=[_decoded URLByAppendingPathComponent:[zone stringByAppendingPathExtension:@"xfile"]];
     FILE *input=fopen(source.fileSystemRepresentation,"rb");
     FILE *output=input ? fopen(dest.fileSystemRepresentation,"wbx") : NULL;
     struct local_zone_stats stats={0};
@@ -122,6 +134,17 @@ static BOOL ExpandHijackedIWD(NSURL *folder, NSError **error) {
 }
 + (instancetype)mapFromFolder:(NSURL *)folder error:(NSError **)error {
     if (!folder.isFileURL) return Fail(error, @"Choose the unpacked zm_hijacked folder.");
+    // An unpacked zm_hijacked.zip is a folder holding a second zm_hijacked folder with the files. Accept either level,
+    // and a folder whose only subfolder holds them.
+    NSFileManager *files = NSFileManager.defaultManager;
+    if (![files fileExistsAtPath:[folder URLByAppendingPathComponent:@"zm_hijacked.ff"].path]) {
+        NSMutableArray<NSURL *> *inner = [NSMutableArray arrayWithObject:[folder URLByAppendingPathComponent:@"zm_hijacked"]];
+        for (NSURL *child in [files contentsOfDirectoryAtURL:folder includingPropertiesForKeys:nil
+                                                    options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[])
+            [inner addObject:child];
+        for (NSURL *candidate in inner)
+            if ([files fileExistsAtPath:[candidate URLByAppendingPathComponent:@"zm_hijacked.ff"].path]) { folder = candidate; break; }
+    }
     BO2HijackedMap *map = [self new];
     map->_files = NewFolder(error);
     if (!map->_files) return nil;
@@ -138,11 +161,41 @@ static BOOL ExpandHijackedIWD(NSURL *folder, NSError **error) {
         NSNumber *copiedSize = nil;
         if (!Regular(copy, &copiedSize, error) || !VerifyMember(copy,error)) return nil;
     }
-    if (!ExpandHijackedIWD(map->_files,error)) return nil;
-    map->_decoded=NewFolder(error);
-    if (!map->_decoded || ![map decodeZone:@"en_zm_hijacked" size:6687 error:error] ||
-        ![map decodeZone:@"zm_hijacked" size:429987952 error:error]) return nil;
-    return map;
+    return [map finishImport:error] ? map : nil;
+}
+- (BOOL)finishImport:(NSError **)error {
+    if (!ExpandHijackedIWD(_files,error)) return NO;
+    return YES;
+}
++ (instancetype)mapFromURL:(NSURL *)url error:(NSError **)error {
+    NSNumber *directory=nil, *size=nil;
+    if (![url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:error]) return nil;
+    if (directory.boolValue) return [self mapFromFolder:url error:error];
+    if (!Regular(url,&size,error)) return nil;
+    if (size.unsignedLongLongValue!=616543533)
+        return Fail(error,@"Choose the original zm_hijacked.zip or its unpacked zm_hijacked folder.");
+    BO2HijackedMap *map=[self new];
+    map->_files=NewFolder(error);
+    if (!map->_files) return nil;
+    FILE *archive=fopen(url.fileSystemRepresentation,"rb");
+    if (!archive) return Fail(error,@"Could not open the Hijacked ZIP.");
+    static const struct { const char *name; long offset; uint32_t size; } members[]={
+        {"en_zm_hijacked.ff",42,512}, {"mpz_hijacked.ipak",1284,146931712},
+        {"zm_hijacked.ff",129024540,84040576}, {"zm_hijacked.iwd",213065172,179227},
+        {"zz_unique_sounds_mp_hijacked.all.sabl",213242820,237134512},
+        {"zz_unique_sounds_mp_hijacked.all.sabs",414761674,202636032}
+    };
+    BOOL complete=YES;
+    for (size_t i=0;i<sizeof(members)/sizeof(members[0]);++i) {
+        NSURL *target=[map->_files URLByAppendingPathComponent:@(members[i].name)];
+        FILE *dest=fopen(target.fileSystemRepresentation,"wbx");
+        complete=dest && hijacked_zip_member(archive,dest,members[i].offset,members[i].name,members[i].size);
+        if (dest && fclose(dest)) complete=NO;
+        if (!complete) { Fail(error,@"Could not extract the Hijacked ZIP. Check the release and available storage."); break; }
+        if (!VerifyMember(target,error)) { complete=NO; break; }
+    }
+    fclose(archive);
+    return complete && [map finishImport:error] ? map : nil;
 }
 - (void)dealloc {
     if (_files) [NSFileManager.defaultManager removeItemAtURL:_files error:nil];
@@ -219,10 +272,13 @@ static BOOL OverlayGameplayDirectory(NSURL *base, NSURL *overlay, NSURL *dest, N
         NSDictionary *files = Files();
         for (NSString *name in files) {
             NSURL *dest = [[root URLByAppendingPathComponent:files[name]] URLByAppendingPathComponent:name];
+            [fm removeItemAtURL:dest error:nil];   // a copy of this file already in the game folder is mirrored as a link; the imported one wins
             if (![fm linkItemAtURL:[_files URLByAppendingPathComponent:name] toURL:dest error:error]) return nil;
         }
+        [fm removeItemAtURL:[root URLByAppendingPathComponent:@"usermaps/zm_hijacked"] error:nil];   // a mirrored link of the same name
         if (![fm createSymbolicLinkAtURL:[root URLByAppendingPathComponent:@"usermaps/zm_hijacked"]
             withDestinationURL:_files error:error]) return nil;
+        [fm removeItemAtURL:[root URLByAppendingPathComponent:@"mods/zm_hijacked"] error:nil];   // a mirrored link of the same name
         if (![fm createSymbolicLinkAtURL:[root URLByAppendingPathComponent:@"mods/zm_hijacked"]
             withDestinationURL:_files error:error]) return nil;
         done = YES;

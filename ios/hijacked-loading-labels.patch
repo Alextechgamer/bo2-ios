@@ -1,0 +1,16 @@
+--- a/runtime/win32/match_rules.cpp
++++ b/runtime/win32/match_rules.cpp
+@@ -109,6 +109,13 @@
+ extern "C" __attribute__((used)) void* bo2_regles_find(State* s, uint32_t pc, void* mem) {
+     const uint32_t esp = s->gpr.rsp.dword;
+ #if defined(BO2_TARGET_ZMS)
++    if (win32_mem_read32(esp + 4) == 24u) { // ASSET_TYPE_LOCALIZE_ENTRY
++        if (const uint32_t entry = localHijackedLabel(win32_mem_read32(esp + 8))) {
++            s->gpr.rax.dword = entry;
++            s->gpr.rsp.dword = esp + 4;
++            return mem;
++        }
++    }
+     const bool localScript=!localPerk.empty() && win32_mem_read32(esp+4)==48u;
+     const uint32_t asset=localScript?win32_mem_read32(esp+8):0;
+     if(localScript && localAssetName(asset,bo2local::perkAsset)) {

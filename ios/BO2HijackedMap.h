@@ -1,9 +1,3 @@
-#import "LocalContent.h"
-
-@interface BO2HijackedMap : NSObject <BO2LocalZombiesMap>
-+ (instancetype)mapFromFolder:(NSURL *)folder error:(NSError **)error;
-- (NSURL *)gameRootWithBase:(NSURL *)base error:(NSError **)error;
-// Private decoded XFiles, valid while this imported map is retained.
-- (NSURL *)decodedZoneNamed:(NSString *)zone;
-- (NSArray<NSString *> *)startCommands;
-@end
+// IMPORT-2: the Hijacked-only class became the generic BO2CustomMap. This header keeps the old name working.
+#import "BO2CustomMap.h"
+@compatibility_alias BO2HijackedMap BO2CustomMap;
