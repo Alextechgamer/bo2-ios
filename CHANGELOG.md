@@ -7,6 +7,9 @@
 - The Multiplayer build translates six more blocks that used the interpreter in the V8 iPhone profile.
 - Owned Zombies DLC is recognized by its Zombies load-zone filename. Multiplayer load zones qualify for Multiplayer packs.
 - Optional UNC crossplay adds the directory, stock-map hosting and joining, and live switching between UNC and Steam in Multiplayer and Zombies. See [the build instructions](docs/INSTALL.md#unc-crossplay-and-steam-switching).
+- **Game Files** remembers the selected file set and shows per-mode readiness and per-pack DLC status. Saves stay with the player when sets change.
+- Multiplayer and Zombies expose **Performance Mode** in the game's Graphics menu. The runtime also uses the test build's Metal state caches.
+- Personal Multiplayer builds can include the three native audio routines from privately supplied source files.
 
 ## 0.8.21 (December 2026)
 

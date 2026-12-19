@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <AVFAudio/AVFAudio.h>
 #import "GameFileCheck.h"
+#import "GameFileSets.h"
 #import "GameFileCheckView.h"
 #if BO2_WITH_UNC
 #import <QuartzCore/QuartzCore.h>
@@ -173,35 +174,14 @@ static NSURL *GameDirectory(NSString *mode, NSError **error) {
     if (!support) return nil;
     BO2FilesChoice *choice = BO2ChooseAppGameFiles(mode);
     if (!choice.folder) {
-        if (error) *error = [NSError errorWithDomain:@"BO2Files" code:1 userInfo:@{
+        if (error) *error = [NSError errorWithDomain:@"BO2Files" code:choice.needsPick ? 2 : 1 userInfo:@{
             NSLocalizedDescriptionKey:choice.problem ?: @"Open Game Files to add your files."
         }];
         return nil;
     }
-    NSURL *assets = choice.folder;
-    NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:assets includingPropertiesForKeys:nil options:0 error:error];
-    if (!entries) return nil;
-    NSURL *root = [support URLByAppendingPathComponent:@"BO2"];
-    if (![files createDirectoryAtURL:[root URLByAppendingPathComponent:@"players"] withIntermediateDirectories:YES
-                           attributes:nil error:error]) return nil;
-    // Drop links that do not exist in the newly selected source without touching the saves.
-    NSArray<NSURL *> *links = [files contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil options:0 error:error];
-    if (!links) return nil;
-    NSSet *names = [NSSet setWithArray:[entries valueForKey:@"lastPathComponent"]];
-    for (NSURL *link in links) {
-        if (![names containsObject:link.lastPathComponent] &&
-            [files destinationOfSymbolicLinkAtPath:link.path error:nil] &&
-            ![files removeItemAtURL:link error:error]) return nil;
-    }
-    for (NSURL *entry in entries) {
-        if ([entry.lastPathComponent.lowercaseString isEqualToString:@"players"]) continue;
-        NSURL *link = [root URLByAppendingPathComponent:entry.lastPathComponent];
-        // iOS may assign a fresh bundle path on update. Replace stale links only.
-        NSString *old = [files destinationOfSymbolicLinkAtPath:link.path error:nil];
-        if ([old isEqualToString:entry.path]) continue;
-        if (old && ![files removeItemAtURL:link error:error]) return nil;
-        if (![files createSymbolicLinkAtURL:link withDestinationURL:entry error:error]) return nil;
-    }
+    BO2MoveImportedPlayersIn(BO2GameSetPlaces.app);
+    NSURL *root = [support URLByAppendingPathComponent:@"BO2" isDirectory:YES];
+    if (!BO2BuildGameFolder(root, choice.folder, error)) return nil;
     return root;
 }
 
@@ -783,18 +763,11 @@ static NSString *RunLogSince(unsigned long long mark) {
     screen.probe = ^BO2FilesChoice *{ return BO2ChooseAppGameFiles(mode); };
     NSString *origin = [NSBundle.mainBundle objectForInfoDictionaryKey:@"GameLibraryOrigin"];
     screen.privateLibraryAvailable = [origin isKindOfClass:NSString.class] && origin.length;
-    screen.pcCopySelectable = ![[NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"Game"
-        isDirectory:YES] checkResourceIsReachableAndReturnError:nil];
     screen.modes = Modes().allKeys;
     __weak ModePicker *weakSelf = self;
     screen.onAction = ^(NSString *action) {
         if ([action isEqualToString:@"download"]) [weakSelf steamDownload];
         else if ([action isEqualToString:@"library"]) [weakSelf libraryInstall];
-        else if ([action isEqualToString:@"pc"]) {
-            BO2PreferPCGameFiles();
-            ModePicker *picker = weakSelf;
-            if (picker) picker->_status.text = @"PC copy selected. Choose a mode to play.";
-        }
         else if (retry && [action isEqualToString:@"ready"]) retry();
     };
     [self presentViewController:screen animated:YES completion:nil];
@@ -802,9 +775,7 @@ static NSString *RunLogSince(unsigned long long mark) {
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
     // Installed files are checked in place and any that differ from Steam's are replaced, so ask first.
-    NSURL *support=[NSFileManager.defaultManager URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask
-                                              appropriateForURL:nil create:NO error:nil];
-    if(![[support URLByAppendingPathComponent:@"BO2GameFiles"] checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
+    if(![BO2SteamDownloadFolder() checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
     UIAlertController *ask=[UIAlertController alertControllerWithTitle:@"Check game files with Steam?"
         message:@"Game files are already installed. Any file that differs from Steam's copy will be downloaded again and replaced."
         preferredStyle:UIAlertControllerStyleAlert];
@@ -1102,6 +1073,7 @@ static NSString *RunLogSince(unsigned long long mark) {
     [AVAudioSession.sharedInstance setCategory:AVAudioSessionCategoryPlayback error:nil];
     [AVAudioSession.sharedInstance setActive:YES error:nil];
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    BO2MigrateHiddenGameFiles();
     self.window.rootViewController = [ModePicker new];
     [self.window makeKeyAndVisible];
     return YES;

@@ -22,6 +22,14 @@
 !/ios/GameFileCheckView.m
 !/ios/GameFileImport.h
 !/ios/GameFileImport.m
+!/ios/GameFileSets.h
+!/ios/GameFileSets.m
+!/ios/InstalledContent.h
+!/ios/metal-state-cache.patch
+!/ios/perf/
+!/ios/perf/*.cpp
+!/ios/perf/*.lua
+!/ios/perf/*.py
 !/ios/GameFileCatalog.json
 !/ios/patch_mp_match_rules.py
 !/ios/GameSurface.mm

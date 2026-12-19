@@ -92,7 +92,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
     if unc_assets:
         settings.update(GCC_PREPROCESSOR_DEFINITIONS="$(inherited) BO2_WITH_UNC=1",
                         HEADER_SEARCH_PATHS="$(inherited) $(SRCROOT)", CLANG_CXX_LANGUAGE_STANDARD="c++17")
-    file_sources = ("GameFileCheck", "GameFileCheckView", "GameFileImport")
+    file_sources = ("GameFileCheck", "GameFileCheckView", "GameFileImport", "GameFileSets")
     project=dict(name="BlackOpsII",targets={"BlackOpsII":dict(type="application",platform="iOS",
                  sources=["FullGame.m","TouchOverlay.m",*[name+".m" for name in file_sources],
                           "SteamServices",dict(path="SteamAuth",excludes=["COPYING","LICENSE-EXCEPTION.md","docs","UPSTREAM.md"])],
@@ -119,6 +119,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             if shutil.disk_usage(work).free < total+2*1024**3:
                 raise RuntimeError("Insufficient space to stage the complete game on the selected volume")
         shutil.copyfile(src/"FullGame.m",stage/"FullGame.m")
+        shutil.copyfile(src/"InstalledContent.h",stage/"InstalledContent.h")
         if unc_assets:
             shutil.copytree(src/"unc/launcher", stage/"unc/launcher")
             shutil.copytree(src/"unc/common", stage/"unc/common")

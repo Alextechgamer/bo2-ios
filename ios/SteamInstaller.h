@@ -1,5 +1,6 @@
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <CommonCrypto/CommonDigest.h>
+#import "GameFileSets.h"
 
 
 
@@ -103,10 +104,10 @@ static NSString *FileDigest(NSURL *url) {
         }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
             NSFileManager *fm=NSFileManager.defaultManager;
-            NSURL *support=[fm URLForDirectory:NSApplicationSupportDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:YES error:nil];
-            NSURL *installed=[support URLByAppendingPathComponent:@"BO2GameFiles"];
+            NSURL *library=BO2GameSetPlaces.app.gameFiles;
+            NSURL *installed=[library URLByAppendingPathComponent:@"Private Library" isDirectory:YES];
             BOOL existing=[fm fileExistsAtPath:installed.path];
-            NSURL *root=existing?installed:[support URLByAppendingPathComponent:@"BO2GameFiles.partial"];
+            NSURL *root=existing?installed:[library URLByAppendingPathComponent:@".Library.partial" isDirectory:YES];
             NSUInteger idx=0;
             for(NSDictionary *row in files) { @autoreleasepool {
                 NSString *name=row[@"name"];

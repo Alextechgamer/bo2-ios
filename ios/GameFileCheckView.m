@@ -1,6 +1,7 @@
 #import "GameFileCheckView.h"
 #import "GameFileCheck.h"
 #import <GameController/GameController.h>
+#import "GameFileSets.h"
 
 static UIColor *FCOrange(void) { return [UIColor colorWithRed:1 green:0.50 blue:0.12 alpha:1]; }
 static UIFont *FCFont(CGFloat size) { return [UIFont fontWithName:@"AvenirNextCondensed-Heavy" size:size] ?: [UIFont boldSystemFontOfSize:size]; }
@@ -33,8 +34,11 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
 @implementation BO2GameFilesController {
     UIScrollView *_scroll;
     UIStackView *_list;
-    UIButton *_download, *_copy, *_openFiles, *_close, *_library, *_verify, *_useCopy;
-    UILabel *_help, *_waiting;
+    UIButton *_download, *_copy, *_openFiles, *_close, *_library, *_verify, *_refresh;
+    UILabel *_help, *_waiting, *_setsHeading;
+    UIStackView *_setRows;
+    NSArray<UIButton *> *_setButtons;
+    NSArray<BO2GameSetStatus *> *_statuses;
     NSMutableArray<UIButton *> *_buttons;
     NSTimer *_pollTimer, *_padTimer;
     BOOL _probing, _finished, _havePrevious;
@@ -96,6 +100,15 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     message.accessibilityIdentifier = @"gamefiles-message";
     [_list addArrangedSubview:message];
 
+    _setsHeading = [self labelText:@"Looking at the game files on this iPhone..." font:[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold] alpha:0.75];
+    _setsHeading.accessibilityIdentifier = @"gamefiles-sets-heading";
+    [_list addArrangedSubview:_setsHeading];
+    _setRows = [UIStackView new];
+    _setRows.axis = UILayoutConstraintAxisVertical; _setRows.spacing = 8;
+    [_list addArrangedSubview:_setRows];
+    _setButtons = @[];
+    [self loadSets];
+
     __weak typeof(self) weak = self;
     _download = [self buttonTitle:@"Download in the App" subtitle:@"Steam sends the files straight to this iPhone" symbol:@"arrow.down.circle"
         identifier:@"gamefiles-download" action:^{ [weak finish:@"download"]; }];
@@ -108,15 +121,14 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
         [_list addArrangedSubview:_library];
     }
     [_list addArrangedSubview:_copy];
-    _verify = [self buttonTitle:@"Check PC Copy" subtitle:@"Check the folder and repair its layout" symbol:@"checkmark.circle"
-        identifier:@"gamefiles-verify" action:^{ [weak verifyCopy]; }];
+    _verify = [self buttonTitle:@"Verify Selected Set" subtitle:@"Check individual files against the catalog" symbol:@"checkmark.circle"
+        identifier:@"gamefiles-verify" action:^{ [weak verifySet]; }];
     [_list addArrangedSubview:_verify];
-    _useCopy = [self buttonTitle:@"Use PC Copy" subtitle:nil symbol:@"folder.badge.checkmark"
-        identifier:@"gamefiles-use-copy" action:^{ [weak finish:@"pc"]; }];
-    _useCopy.hidden = YES;
-    [_list addArrangedSubview:_useCopy];
+    _refresh = [self buttonTitle:@"Refresh Sets" subtitle:nil symbol:@"arrow.clockwise"
+        identifier:@"gamefiles-refresh" action:^{ [weak loadSets]; }];
+    [_list addArrangedSubview:_refresh];
 
-    _help = [self labelText:@"On your PC, open Apple Devices (or iTunes), choose your iPhone, then Files > BlackOpsII, and copy your Black Ops II game folder into GameFiles. You can also copy it to a USB drive or a network share and move it into BlackOpsII > GameFiles in the Files app.\n\nCopy the whole game folder. Any folder name and letter case works."
+    _help = [self labelText:@"On your PC, open Apple Devices (or iTunes), choose your iPhone, then Files > BlackOpsII, and copy your Black Ops II game folder into GameFiles. You can also copy it to a USB drive or a network share and move it into BlackOpsII > GameFiles in the Files app.\n\nCopy the whole game folder: it becomes one set here, next to the Steam download (GameFiles > Steam). Any folder name and letter case works, except \"Steam\", which is the name of the Steam download. Extra files from other PC tools are left alone and never used."
         font:[UIFont systemFontOfSize:14] alpha:0.8];
     _help.accessibilityIdentifier = @"gamefiles-copy-help";
     _help.hidden = YES;
@@ -134,11 +146,75 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     [self updateButtons];
 }
 
+#pragma mark Sets of game files (FILES-107)
+
+// Statuses are worked out on a background queue (a size check of every set), then one row per set is shown.
+- (void)loadSets {
+    if (_probing || _finished) return;
+    NSArray<NSString *> *modes = self.modes.count ? self.modes : @[@"sps", @"mps", @"zms"];
+    __weak typeof(self) weak = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<BO2GameSetStatus *> *statuses = BO2GameSetStatuses(modes);
+        dispatch_async(dispatch_get_main_queue(), ^{ [weak showSets:statuses]; });
+    });
+}
+- (NSString *)linesForStatus:(BO2GameSetStatus *)status {
+    NSByteCountFormatter *f = NSByteCountFormatter.new;
+    f.countStyle = NSByteCountFormatterCountStyleFile;
+    NSMutableArray *lines = [NSMutableArray arrayWithObject:[f stringFromByteCount:(long long)status.totalBytes]];
+    if (status.stillChanging) [lines addObject:@"Still copying. Looked at again in a moment."];
+    for (BO2GameSetModeStatus *m in status.modes) [lines addObject:m.line];
+    [lines addObjectsFromArray:status.dlcLines];
+    if (status.modes.count && status.set.kind != BO2GameSetBundled) [lines addObject:[@"Language checked: " stringByAppendingString:status.language]];
+    return [lines componentsJoinedByString:@"\n"];
+}
+- (void)showSets:(NSArray<BO2GameSetStatus *> *)statuses {
+    _statuses = statuses;
+    for (UIView *v in _setRows.arrangedSubviews) { [_setRows removeArrangedSubview:v]; [v removeFromSuperview]; }
+    NSString *chosen = BO2RememberedGameSet();
+    NSMutableArray *buttons = [NSMutableArray array];
+    __weak typeof(self) weak = self;
+    for (BO2GameSetStatus *status in statuses) {
+        NSString *identifier = status.set.identifier;
+        BOOL mine = [identifier isEqualToString:chosen];
+        UIButton *row = [self buttonTitle:status.set.title subtitle:[self linesForStatus:status]
+            symbol:mine ? @"checkmark.circle.fill" : @"circle" identifier:[@"gamefiles-set-" stringByAppendingString:identifier]
+            action:^{ [weak chooseSetWithIdentifier:identifier]; }];
+        row.accessibilityValue = mine ? @"chosen" : @"";
+        [_setRows addArrangedSubview:row];
+        [buttons addObject:row];
+    }
+    _setButtons = buttons;
+    _setsHeading.text = statuses.count
+        ? @"Game files on this iPhone. Tap a set to use it. Saves and settings stay the same whichever set you use."
+        : @"No game files on this iPhone yet. Each set is one folder in Files > BlackOpsII > GameFiles.";
+    UIButton *selected = nil;
+    for (UIButton *b in _buttons) if (b.selected) selected = b;
+    [self updateButtons];
+    if (selected) [self highlightButton:selected];
+    for (BO2GameSetStatus *status in statuses) {
+        fprintf(stderr, "[files] set %s%s:", status.set.identifier.UTF8String, [status.set.identifier isEqualToString:chosen] ? " (chosen)" : "");
+        for (BO2GameSetModeStatus *m in status.modes) fprintf(stderr, " %s=%s", m.mode.UTF8String, m.usable ? "ok" : "missing");
+        fprintf(stderr, " dlc=%lu\n", (unsigned long)status.dlcLines.count);
+    }
+}
+- (void)chooseSetWithIdentifier:(NSString *)identifier {
+    BO2GameSetStatus *status = nil;
+    for (BO2GameSetStatus *s in _statuses) if ([s.set.identifier isEqualToString:identifier]) status = s;
+    if (!status) return;
+    BO2RememberGameSet(identifier);
+    BO2GameSetModeStatus *wanted = self.pendingMode.length ? [status statusForMode:self.pendingMode] : nil;
+    if (wanted.usable) { [self finish:@"ready"]; return; }
+    if (wanted) _waiting.text = [NSString stringWithFormat:@"%@ chosen. %@.", status.set.title, wanted.line];
+    _waiting.hidden = !wanted;
+    [self showSets:_statuses];
+}
+
 - (void)updateButtons {
-    _buttons = [NSMutableArray arrayWithObject:_download];
+    _buttons = [NSMutableArray arrayWithArray:_setButtons];
+    [_buttons addObject:_download];
     if (_library) [_buttons addObject:_library];
-    [_buttons addObjectsFromArray:@[_copy, _verify]];
-    if (!_useCopy.hidden) [_buttons addObject:_useCopy];
+    [_buttons addObjectsFromArray:@[_copy, _verify, _refresh]];
     if (!_openFiles.hidden) [_buttons addObject:_openFiles];
     [_buttons addObject:_close];
     BOOL any = NO;
@@ -166,58 +242,42 @@ static UIButtonConfiguration *FCChipLook(NSString *title, NSString *subtitle, NS
     }];
 }
 
-- (void)verifyCopy {
-    NSURL *folder = BO2ImportFolder(nil);
-    if (!folder || _probing) return;
+- (void)verifySet {
+    if (_probing) return;
+    NSString *selected = BO2RememberedGameSet();
+    BO2GameSetStatus *entry = _statuses.count == 1 ? _statuses.firstObject : nil;
+    for (BO2GameSetStatus *status in _statuses)
+        if ([status.set.identifier isEqualToString:selected]) { entry = status; break; }
+    if (!entry || entry.stillChanging) {
+        _waiting.text = entry ? @"Wait for the copy to finish before verifying it." : @"Choose a game-file set to verify.";
+        _waiting.hidden = NO;
+        return;
+    }
     _probing = YES;
     _verify.enabled = NO;
-    _useCopy.hidden = YES;
-    [self updateButtons];
-    _waiting.text = @"Checking your PC copy…";
+    _waiting.text = @"Checking individual files…";
     _waiting.hidden = NO;
-    NSArray *modes = self.modes;
-    __weak typeof(self) weak = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSDictionary *catalog = [BO2GameFileCheck bundledCatalog:nil];
-        BO2FilesCandidate *candidate = [BO2FilesCandidate candidate:BO2FilesSourceDocuments folder:folder];
-        BO2FilesChoice *choice = BO2ChooseGameFiles(@[candidate], nil, BO2FilesSourceDocuments, catalog);
-        NSString *summary;
-        if (choice.stillChanging) {
-            summary = @"Files are still being copied. Check again after the copy finishes.";
-        } else if (catalog) {
-            BO2GameFileCheck *check = [[BO2GameFileCheck alloc] initWithFolder:folder catalog:catalog modes:modes];
-            // Keep the screen responsive while the checker reads the files.
-            [check startWithProgress:nil completion:^(BO2CheckReport *report) {
-                NSMutableArray *lines = [NSMutableArray array];
-                if (choice.fixedItems) [lines addObject:[NSString stringWithFormat:@"Repaired the layout of %lu items.", (unsigned long)choice.fixedItems]];
-                for (BO2LayoutIssue *issue in report.layoutIssues) [lines addObject:issue.summary];
-                NSUInteger limit = MIN(report.problems.count, 12);
-                for (BO2FileProblem *problem in [report.problems subarrayWithRange:NSMakeRange(0, limit)])
-                    [lines addObject:[NSString stringWithFormat:@"%@ — %@", problem.path, problem.text]];
-                if (report.problems.count > limit)
-                    [lines addObject:[NSString stringWithFormat:@"%lu more file problems.", (unsigned long)(report.problems.count - limit)]];
-                if (report.checksumsChecked && !report.problems.count) [lines addObject:@"The PC copy passed the file check."];
-                [weak showCheckResult:[lines componentsJoinedByString:@"\n"] usable:choice.folder != nil];
-            }];
-            return;
-        } else {
-            summary = choice.folder
-                ? @"The PC copy has a usable game folder. A file catalog is needed to check individual files."
-                : choice.problem;
+    BO2GameFileCheck *check = [[BO2GameFileCheck alloc] initWithFolder:entry.set.folder
+        catalog:[BO2GameFileCheck bundledCatalog:nil] modes:self.modes];
+    __weak typeof(self) weakSelf = self;
+    [check startWithProgress:nil completion:^(BO2CheckReport *report) {
+        BO2GameFilesController *self = weakSelf;
+        if (!self) return;
+        self->_probing = NO;
+        self->_verify.enabled = YES;
+        NSMutableArray *lines = [NSMutableArray array];
+        if (report.catalogError) [lines addObject:report.catalogError];
+        for (BO2LayoutIssue *issue in report.layoutIssues) [lines addObject:issue.summary];
+        NSUInteger count = MIN(report.problems.count, 12);
+        for (BO2FileProblem *problem in [report.problems subarrayWithRange:NSMakeRange(0,count)]) {
+            [lines addObject:[NSString stringWithFormat:@"%@ — %@", problem.path, problem.text]];
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ [weak showCheckResult:summary usable:choice.folder != nil]; });
-    });
-}
-
-- (void)showCheckResult:(NSString *)result usable:(BOOL)usable {
-    _probing = NO;
-    _verify.enabled = YES;
-    _useCopy.hidden = !usable || !self.pcCopySelectable || self.pendingMode.length > 0;
-    [self updateButtons];
-    _waiting.text = result.length ? result : @"No files could be verified.";
-    _waiting.hidden = NO;
-    [self.view layoutIfNeeded];
-    [_scroll scrollRectToVisible:[_waiting convertRect:_waiting.bounds toView:_scroll] animated:NO];
+        if (report.problems.count > count) [lines addObject:[NSString stringWithFormat:@"%lu more file problems.",
+            (unsigned long)(report.problems.count-count)]];
+        if (report.checksumsChecked && !report.problems.count) [lines addObject:@"The selected set passed the file check."];
+        self->_waiting.text = lines.count ? [lines componentsJoinedByString:@"\n"] : @"No files could be verified.";
+        self->_waiting.hidden = NO;
+    }];
 }
 
 #pragma mark Watching the folder

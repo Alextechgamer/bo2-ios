@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+extern "C" bool bo2_perf_menu_lookup(State*);
+extern "C" bool bo2_perf_menu_read(State*, uint32_t, void*, void**);
 extern "C" void *pluto_original_send(State*, uint32_t, void*);
 extern "C" void *pluto_original_receive(State*, uint32_t, void*);
 extern "C" void *pluto_original_ui_dispatch(State*, uint32_t, void*);
@@ -466,9 +468,17 @@ extern "C" void *bo2_pluto_lua_init(State *s,uint32_t pc,void *mem){
     return pluto_original_lua_init(s,pc,mem);
 }
 
-#if !BO2_PLUTONIUM_ZOMBIES
+extern "C" void *pluto_original_lua_lookup(State*, uint32_t, void*);
+extern "C" void *pluto_original_lua_read(State*, uint32_t, void*);
+extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
+    if (bo2_perf_menu_lookup(s)) return mem;
+    return pluto_original_lua_lookup(s,pc,mem);
+}
 
 extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
+    void *performanceMenu;
+    if (bo2_perf_menu_read(s,pc,mem,&performanceMenu)) return performanceMenu;
+#if !BO2_PLUTONIUM_ZOMBIES
     struct Script { const char *name; uint32_t offset,size,compiledSize,rawfile; };
     static Script scripts[]={
 #include "mp-lua.inc"
@@ -504,9 +514,9 @@ extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
             return result;
         }
     }
+#endif
     return pluto_original_lua_read(s,pc,mem);
 }
-#endif
 
 extern "C" void *bo2_pluto_ui_dispatch(State *s,uint32_t pc,void *mem){
     if(configured && phase!=Phase::Idle){

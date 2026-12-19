@@ -38,6 +38,8 @@ extern "C" bool bo2_unc_peer(uint32_t*,uint16_t*);
 extern "C" void *pluto_original_incoming_address(State*, uint32_t, void*);
 extern "C" void *pluto_original_session_online(State*, uint32_t, void*);
 extern "C" void *pluto_original_read_usercmd_byte(State*, uint32_t, void*);
+extern "C" bool bo2_perf_menu_lookup(State*);
+extern "C" bool bo2_perf_menu_read(State*, uint32_t, void*, void**);
 extern "C" void *pluto_original_send(State*, uint32_t, void*);
 extern "C" void *pluto_original_receive(State*, uint32_t, void*);
 #if !BO2_PLUTONIUM_ZOMBIES
@@ -751,6 +753,7 @@ extern "C" bool bo2_zm_ready_prepare(const uint8_t *bytes,size_t size){
     zombieReadyMenu.assign(bytes,bytes+size);return true;
 }
 extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
+    if (bo2_perf_menu_lookup(s)) return mem;
     const char *name=(const char*)win32_guest_ptr(win32_arg(*s,0));
     if(zombieMenuAlias && name && (!strcasecmp(name,"ui/t6/bo2stockzombiemainmenu.lua") ||
        !strcasecmp(name,"ui_zm/t6/bo2stockzombiemainmenu.lua") || !strcasecmp(name,"ui_mp/t6/bo2stockzombiemainmenu.lua"))){
@@ -760,6 +763,8 @@ extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
     return pluto_original_lua_lookup(s,pc,mem);
 }
 extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
+    void *performanceMenu;
+    if (bo2_perf_menu_read(s,pc,mem,&performanceMenu)) return performanceMenu;
     const uint32_t raw=win32_arg(*s,1),sizeOut=win32_arg(*s,2);
     // With the UNC main menu installed it replaces the Zombies menu (it carries the ready-up row too); otherwise the ready-up menu.
     const std::vector<uint8_t> &menu=uncMainMenu.empty()?zombieReadyMenu:uncMainMenu;
@@ -834,6 +839,7 @@ static std::vector<uint8_t> uncOptions;
 static uint32_t stockMenuRecord;
 // Two private require() names. The stock alias uses the game's own bytecode.
 extern "C" void *bo2_pluto_lua_lookup(State *s,uint32_t pc,void *mem){
+    if (bo2_perf_menu_lookup(s)) return mem;
     if(uncMainMenu.empty())return pluto_original_lua_lookup(s,pc,mem);
     const char *name=(const char*)win32_guest_ptr(win32_arg(*s,0));
     if(name && (!strcasecmp(name,"ui/t6/bo2stockmainmenu.lua") || !strcasecmp(name,"ui_mp/t6/bo2stockmainmenu.lua")) && stockMenuRecord){
@@ -889,6 +895,8 @@ extern "C" void *bo2_pluto_cbuf(State *s,uint32_t pc,void *mem){
 }
 
 extern "C" void *bo2_pluto_lua_read(State *s,uint32_t pc,void *mem){
+    void *performanceMenu;
+    if (bo2_perf_menu_read(s,pc,mem,&performanceMenu)) return performanceMenu;
     struct Script { const char *name; uint32_t offset,size,compiledSize,rawfile; };
     static Script scripts[]={
 #include "mp-lua.inc"

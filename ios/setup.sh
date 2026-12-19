@@ -13,7 +13,7 @@
 # Stages, in order (default: all of them):
 #   check     tools, disk space, executables
 #   source    bo2-mac v0.2.0-test.4 plus ios/runtime.patch, into <work>/conversion
-#   deps      libvpx and the no-JIT Unicorn, built for iOS (and Hksc, when PLUTO_LUA_ZIP is set)
+#   deps      libvpx and the no-JIT Unicorn for iOS, plus Hksc for Multiplayer and Zombies
 #   convert   translate the three executables (long)
 #   fold      compile the translation with its helpers folded in, at -O2 (long)
 #   link      one framework per mode, with the network transports below
@@ -41,6 +41,7 @@
 #   PLUTO_LUA_ZIP  your own capture of the nine r5369 Multiplayer interface scripts
 #   UNC            1 enables UNC and live Steam switching in Multiplayer and Zombies (link, package)
 #   UNC_ASSETS     optional directory with your own prepared UNC menu bytecode (package)
+#   MP_NATIVE_AUDIO_DIR  directory with your own three native Multiplayer audio source files (link)
 set -eu -o pipefail
 [ $# -ge 1 ] || { sed -n '2,40p' "$0"; exit 2; }
 mkdir -p "$1"; ROOT=$(cd "$1" && pwd); shift
@@ -59,7 +60,7 @@ UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
 VPX=v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
-LINK_REV=0.8.21-r3
+LINK_REV=0.8.21-r4
 ONLINE=${ONLINE:-1}
 PRIVATE_SERVER=${PRIVATE_SERVER:-1}
 # The link stage changes folder, so the scripts' path is made absolute here.
@@ -68,8 +69,14 @@ if [ -n "${PLUTO_LUA_ZIP:-}" ]; then
   PLUTO_LUA_ZIP=$(cd "$(dirname "$PLUTO_LUA_ZIP")" && pwd)/$(basename "$PLUTO_LUA_ZIP")
   case $PLUTO_LUA_ZIP in *" "*) { echo "setup: PLUTO_LUA_ZIP must be a path without spaces" >&2; exit 1; };; esac
 fi
+if [ -n "${MP_NATIVE_AUDIO_DIR:-}" ]; then
+  MP_NATIVE_AUDIO_DIR=$(cd "$MP_NATIVE_AUDIO_DIR" && pwd) || { echo "setup: MP_NATIVE_AUDIO_DIR does not name a folder" >&2; exit 1; }
+fi
 # Multiplayer's private-server link compiles nine interface scripts that only a capture from your own server provides.
 mp_private() { [ "$PRIVATE_SERVER" = 1 ] && [ -n "${PLUTO_LUA_ZIP:-}" ]; }
+builds_graphics_menu() {
+  case " $MODES " in *" mps "*|*" zms "*) return 0;; *) return 1;; esac
+}
 [ -n "$MODES" ] || { echo "setup: MODES is empty" >&2; exit 1; }
 for mode in $MODES; do
   case $mode in sps|mps|zms) ;; *) echo "setup: MODES may only hold sps, mps and zms (got '$mode')" >&2; exit 1;; esac
@@ -144,6 +151,10 @@ stage_source() {
     git -C "$ROOT/conversion" apply --ignore-space-change -p1 "$HERE/unc-switch.patch"
     touch "$ROOT/conversion/.ios-unc-switch"
   fi
+  if [ ! -f "$ROOT/conversion/.ios-metal-state-cache" ]; then
+    git -C "$ROOT/conversion" apply --ignore-space-change -p1 "$HERE/metal-state-cache.patch"
+    touch "$ROOT/conversion/.ios-metal-state-cache"
+  fi
   say "source ready"
 }
 
@@ -169,7 +180,7 @@ stage_deps() {
     [ -s tci-device/config-host.mak ] || { rm -rf tci-device; die "Unicorn's configure step failed (no config-host.mak); see $ROOT/deps/tci.log"; }
     cmake --build tci-device -j"$JOBS" >>tci.log 2>&1 || die "Unicorn did not build; see $ROOT/deps/tci.log"
   fi
-  if { mp_private || [ "$UNC" = 1 ]; } && [ ! -x hksc/src/hksc ]; then
+  if builds_graphics_menu && [ ! -x hksc/src/hksc ]; then
     if [ ! -d hksc ]; then
       git clone -q https://github.com/Jake-NotTheMuss/hksc hksc
       git -C hksc -c advice.detachedHead=false checkout -q $HKSC
@@ -212,28 +223,40 @@ stage_link() {
   cd "$ROOT"
   ln -sfn "$HERE" "$ROOT/ios"
   for mode in $MODES; do
-    options=""
+    local options=()
     if [ "$mode" != sps ]; then
-      [ "$ONLINE" = 1 ] && options="--online"
-      if [ "$mode" = zms ] && [ "$PRIVATE_SERVER" = 1 ]; then options="$options --private-server"; fi
+      [ -x deps/hksc/src/hksc ] || die "Hksc is not built; run the deps stage"
+      options+=(--hksc deps/hksc/src/hksc)
+      [ "$ONLINE" = 1 ] && options+=(--online)
+      if [ "$mode" = zms ] && [ "$PRIVATE_SERVER" = 1 ]; then options+=(--private-server); fi
       if [ "$mode" = mps ] && mp_private; then
-        [ -x deps/hksc/src/hksc ] || die "Hksc is not built; run the deps stage with PLUTO_LUA_ZIP set"
-        options="$options --private-server --lua-zip $PLUTO_LUA_ZIP --hksc deps/hksc/src/hksc"
+        options+=(--private-server --lua-zip "$PLUTO_LUA_ZIP")
       fi
-      [ "$UNC" != 1 ] || options="$options --unc"
+      [ "$UNC" != 1 ] || options+=(--unc)
     fi
     # A framework is kept only if it was linked with the same transports.
-    [ -z "${NO_INTERP_LIFT:-}" ] || options="$options --no-interp-lift"
-    [ -z "${NO_NATIVE_REVERB:-}" ] || options="$options --no-native-reverb"
+    [ -z "${NO_INTERP_LIFT:-}" ] || options+=(--no-interp-lift)
+    [ -z "${NO_NATIVE_REVERB:-}" ] || options+=(--no-native-reverb)
     # (LINK_REV changes whenever the link itself changes, so a folder from an older release relinks.)
-    options="$options --rev $LINK_REV"
-    if [ -f "device/$mode/$mode.framework/Info.plist" ] && [ "$(cat "device/$mode/link-options" 2>/dev/null)" = "$options" ]; then continue; fi
-    say "linking $mode${options:+ ($options)}"
+    local revision="$LINK_REV"
+    if [ "$mode" = mps ] && [ -n "${MP_NATIVE_AUDIO_DIR:-}" ]; then
+      local audio_dir="$MP_NATIVE_AUDIO_DIR"
+      local audio_digest
+      audio_digest=$(shasum -a 256 "$audio_dir/snd_lerp4_mix.c" "$audio_dir/snd_resample_stereo.c" \
+        "$audio_dir/snd_resample_mono.c" | shasum -a 256 | cut -d ' ' -f 1) || die "check MP_NATIVE_AUDIO_DIR"
+      revision="$revision-$audio_digest"
+      options+=(--native-mp-audio "$audio_dir")
+    fi
+    options+=(--rev "$revision")
+    local option_key
+    printf -v option_key '%q ' "${options[@]}"
+    if [ -s "device/$mode/$mode.framework/$mode" ] && [ -f "device/$mode/$mode.framework/Info.plist" ] &&
+       [ "$(cat "device/$mode/link-options" 2>/dev/null)" = "$option_key" ]; then continue; fi
+    say "linking $mode"
     rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options"
-    # shellcheck disable=SC2086
-    python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
+    python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a "${options[@]}" \
       >"link-$mode.log" 2>&1 || die "$mode did not link; see $ROOT/link-$mode.log"
-    echo "$options" >"device/$mode/link-options"
+    printf '%s\n' "$option_key" >"device/$mode/link-options"
   done
   if [ "$PRIVATE_SERVER" = 1 ] && ! mp_private; then
     case " $MODES " in *" mps "*) say "Multiplayer has no private-server transport: PLUTO_LUA_ZIP is not set";; esac

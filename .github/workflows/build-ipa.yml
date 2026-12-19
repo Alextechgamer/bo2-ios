@@ -169,6 +169,15 @@ jobs:
             gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$optional" --pattern mp-match-rules.gsc
             echo "MP_MATCH_RULES=$optional/mp-match-rules.gsc" >> "$GITHUB_ENV"
           fi
+          if printf '%s\n' "$files" | grep -Fxq native-mp-audio.zip; then
+            case " $modes " in
+              *" mps "*) ;;
+              *) echo "::error::native-mp-audio.zip requires the Multiplayer executable."; exit 1 ;;
+            esac
+            gh release download inputs --repo "$GITHUB_REPOSITORY" --dir "$optional" --pattern native-mp-audio.zip
+            python3 ios/perf/audio_inputs.py "$optional/native-mp-audio.zip" "$optional/native-mp-audio"
+            echo "MP_NATIVE_AUDIO_DIR=$optional/native-mp-audio" >> "$GITHUB_ENV"
+          fi
 
       - name: Build
         env:

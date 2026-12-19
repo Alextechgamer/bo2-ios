@@ -77,7 +77,9 @@ Read [Before you play online](#before-you-play-online) first.
 
 Open **Game Files → Copy from PC** to create the `GameFiles` folder. In Apple Devices on Windows, open your iPhone, select **Files → BlackOpsII**, and copy your installed game folder into `GameFiles`. You can also move it there in the iOS Files app. Keep the copy extracted and wait for the transfer to finish.
 
-**Check PC Copy** checks the files included in the catalog and repairs folder nesting and capitalization where it can preserve the existing files. If you also have a Steam download on your iPhone, tap **Use PC Copy** to prefer the copy you transferred. If the check still reports missing or damaged files, use Steam's installed-file verification on the PC and copy the repaired files again. You can supply a different file catalog at package time using `GAME_FILE_CATALOG`.
+Each import is a separate folder in `GameFiles`. The app remembers the set you tap and keeps saves and settings when you switch sets. The Steam download appears as **Steam**. The screen lists readiness by mode and the files and ownership status for each DLC pack. If the build needs a live Steam account to check ownership, the screen says so.
+
+**Verify Selected Set** checks files against the catalog. The picker fixes common folder nesting and capitalization problems while preserving existing files. If verification reports missing or damaged files, verify the Steam install on your PC and copy the repaired files again. You can supply a different catalog at package time using `GAME_FILE_CATALOG`.
 
 ### Multiplayer scorestreak rules
 
@@ -98,6 +100,12 @@ For **Build IPA** on GitHub, enable **unc** and, for Multiplayer, attach your ar
 Start the mode with **Play Local** to use its UNC menu. **Server Browser** finds community matches, and **Host Match** lists your lobby with the UNC directory. Multiplayer supports joining compatible lobbies and running matches. Zombies guests can join compatible matches already in progress. Install the relevant maps from your own game files. Project Kennel and modded server requirements are outside the stock-map crossplay path.
 
 From the UNC main menu, choose **Steam** and sign in with the account the game started with. From the Steam main menu, **Server Browser** returns the running game to UNC. Keep the game at its main menu during either switch.
+
+### Graphics and native Multiplayer audio
+
+Multiplayer and Zombies offer **Performance Mode** in the game's **Graphics** menu. The build compiles this UI with Hksc. The Metal state caches are enabled by default.
+
+To include the three native Multiplayer audio routines from a private build, set `MP_NATIVE_AUDIO_DIR` to a directory containing `snd_lerp4_mix.c`, `snd_resample_stereo.c`, and `snd_resample_mono.c`. For **Build IPA** on GitHub, attach those three files at the root of `native-mp-audio.zip` to the private `inputs` release. Builds without these inputs use translated audio for those routines.
 
 ### If the build stops
 

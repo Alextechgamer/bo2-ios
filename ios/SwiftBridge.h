@@ -3,6 +3,7 @@
 // What the app's Swift code sees of its C and Objective-C parts.
 #pragma once
 #include "SteamRuntimeProvider.h"
+#import "GameFileSets.h"
 #include "SteamServices/Content/chunk_zip.h"
 #include "SteamServices/Content/lzma_shim.h"
 #include "SteamServices/Content/zstd_edu.h"

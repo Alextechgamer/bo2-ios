@@ -53,6 +53,34 @@ UNC_ZM_HOOKS = {
     "incoming_address": 0x5a15d0, "conn_status": 0x5a1550, "convert": 0x780ac0,
     "session_online": 0x6c0770, "read_usercmd_byte": 0x6cee20,
 }
+GRAPHICS_MENU_HOOKS = {"lua_read": (0x9386b0, 0x935680), "lua_lookup": (0x938710, 0x9356e0)}
+NATIVE_MP_AUDIO = {
+    0x834c07: "_bo2_hs_snd_lerp4_mix",
+    0x6f58a0: "_bo2_hs_snd_resample_stereo",
+    0x6f56b0: "_bo2_hs_snd_resample_mono",
+}
+NATIVE_AUDIO_FILES = ("snd_lerp4_mix.c", "snd_resample_stereo.c", "snd_resample_mono.c")
+
+
+def compile_native_audio(clang, sources, output):
+    objects = []
+    flags = ["-O2", "-ffp-contract=off", "-fno-strict-aliasing", "-fno-fast-math"]
+    for name, definitions in zip(NATIVE_AUDIO_FILES, ([], ["-DSND_RESAMPLE_NATIVE_CALLEES"], ["-DRESAMPLE_INLINE_MIX=1"])):
+        source = sources/name
+        if name == "snd_resample_stereo.c":
+            text = source.read_text()
+            original = "return (u32)(unsigned long)(out + TOTAL);"
+            replacement = "return (u32)((unsigned long)(out + TOTAL) - (unsigned long)bo2_g_base);"
+            if text.count(original) == 1:
+                text = "extern unsigned char* bo2_g_base;\n" + text.replace(original, replacement)
+            elif text.count(replacement) != 1:
+                raise ValueError("The stereo resampler source does not match the expected guest-pointer ABI")
+            source = output/name
+            source.write_text(text)
+        obj = output/(name+".o")
+        subprocess.run([*clang, *flags, *definitions, "-x", "c", "-c", str(source), "-o", str(obj)], check=True)
+        objects.append(obj)
+    return objects
 
 
 def prepare_mp_lua(archive, compiler, out):
@@ -86,7 +114,7 @@ def prepare_mp_lua(archive, compiler, out):
 
 
 def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None,
-         interp_lift=True, native_reverb=True, unc=False):
+         interp_lift=True, native_reverb=True, unc=False, native_audio=None):
     src = root/"conversion"
     tc = root/"tc"
     work = src/"boot_cache"/mode
@@ -141,6 +169,9 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         return switches.get(path.name, ()) if online or path.name == "win32_runtime.cpp" else ()
     with ThreadPoolExecutor(2) as pool:
         runtime = list(pool.map(lambda path: compile_file(path, switches_for(path)),sources))
+    if native_audio:
+        runtime += compile_native_audio(clang, native_audio, output)
+        runtime.append(compile_file(root/"ios/perf/NativeAudio.cpp", ["-ffp-contract=off"]))
     bridge = compile_file(root/"ios/GameSurface.mm")
     entry = output/"guest-entry.cpp"
     generated = (work/"main.cpp").read_text()
@@ -207,24 +238,38 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         shader_objects=list(pool.map(compile_hlsl,names))
     targets = {}
     transport = []
+    lua_asm = ""
+    if mode != "sps":
+        if not hksc:
+            raise ValueError("The Multiplayer and Zombies graphics menu requires --hksc")
+        perf = root/"ios/perf"
+        run([sys.executable, str(perf/"gen_gfx_perf.py"), "--hksc", str(hksc),
+             "--out", str(output/"GfxPerfChunks.inc")])
+        targets.update({name: address[mode == "zms"] for name, address in GRAPHICS_MENU_HOOKS.items()})
+        flags = ["-I"+str(output)]
+        if not private_server:
+            flags.append("-DBO2_PERF_MENU_STANDALONE")
+        transport.append(compile_file(perf/"GraphicsMenu.cpp", flags))
     sections = output/"pluto_pe_sections.bin"
     sections.unlink(missing_ok=True)
     if private_server:
-        targets = {name: va[mode=="zms"] for name,va in HOOKS.items() if va[mode=="zms"] is not None}
+        targets.update({name: va[mode=="zms"] for name,va in HOOKS.items() if va[mode=="zms"] is not None})
         if unc: targets.update(UNC_MP_HOOKS if mode=="mps" else UNC_ZM_HOOKS)
         lua_asm = prepare_mp_lua(lua_zip,hksc,output) if mode=="mps" else ""
         shim = output/"lan.o"
         run(clang+["-std=c++17","-O2","-DADDRESS_SIZE_BITS=32","-DBO2_PLUTONIUM_ZOMBIES="+str(int(mode=="zms")),
             "-I"+str(tc/"remill/include"),"-I"+str(src/"runtime/win32"),"-I"+str(output),
             "-c",str(unc_runtime/"LAN.cpp" if unc else root/"ios/PlutoniumLAN.cpp"),"-o",str(shim)])
+        transport.append(shim)
+        if unc: transport.append(compile_file(unc_runtime/"UNCTransport.cpp"))
+    if targets:
         # Room for each taken-over entry's first three instructions and a branch back.
         asm = output/"entry.S"
         asm.write_text(".text\n.p2align 2\n"+"".join(
             f".globl _pluto_original_{name}\n_pluto_original_{name}:\n.rept 6\n nop\n.endr\n" for name in targets)+lua_asm)
         trampoline = output/"entry.o"
         run(clang+["-c",str(asm),"-o",str(trampoline)])
-        transport = [shim,trampoline]
-        if unc: transport.append(compile_file(unc_runtime/"UNCTransport.cpp"))
+        transport.append(trampoline)
     framework = output/(mode+".framework")
     framework.mkdir(exist_ok=True)
     binary=framework/mode
@@ -253,6 +298,8 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     reverb = {"mps": (0x83b1a0, "_bo2_snd_reverb_mp"), "zms": (0x83c170, "_bo2_snd_reverb_zm")}
     if native_reverb and mode in reverb:
         redirects[reverb[mode][0]] = reverb[mode][1]
+    if native_audio:
+        redirects.update(NATIVE_MP_AUDIO)
     patched = subprocess.run([sys.executable, str(src/"tools/patch_redirect.py"), str(binary),
          *[f"_sub_{address:x}={symbol}" for address, symbol in redirects.items()]],
          check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
@@ -261,7 +308,7 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
         raise RuntimeError(f"{mode} link skipped one or more runtime redirects")
     if not any(line.startswith(f"patched _sub_{target['longjmp']:x} @") and "longjmp" in line for line in patched.splitlines()):
         raise RuntimeError(f"{mode} link omitted its longjmp redirect")
-    if private_server:
+    if targets:
         from patch_redirect import branch_thunk, symbol_addrs, text_mapping
         import plutonium_sections
         triples = [(f"_sub_{va:x}","_bo2_pluto_"+name,"_pluto_original_"+name) for name,va in targets.items()]
@@ -282,7 +329,8 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
             struct.pack_into("<6I",data,toff,*ops,*branch_thunk(tramp+12,at+12))
             struct.pack_into("<3I",data,off,*branch_thunk(at,to))
         binary.write_bytes(data)
-        sections.write_bytes(plutonium_sections.converted(mode,(work/"pe_sections.bin").read_bytes()))
+        if private_server:
+            sections.write_bytes(plutonium_sections.converted(mode,(work/"pe_sections.bin").read_bytes()))
     info=dict(CFBundleExecutable=mode,CFBundleIdentifier="org.bo2.full."+mode,
               CFBundleName=mode,CFBundlePackageType="FMWK",CFBundleVersion="1",
               CFBundleShortVersionString="1.0",MinimumOSVersion="16.0")
@@ -302,12 +350,17 @@ if __name__=="__main__":
     p.add_argument("--no-interp-lift",action="store_true",help="leave the interpreted blocks to the interpreter (old behaviour)")
     p.add_argument("--no-native-reverb",action="store_true",help="keep the translated Sound Mix reverb")
     p.add_argument("--lua-zip",type=Path,help="your r5369 Multiplayer interface scripts (Multiplayer private server)")
-    p.add_argument("--hksc",type=Path,help="the Hksc compiler built for T6 (Multiplayer private server)")
+    p.add_argument("--hksc",type=Path,help="T6 Hksc compiler for multiplayer menus")
+    p.add_argument("--native-mp-audio",type=Path,help="directory of privately supplied Multiplayer audio sources")
     a=p.parse_args()
+    if a.mode!="sps" and not a.hksc: p.error("Multiplayer and Zombies require --hksc for the Graphics menu")
     if a.mode=="sps" and (a.online or a.private_server): p.error("Campaign has no network transport")
     if a.private_server and a.mode=="mps" and not (a.lua_zip and a.hksc):
         p.error("a Multiplayer private-server link needs --lua-zip and --hksc")
     if a.unc and not (a.private_server and a.online):
         p.error("--unc requires --private-server and --online")
+    if a.native_mp_audio and a.mode!="mps":
+        p.error("--native-mp-audio requires Multiplayer")
     link(a.root.resolve(),a.mode,a.vpx.resolve(),a.unicorn.resolve(),a.online,a.private_server,
-         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb,a.unc)
+         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb,a.unc,
+         a.native_mp_audio and a.native_mp_audio.resolve())

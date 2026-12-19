@@ -1,5 +1,6 @@
 #import "GameFileImport.h"
 #import "GameFileCheck.h"
+#import "GameFileSets.h"
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -85,8 +86,6 @@ static double NewestChange(NSString *path, int depth, NSUInteger *budget) {
     closedir(dir);
     return newest;
 }
-// When the checker last renamed or moved something itself (INTEG-099): its own repair must not look like a copy in progress,
-// or a nested PC copy would wait out the settle time after its own fix. A later change by a copy is newer and still counts.
 static BOOL StillChanging(NSURL *folder) {
     if (BO2GameFilesSettleSeconds <= 0) return NO;
     NSUInteger budget = 200000;
@@ -191,35 +190,33 @@ BO2FilesChoice *BO2ChooseGameFiles(NSArray<BO2FilesCandidate *> *candidates, NSS
     return choice;
 }
 
-static NSDictionary *AppCatalog(void) {
+NSDictionary *BO2AppGameFileCatalog(void) {
     static NSDictionary *catalog;
     static dispatch_once_t once;
     dispatch_once(&once,^{ catalog=[BO2GameFileCheck bundledCatalog:nil]; });
     return catalog;
 }
 
-static NSString *const kLastSource=@"BO2GameFilesLastSource";
-
-void BO2PreferPCGameFiles(void) {
-    [NSUserDefaults.standardUserDefaults setInteger:BO2FilesSourceDocuments forKey:kLastSource];
+BOOL BO2GameFolderUsable(NSURL *folder, NSArray<NSString *> *modes, NSDictionary *catalog, unsigned long long *present) {
+    return Usable(folder, modes ?: @[@"sps",@"mps",@"zms"], catalog, present);
 }
-
-static BO2FilesChoice *ChooseApp(NSString *mode,BOOL remember) {
-    NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-    BO2FilesSource preferred=(BO2FilesSource)[defaults integerForKey:kLastSource];
-    if(![defaults objectForKey:kLastSource]){
-        // Nothing remembered yet (an update of an older build): keep the source that build used, so saves and settings stay where they were.
-        preferred=[defaults boolForKey:@"BO2UseImportedFiles"]?BO2FilesSourceDocuments:BO2FilesSourceDownload;
+NSUInteger BO2FixGameFolderLayout(NSURL *folder, NSDictionary *catalog) {
+    @synchronized (BO2FilesChoice.class) {
+        return FixLayout(folder, catalog);
     }
-    BO2FilesChoice *choice=BO2ChooseGameFiles(BO2StandardCandidates(),mode,preferred,AppCatalog());
-    if(remember && choice.folder && choice.source!=preferred)[NSUserDefaults.standardUserDefaults setInteger:choice.source forKey:kLastSource];
-    return choice;
 }
+BOOL BO2GameFolderStillChanging(NSURL *folder) { return StillChanging(folder); }
 
-BO2FilesChoice *BO2ChooseAppGameFiles(NSString *mode) { return ChooseApp(mode,YES); }
+// FILES-107: the app chooses between sets of game files (GameFileSets.m); the old bundle-first order above stays for the
+// candidate tests only.
+BO2FilesChoice *BO2ChooseAppGameFiles(NSString *mode) { return BO2ChooseGameSet(mode); }
 
 NSArray<NSString *> *BO2ReadyModes(NSArray<NSString *> *modes) {
-    NSMutableArray *ready=[NSMutableArray array];
-    for(NSString *mode in modes)if(ChooseApp(mode,NO).folder)[ready addObject:mode];
+    BO2GameSetPlaces *places = BO2GameSetPlaces.app;
+    NSMutableArray *ready = [NSMutableArray array];
+    for (NSString *mode in modes) {
+        BO2FilesChoice *choice = BO2ChooseGameSetIn(places, mode, NO);
+        if (choice.folder || choice.needsPick) [ready addObject:mode];
+    }
     return ready;
 }

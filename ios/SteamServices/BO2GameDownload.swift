@@ -59,8 +59,8 @@ final class BO2GameDownload: NSObject {
         let files = FileManager.default
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                     appropriateFor: nil, create: true)
-        let installed = support.appendingPathComponent("BO2GameFiles", isDirectory: true)
-        let partial = support.appendingPathComponent("BO2GameFiles.partial", isDirectory: true)
+        let installed = BO2SteamDownloadFolder()
+        let partial = BO2SteamPartialFolder()
         let journals = support.appendingPathComponent("BO2GameFiles.download", isDirectory: true)
         // An existing install is checked and repaired in place; a first
         // download only becomes the game folder once every part is there.

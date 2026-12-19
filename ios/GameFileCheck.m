@@ -216,6 +216,32 @@ static BO2LayoutIssue *Blocked(NSString *summary) {
     return i;
 }
 
+// Does this zone folder (or a folder directly below it) hold a file the file list names under zone/? Without a list: any
+// non-empty .ff file. Links are not followed.
+- (BOOL)zoneHasGameFiles:(NSString *)zone {
+    NSMutableSet<NSString *> *known = nil;
+    if (_groups) {
+        known = [NSMutableSet set];
+        for (BO2CatGroup *g in _groups) for (BO2CatFile *f in g.files)
+            if (f.parts.count >= 2 && EqualFold(f.parts.firstObject, @"zone")) [known addObject:[f.parts.lastObject lowercaseString]];
+    }
+    BOOL (^game)(NSString *, NSString *) = ^BOOL(NSString *dir, NSString *name) {
+        if (Hidden(name)) return NO;
+        struct stat st;
+        if (!LStatPath(Join(dir, name), &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return NO;
+        return known ? [known containsObject:name.lowercaseString] : [name.pathExtension.lowercaseString isEqual:@"ff"];
+    };
+    NSUInteger budget = 4000;
+    for (NSString *n in ListNames(zone) ?: @[]) {
+        if (!budget--) break;
+        if (game(zone, n)) return YES;
+        NSString *sub = Join(zone, n);
+        if (Hidden(n) || !IsRealDir(sub)) continue;
+        for (NSString *m in ListNames(sub) ?: @[]) { if (!budget--) break; if (game(sub, m)) return YES; }
+    }
+    return NO;
+}
+
 - (NSArray<BO2LayoutIssue *> *)layoutIssues {
     NSMutableArray *issues = [NSMutableArray array];
     NSArray<NSString *> *names = ListNames(_root);
@@ -238,7 +264,9 @@ static BO2LayoutIssue *Blocked(NSString *summary) {
         NSString *abs = Join(_root, rel);
         NSArray *inner = ListNames(abs) ?: @[];
         BOOL hasZone = NO;
-        for (NSString *n in inner) if (EqualFold(n, @"zone") && IsRealDir(Join(abs, n))) hasZone = YES;
+        // FILES-107: a game folder's zone/ holds game files. A zone/ of something else (a PC tool under Plugins/) does not
+        // count, so it can neither block the set ("more than one game folder") nor be moved up.
+        for (NSString *n in inner) if (EqualFold(n, @"zone") && IsRealDir(Join(abs, n)) && [self zoneHasGameFiles:Join(abs, n)]) hasZone = YES;
         if (hasZone) { [found addObject:rel]; continue; }
         if (depth >= 4) continue;
         for (NSString *n in inner) if (!Hidden(n) && IsRealDir(Join(abs, n))) [queue addObject:@[Join(rel, n), @(depth + 1)]];
