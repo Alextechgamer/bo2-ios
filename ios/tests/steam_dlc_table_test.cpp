@@ -12,15 +12,17 @@
 static int pass_count, fail_count;
 static void check(const char* name, bool ok) { (ok ? ++pass_count : ++fail_count); std::printf("%s %s\n", ok ? "PASS" : "FAIL", name); }
 
-static bool answer(uint32_t id, bool owned, bool installed, const std::set<std::string>& here, bool installedOnly = false) {
+static bool answer(uint32_t id, bool owned, bool installed, const std::set<std::string>& here,
+                   bool installedOnly = false, bool officialOnline = true) {
     bool pack = false;
     const bool files = steam_dlc_pack_files(id, pack, [&](const char* n) { return here.count(n) > 0; });
-    return steam_dlc_rule(id, owned, installed, pack, files, installedOnly);
+    return steam_dlc_rule(id, owned, installed, pack, files, installedOnly, officialOnline);
 }
 
 int main() {
     const std::set<std::string> none, pc_zm = {"dlczm0_load_zm.ff", "dlczm1_load_zm.ff", "dlczm2_load_zm.ff", "dlczm3_load_zm.ff", "dlczm4_load_zm.ff"};
     const std::set<std::string> pc_mp = {"dlc1_load_mp.ff", "dlc2_load_mp.ff", "dlc3_load_mp.ff", "dlc4_load_mp.ff", "dlc0_load_mp.ff"};
+    const std::set<std::string> nt_mp = {"mp_nuketown_2020.ff"};
     const uint32_t zm[] = {219092u, 219096u, 219099u, 219102u, 219104u}, mp[] = {219097u, 219098u, 219101u, 219103u};
     bool ok = true;
     for (uint32_t id : zm) ok = ok && answer(id, true, false, pc_zm);
@@ -37,24 +39,40 @@ int main() {
     check("the old name dlcN_load_zm.ff still counts", answer(219096u, true, false, {"dlc1_load_zm.ff"}));
     ok = true;
     for (uint32_t id : zm) ok = ok && !answer(id, false, false, pc_zm);
-    check("files without ownership: no", ok);
+    check("official online: files without ownership: no", ok);
     ok = true;
     for (uint32_t id : mp) ok = ok && !answer(id, true, false, none);
-    check("owned without files: no", ok);
-    check("installed (receipt list) wins without files (today's rule)", answer(219097u, false, true, none));
-    check("Nuketown 2025 (219091) is never by ownership", !answer(219091u, true, false, pc_mp) && answer(219091u, true, true, none));
+    check("official online: owned without files: no", ok);
+    check("official online: installed (receipt list) wins without files (today's rule)", answer(219097u, false, true, none));
+    check("official online: Nuketown 2025 (219091) is never by ownership", !answer(219091u, true, false, nt_mp) && answer(219091u, true, true, none));
     check("an owned id that is not a pack follows ownership", answer(234770u, true, false, none));
-    check("BO2_DLC_INSTALLED_ONLY turns ownership off", !answer(219097u, true, false, pc_mp, true));
+    check("official online: BO2_DLC_INSTALLED_ONLY turns ownership off", !answer(219097u, true, false, pc_mp, true));
+    ok = true;
+    for (uint32_t id : mp) ok = ok && answer(id, false, false, pc_mp, false, false);
+    for (uint32_t id : zm) ok = ok && answer(id, false, false, pc_zm, false, false);
+    ok = ok && answer(219091u, false, false, nt_mp, false, false);
+    check("offline/UNC: files unlock MP, ZM, and Nuketown 2025 without ownership", ok);
+    ok = true;
+    for (uint32_t id : mp) ok = ok && !answer(id, true, true, none, false, false);
+    for (uint32_t id : zm) ok = ok && !answer(id, true, true, none, false, false);
+    ok = ok && !answer(219091u, true, true, none, false, false);
+    check("offline/UNC: missing files are never unlocked even if owned/installed", ok);
+    ok = true;
+    for (uint32_t id : mp) ok = ok && !answer(id, false, false, pc_zm, false, false);
+    for (uint32_t id : zm) ok = ok && !answer(id, false, false, pc_mp, false, false);
+    check("offline/UNC: mode isolation holds", ok);
+    check("offline/UNC: BO2_DLC_INSTALLED_ONLY does not block file-present packs", answer(219097u, false, false, pc_mp, true, false));
+    check("offline/UNC: non-pack id still follows ownership", answer(234770u, true, false, none, false, false) && !answer(234770u, false, false, none, false, false));
     bool pack = true;
     steam_dlc_pack_files(202990u, pack, [](const char*) { return true; });
     check("the base game is not a pack", !pack);
-    // The launcher's table names the same files the runtime accepts.
+    // The launcher's table names the same files the runtime accepts (including Nuketown 2025 = 219091).
     ok = true;
     for (unsigned i = 0; i < kBO2DLCPackCount; ++i) {
         const BO2DLCPack& p = kBO2DLCPacks[i];
         const struct { unsigned app; const char* zone; const char* other; } parts[] = {{p.mpApp, p.mpZone, p.zmZone}, {p.zmApp, p.zmZone, p.mpZone}};
         for (const auto& part : parts) {
-            if (!part.app || part.app == 219091u || !part.zone) continue;
+            if (!part.app || !part.zone) continue;
             bool isPack = false;
             const bool found = steam_dlc_pack_files(part.app, isPack, [&](const char* n) { return std::strcmp(n, part.zone) == 0; });
             if (!isPack || !found) { ok = false; std::printf("  launcher %s %u %s not in runtime table\n", p.name, part.app, part.zone); }

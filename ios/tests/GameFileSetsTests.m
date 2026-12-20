@@ -397,32 +397,33 @@ static void TestDLC(void) {
     NSDictionary *receipt = @{@"owned": @[@202990, @219097, @219092, @219102], @"installed": @[]};
     NSArray *lines = BO2DLCLinesForFolder(url, receipt);
     // Each part of a pack is judged on its own mode's file and its own app id.
-    NSArray *want = @[@"Revolution (Multiplayer): files here, you own it: playable",
-                      @"Uprising (Zombies): files here, not owned: hidden in the game",
-                      @"Vengeance (Zombies): owned, files missing", @"Nuketown 2025: files here, not owned: hidden in the game",
-                      @"Nuketown Zombies: owned, files missing"];
+    NSArray *want = @[@"Revolution (Multiplayer): files here: playable offline, on UNC and on Steam online",
+                      @"Uprising (Zombies): files here: playable offline and on UNC; Steam online needs the pack on your account",
+                      @"Vengeance (Zombies): files missing",
+                      @"Nuketown 2025: files here: playable offline and on UNC; Steam online needs the pack on your account",
+                      @"Nuketown Zombies: files missing"];
     CHECK("dlc: one line per pack part from files and the receipt", [lines isEqual:want], "%s", lines.description.UTF8String);
     lines = BO2DLCLinesForFolder(url, @{@"owned": @[@219097, @219096], @"installed": @[]});
     CHECK("dlc: owning the Zombies part with only the MP file is not playable in Zombies",
-          [lines containsObject:@"Revolution (Multiplayer): files here, you own it: playable"] &&
-          [lines containsObject:@"Revolution (Zombies): owned, files missing"], "%s", lines.description.UTF8String);
+          [lines containsObject:@"Revolution (Multiplayer): files here: playable offline, on UNC and on Steam online"] &&
+          [lines containsObject:@"Revolution (Zombies): files missing"], "%s", lines.description.UTF8String);
     lines = BO2DLCLinesForFolder(url, nil);
-    want = @[@"Revolution (Multiplayer): files here, ownership checked when the game starts",
-             BO2_RUNTIME_DLCZM_NAMES ? @"Uprising (Zombies): files here, ownership checked when the game starts"
+    want = @[@"Revolution (Multiplayer): files here: playable offline and on UNC; Steam online needs the pack on your account",
+             BO2_RUNTIME_DLCZM_NAMES ? @"Uprising (Zombies): files here: playable offline and on UNC; Steam online needs the pack on your account"
                                      : @"Uprising (Zombies): files here, not used by the game in this version",
-             @"Nuketown 2025: files here, ownership checked when the game starts"];
-    CHECK("dlc: without a receipt ownership is checked when the game starts", [lines isEqual:want], "%s", lines.description.UTF8String);
-    // Sim g: Zombies files without the pack's MP file. The game frameworks in this app (0.8.21's) do not see them yet.
+             @"Nuketown 2025: files here: playable offline and on UNC; Steam online needs the pack on your account"];
+    CHECK("dlc: without a receipt files are playable offline and on UNC", [lines isEqual:want], "%s", lines.description.UTF8String);
+    // Sim g: Zombies files without the pack's MP file.
     NSString *zmOnly = P(@"Documents/GameFiles/ZM");
     Put([zmOnly stringByAppendingPathComponent:@"zone/all/dlczm4_load_zm.ff"], @"a");
     lines = BO2DLCLinesForFolder([NSURL fileURLWithPath:zmOnly isDirectory:YES], @{@"owned": @[@219104], @"installed": @[]});
     CHECK("dlc: owned Zombies files the shipped game does not see are not called playable",
-          BO2_RUNTIME_DLCZM_NAMES ? [lines isEqual:@[@"Apocalypse (Zombies): files here, you own it: playable"]]
-                                  : [lines isEqual:@[@"Apocalypse (Zombies): files here, you own it, not used by the game in this version"]],
+          BO2_RUNTIME_DLCZM_NAMES ? [lines isEqual:@[@"Apocalypse (Zombies): files here: playable offline, on UNC and on Steam online"]]
+                                  : [lines isEqual:@[@"Apocalypse (Zombies): files here, not used by the game in this version"]],
           "%s", lines.description.UTF8String);
     Put([zmOnly stringByAppendingPathComponent:@"zone/all/dlc4_load_mp.ff"], @"m");
     lines = BO2DLCLinesForFolder([NSURL fileURLWithPath:zmOnly isDirectory:YES], @{@"owned": @[@219104, @219103], @"installed": @[]});
-    CHECK("dlc: with the pack's MP file too (a full PC copy) both parts are playable", [lines isEqual:@[@"Apocalypse: files here, you own it: playable"]],
+    CHECK("dlc: with the pack's MP file too (a full PC copy) both parts are playable", [lines isEqual:@[@"Apocalypse: files here: playable offline, on UNC and on Steam online"]],
           "%s", lines.description.UTF8String);
     Wipe(@"Documents/GameFiles/ZM");
     // The rebuilt runtime also unlocks a Zombies id on the old name dlcN_load_zm.ff, so the line agrees.
@@ -430,12 +431,12 @@ static void TestDLC(void) {
     Put([zmAlt stringByAppendingPathComponent:@"zone/all/dlc3_load_zm.ff"], @"v");
     lines = BO2DLCLinesForFolder([NSURL fileURLWithPath:zmAlt isDirectory:YES], @{@"owned": @[@219102], @"installed": @[]});
     CHECK("dlc: owned Zombies pack on the old name dlcN_load_zm.ff follows the runtime",
-          BO2_RUNTIME_DLCZM_NAMES ? [lines isEqual:@[@"Vengeance (Zombies): files here, you own it: playable"]]
-                                  : [lines isEqual:@[@"Vengeance (Zombies): owned, files missing"]],
+          BO2_RUNTIME_DLCZM_NAMES ? [lines isEqual:@[@"Vengeance (Zombies): files here: playable offline, on UNC and on Steam online"]]
+                                  : [lines isEqual:@[@"Vengeance (Zombies): files missing"]],
           "%s", lines.description.UTF8String);
     lines = BO2DLCLinesForFolder([NSURL fileURLWithPath:zmAlt isDirectory:YES], @{@"owned": @[@219101], @"installed": @[]});
     CHECK("dlc: the old Zombies name does not count for the Multiplayer part",
-          [lines containsObject:@"Vengeance (Multiplayer): owned, files missing"], "%s", lines.description.UTF8String);
+          [lines containsObject:@"Vengeance (Multiplayer): files missing"], "%s", lines.description.UTF8String);
     Wipe(@"Documents/GameFiles/ZMAlt");
     // Through the game folder's zone link, one folder down, as the runtime looks.
     NSString *root = P(@"Support/BO2");
