@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.24 (December 2026)
+
+Like 0.8.23 it ships no app: each player builds their own from their own Steam copy. A build folder from 0.8.23 picks the
+change up on the next `ios/setup.sh` run (Multiplayer and Zombies re-link).
+
+- **DLC needs ownership only on official Steam online.** Offline, LOCAL, System Link and UNC servers unlock a DLC pack
+  (Nuketown 2025 included) whenever its files are in the chosen game-file set, with no Steam sign-in or ownership receipt.
+  Official Steam online still needs the pack on your account. A pack whose files are missing is never offered, in any mode.
+- **Game Files** shows this on each pack's line.
+- The ownership receipt is now only about starting without a Steam sign-in on the phone.
+
 ## 0.8.23 (December 2026)
 
 Brings the launcher's game-file handling of the project's 0.8.22 and 0.8.23 releases into the kit (0.8.22 is folded in here; it had
