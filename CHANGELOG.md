@@ -23,6 +23,13 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
   there**. Outside a Steam session only Nuketown 2025 is offered. Zombies packs are recognised by `dlczmN_load_zm.ff` and the older
   name `dlcN_load_zm.ff` (see the next section).
 - **Launcher chips.** **Sign in to Steam** and **Game Files** sit at the top right of the launcher.
+- **Hosting a UNC match.** A server browser's ping is answered now (the host replies to `T6IX1 ping <token>` on a route it admitted, up to
+  50 a second), so the listing shows a ping. A guest on the same router as the host used to be sent to the host's public address, which
+  most home routers never loop back; the host now lists its own network address (`laddr`, never on cellular) and moves the guest's route
+  to it.
+- **STEAM in the game's menu always answers.** A tap while a host listing was still up, during a join or with a screen open used to do
+  nothing. Now it shows why it cannot start, asks you to sign in, or asks to close the game and reconnect to Steam on the next opening.
+  A listing left behind after you left the lobby is withdrawn first.
 
 ### For people who build
 
@@ -45,6 +52,8 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
   views, 20 shader binds, 40 the lighting-volume copy, 80 blend/depth/raster states, 100 buffer maps, 200 the lock, 400 the texture
   staging pool (the lock and the pool are chosen once at start); `1ff` turns off every cache but not the lock and the pool. `BO2_HS_AB=<n>` flips the caches on and off every n frames and logs the draw thread's CPU time per
   frame for each mode, so you can measure it on your own phone. We give no speed-up figure for the kit: none was measured on a build made from it.
+- `ios/tests/UNCLanTests.cpp` and the ping cases of `ios/tests/UNCMatchHostTests.cpp` test the two host changes; `sh ios/tests/run_unc_host_tests.sh`
+  (macOS, command line tools only) builds and runs them with `UNCHostTests.cpp`. `ios/UNCNetInfo.h` is new (address class and interface kind).
 - `ios/interp_vas_mps.txt` lists six more code addresses that an iPhone Multiplayer match ran through the interpreter; they are translated
   ahead of time like the others (`NO_INTERP_LIFT=1` still leaves them out).
 - `setup.sh` now links with release label 0.8.23 (it was 0.8.21), so a build folder from an older release re-links: the runtime is compiled again
@@ -58,7 +67,7 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
 ### Not in the kit
 
 As for 0.8.21; the sets screen above lists, chooses and downloads, but the screen that checks files against a list of checksums and repairs a PC copy is still not in the kit. Of the project's 0.8.23 runtime changes, the DLC table and the draw-path performance work are in the kit (the two release patches
-above); anything else it changed in bo2-mac's runtime is not part of this change.
+above); anything else it changed in bo2-mac's runtime is not part of this change. The STEAM switch inside the running game (signing out of the offline network and into Steam without closing it) needs runtime changes the kit does not carry; STEAM closes the game and connects on the next opening instead.
 
 ## 0.8.21 (December 2026)
 

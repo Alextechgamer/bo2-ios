@@ -80,6 +80,10 @@ network as the host is given the host's public address by the directory, which i
 address, and most home routers do not loop such traffic back (no NAT hairpin). The punch then goes
 unanswered and the game's connect probes (`getchallenge`) never get a reply. Same-network hosts therefore usually
 need the relay. (A shared public address does not always mean a shared network: carrier-grade NAT looks the same.)
+A host on Wi-Fi or a wired network also lists its own network address as `laddr` (a private IPv4 address and the port of its game
+socket; never on cellular, `BO2_UNC_LADDR=0` turns it off). The directory can hand that address to a guest with the same public
+address; the host then moves the still-unanswered direct route to the private address the guest's first packet comes from. A route
+that was already answered, a relay route and a player are never moved.
 The reference client gives the direct way 8 seconds of probes and then asks the indexer once more with `relay`;
 this app does the same from the transport (`ios/UNCRelay.h`, `ios/UNCTransport.cpp`):
 
@@ -220,11 +224,14 @@ clang++ -std=c++17 -Wall -Wextra -Werror -Iios \
   ios/tests/UNCPunchTests.cpp -o /tmp/bo2-unc-punch-tests
 /tmp/bo2-unc-punch-tests
 
-clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -Iios \
+clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security -Iios \
   ios/UNCSession.mm ios/UNCProtocol.cpp ios/tests/UNCSessionTimeoutTests.mm \
   -o /tmp/bo2-unc-session-tests
 /tmp/bo2-unc-session-tests
 ```
+
+The match host (listing, route table, browser ping answer, same-router rule) has its own runner, which needs only the command line tools:
+`sh ios/tests/run_unc_host_tests.sh`.
 
 `ios/tests/UNCBrowserUITests.swift` is an XCTest UI test for a launcher host target. It
 allows an empty or unavailable directory. It covers browser navigation, filters,
