@@ -1,0 +1,63 @@
+#include "../UNCHost.h"
+#include <cassert>
+
+int main() {
+    using namespace bo2unc;
+    HostListing host;
+    HostLobby party{"Test Room","zm_transit","zclassic","zm","transit","0123456789abcdef","0123"};
+    party.players=2;
+    party.capacity=4;
+    party.protocol=2091;
+    party.checksum=12345;
+    auto initial=host.frame(party,0);
+    assert(initial && initial->find("T6IX1 hb - 1\n")==0);
+    assert(initial->find("\\phase\\wait")!=std::string::npos);
+    assert(initial->find("\\zmloc\\transit")!=std::string::npos);
+    assert(initial->find("\\pin\\0123")!=std::string::npos);
+    assert(!host.frame(party,1999));
+    host.reply(*decode("T6IX1 cookie challenge"),2000);
+    auto retry=host.frame(party,2000);
+    assert(retry && retry->find("T6IX1 hb challenge 2\n")==0);
+    host.reply(*decode("T6IX1 ok ROOM01 10"),2100);
+    assert(host.serverID()=="ROOM01");
+    party.readyPlayers=2;
+    assert(!host.frame(party,2999));
+    assert(host.frame(party,3000)->find("\\phase\\ready")!=std::string::npos);
+    party.readyPlayers=0;
+    party.phase=HostPhase::Starting;
+    assert(host.frame(party,4000)->find("\\state\\lobby\\phase\\start")!=std::string::npos);
+    party.phase=HostPhase::Playing;
+    assert(host.frame(party,5000)->find("\\state\\match\\phase\\play")!=std::string::npos);
+    party.phase=HostPhase::Returning;
+    party.location.clear();
+    auto returned=host.frame(party,6000);
+    assert(returned && returned->find("\\phase\\return")!=std::string::npos);
+    assert(returned->find("\\zmloc")==std::string::npos);
+    assert(!host.frame(party,15999));
+    assert(host.frame(party,16000));
+    host.reply(*decode("T6IX1 stop wrong"),16100);
+    assert(host.serverID()=="ROOM01");
+    host.reply(*decode("T6IX1 err rate wait"),16110);
+    assert(host.serverID().empty() && !host.frame(party,46109));
+    assert(host.frame(party,46110));
+    host.reply(*decode("T6IX1 ok ROOM01 10"),46200);
+    host.reply(*decode("T6IX1 stop challenge"),46300);
+    assert(host.serverID().empty() && !host.frame(party,100000));
+    assert(!host.withdraw());
+    party.mode="mp";
+    party.map="mp_la";
+    party.gametype="tdm";
+    party.phase=HostPhase::Waiting;
+    assert(host.frame(party,110000)->find("T6IX1 hb - 1\n")==0);
+    host.reply(*decode("T6IX1 cookie chan2"),110001);
+    assert(host.frame(party,110001));
+    host.reply(*decode("T6IX1 ok ROOM02 2"),110002);
+    assert(host.frame(party,116002) && host.serverID().empty());
+    assert(host.withdraw()=="T6IX1 bye chan2");
+    assert(!host.withdraw());
+    party.name="Fake\\state\\match";
+    assert(!host.frame(party,116003));
+    party.name="Test Room";
+    party.gametype="k9";
+    assert(!host.frame(party,116004));
+}

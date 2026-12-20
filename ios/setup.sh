@@ -55,7 +55,7 @@ UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
 VPX=v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
-LINK_REV=0.8.21
+LINK_REV=0.8.23
 ONLINE=${ONLINE:-1}
 PRIVATE_SERVER=${PRIVATE_SERVER:-1}
 # The link stage changes folder, so the scripts' path is made absolute here.
@@ -119,6 +119,37 @@ stage_source() {
   if [ ! -f "$ROOT/conversion/.ios-release-0.8.21" ]; then
     git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.21.patch"
     touch "$ROOT/conversion/.ios-release-0.8.21"
+  fi
+  # 0.8.23: the Steam DLC table (Zombies packs are recognised by dlczmN_load_zm.ff).
+  if [ ! -f "$ROOT/conversion/.ios-release-0.8.23" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.23.patch"
+    touch "$ROOT/conversion/.ios-release-0.8.23"
+  fi
+  # 0.8.23: fewer lookups per draw, a cheaper device lock and recycled texture upload buffers. BO2_HS_OFF switches them off at run time.
+  if [ ! -f "$ROOT/conversion/.ios-release-0.8.23-hotspot" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/release-0.8.23-hotspot.patch"
+    touch "$ROOT/conversion/.ios-release-0.8.23-hotspot"
+  fi
+  cp "$HERE/LocalZombiesScript.h" "$HERE/LocalZombiesRuntime.inc" "$ROOT/conversion/runtime/win32/"
+  if [ ! -f "$ROOT/conversion/.ios-local-zombies" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/local-zombies.patch"
+    touch "$ROOT/conversion/.ios-local-zombies"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-hijacked-loading-labels" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/hijacked-loading-labels.patch"
+    touch "$ROOT/conversion/.ios-hijacked-loading-labels"
+  fi
+  # "+set fs_game" makes the engine load weapons from loose files, so every map
+  # (stock TranZit included) fails on the missing default weapon. The map's loose
+  # files are already merged into main, so the mod command line is not applied;
+  # undo it in a tree patched by an earlier setup.
+  if [ -f "$ROOT/conversion/.ios-local-zombies-commandline" ]; then
+    git -C "$ROOT/conversion" apply -R -p1 "$HERE/local-zombies-commandline.patch"
+    rm "$ROOT/conversion/.ios-local-zombies-commandline"
+  fi
+  if [ ! -f "$ROOT/conversion/.ios-unc-globe" ]; then
+    git -C "$ROOT/conversion" apply -p1 "$HERE/unc-globe.patch"
+    touch "$ROOT/conversion/.ios-unc-globe"
   fi
   say "source ready"
 }

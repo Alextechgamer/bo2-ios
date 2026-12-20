@@ -1,0 +1,49 @@
+--- a/runtime/win32/match_rules.cpp
++++ b/runtime/win32/match_rules.cpp
+@@ -17,6 +17,10 @@
+ extern "C" uint8_t win32_mem_read8(uint32_t va);
+ extern "C" void win32_mem_write8(uint32_t va, uint8_t v);
+ extern "C" void win32_mem_write32(uint32_t va, uint32_t v);
++
++#if defined(BO2_TARGET_ZMS)
++#include "LocalZombiesRuntime.inc"
++#endif
+ 
+ #if defined(BO2_TARGET_MPS)
+ extern "C" void* sub_59a120_impl(State*, uint32_t, void*);
+@@ -104,12 +108,25 @@
+ 
+ extern "C" __attribute__((used)) void* bo2_regles_find(State* s, uint32_t pc, void* mem) {
+     const uint32_t esp = s->gpr.rsp.dword;
++#if defined(BO2_TARGET_ZMS)
++    const bool localScript=!localPerk.empty() && win32_mem_read32(esp+4)==48u;
++    const uint32_t asset=localScript?win32_mem_read32(esp+8):0;
++    if(localScript && localAssetName(asset,bo2local::perkAsset)) {
++        if(const uint32_t h=localPerkTree()){
++            s->gpr.rax.dword=h;s->gpr.rsp.dword=esp+4;return mem;
++        }
++    }
++    const bool localRules=localScript && localAssetName(asset,kNom);
++#endif
+     if (win32_mem_read32(esp + 4) == 48u) {
+         const uint32_t p = win32_mem_read32(esp + 8);
+         size_t i = 0;
+         while (kNom[i] && win32_mem_read8(p + (uint32_t)i) == (uint8_t)kNom[i]) i++;
+         if (!kNom[i] && !win32_mem_read8(p + (uint32_t)i)) {
+             if (const uint32_t h = entete()) {
++#if defined(BO2_TARGET_ZMS)
++                if(localRules)localIncludeInRules(h);
++#endif
+                 static int n = 0;
+                 if (n++ < 3) fprintf(stderr, "[REGLES-GSC] servi (%d)\n", n);
+                 s->gpr.rax.dword = h;
+@@ -121,6 +138,9 @@
+     }
+     const bool script = win32_mem_read32(esp + 4) == 48u;
+     void* r = FIND_IMPL(s, pc, mem);
++#if defined(BO2_TARGET_ZMS)
++    if(localRules)localIncludeInRules(s->gpr.rax.dword);
++#endif
+     if (script && s->gpr.rax.dword) {
+         const uint32_t h = s->gpr.rax.dword, buf = win32_mem_read32(h + 8);
+         if (buf) {

@@ -1,0 +1,819 @@
+diff --git a/runtime/gfx/metal_backend.mm b/runtime/gfx/metal_backend.mm
+index a845734..0ae458d 100644
+--- a/runtime/gfx/metal_backend.mm
++++ b/runtime/gfx/metal_backend.mm
+@@ -234,6 +234,27 @@ struct TexStage { std::vector<uint8_t> bytes; uint32_t w, h, fmt, pitch;
+                   std::vector<uint32_t> mip_off, mip_pitch; };
+ std::mutex                                        g_texreg_mu;
+ std::vector<std::pair<uint32_t, TexStage>>        g_texreg_pending;
++// HS_POOL (0x400 in BO2_HS_OFF, fixed at startup): staging buffers of the per-frame dynamic textures (the 2 MB lighting volume,
++// one upload per frame) are recycled instead of freed by the pump and malloc-ed (fresh, page-faulting) by the next gfx_register_texture*.
++// Guarded by g_texreg_mu like g_texreg_pending.
++std::vector<std::vector<uint8_t>>                 g_texbuf_pool;
++static bool hs_pool_on() {
++    static const bool on = [] { const char* e = bo2_getenv("BO2_HS_OFF"); return !(e && (strtoul(e, nullptr, 16) & 0x400u)); }();
++    return on;
++}
++static inline void hs_stage_take(std::vector<uint8_t>& v, uint32_t need) {   // caller holds g_texreg_mu
++    // Only big uploads draw from the pool (the same 256 KB the recycler keeps), and only a buffer that is not much larger than the
++    // upload, so a small texture cannot hold on to the buffer the 2 MB lighting volume needs later in the frame.
++    if (!hs_pool_on() || need < (256u << 10) || g_texbuf_pool.empty()) return;
++    size_t best = g_texbuf_pool.size();
++    for (size_t i = 0; i < g_texbuf_pool.size(); ++i) {
++        size_t cap = g_texbuf_pool[i].capacity();
++        if (cap >= need && cap <= 2 * (size_t)need && (best == g_texbuf_pool.size() || cap < g_texbuf_pool[best].capacity())) best = i;
++    }
++    if (best == g_texbuf_pool.size()) return;
++    v.swap(g_texbuf_pool[best]);
++    g_texbuf_pool.erase(g_texbuf_pool.begin() + (long)best);
++}
+ std::unordered_map<uint32_t, id<MTLTexture>>      g_texreg;
+ // Dimensions of every registered texture, so a diagnostic can say whether a draw
+ // sampled a real image or a 1x1 solid — the difference between "the menu art is
+@@ -1493,6 +1514,7 @@ extern "C" void gfx_register_texture(uint32_t obj, uint32_t w, uint32_t h, uint3
+     std::lock_guard<std::mutex> lk(g_texreg_mu);
+     if (g_texreg_pending.size() > 4096) return;          // never grow unbounded
+     TexStage ts;
++    hs_stage_take(ts.bytes, bytes);
+     ts.bytes.assign((const uint8_t*)data, (const uint8_t*)data + bytes);
+     ts.w = w; ts.h = h; ts.fmt = fmt; ts.pitch = pitch;
+     g_texreg_pending.emplace_back(obj, std::move(ts));
+@@ -1521,6 +1543,7 @@ extern "C" void gfx_register_texture_mips(uint32_t obj, uint32_t w, uint32_t h,
+     std::lock_guard<std::mutex> lk(g_texreg_mu);
+     if (g_texreg_pending.size() > 4096) return;          // never grow unbounded
+     TexStage ts;
++    hs_stage_take(ts.bytes, bytes);
+     ts.bytes.assign((const uint8_t*)data, (const uint8_t*)data + bytes);
+     ts.w = w; ts.h = h; ts.fmt = fmt; ts.pitch = pitches[0];
+     ts.depth = 1; ts.faces = 1; ts.mips = mips;
+@@ -1538,6 +1561,7 @@ extern "C" void gfx_register_cube_mips(uint32_t obj, uint32_t size, uint32_t fmt
+     std::lock_guard<std::mutex> lk(g_texreg_mu);
+     if (g_texreg_pending.size() > 4096) return;
+     TexStage ts;
++    hs_stage_take(ts.bytes, bytes);
+     ts.bytes.assign((const uint8_t*)data, (const uint8_t*)data + bytes);
+     ts.w = size; ts.h = size; ts.fmt = fmt; ts.pitch = pitches[0];
+     ts.depth = 1; ts.faces = 6; ts.mips = mips;
+@@ -1562,6 +1586,7 @@ extern "C" void gfx_register_texture_vol(uint32_t obj, uint32_t w, uint32_t h,
+     std::lock_guard<std::mutex> lk(g_texreg_mu);
+     if (g_texreg_pending.size() > 4096) return;
+     TexStage ts;
++    hs_stage_take(ts.bytes, bytes);
+     ts.bytes.assign((const uint8_t*)data, (const uint8_t*)data + bytes);
+     ts.w = w; ts.h = h; ts.fmt = fmt; ts.pitch = pitch;
+     ts.depth = depth; ts.faces = faces; ts.slice_pitch = slice_pitch;
+@@ -4445,6 +4470,11 @@ static bool pump_on_main(PumpTiming& timing) {
+         {
+             std::vector<std::pair<uint32_t, TexStage>> take;
+             { std::lock_guard<std::mutex> lk(g_texreg_mu); take.swap(g_texreg_pending); }
++            struct HsRecycle { std::vector<std::pair<uint32_t, TexStage>>& t; ~HsRecycle() {   // keep the big staging buffers for the next frame
++                if (!hs_pool_on()) return;
++                std::lock_guard<std::mutex> lk(g_texreg_mu);
++                for (auto& kv : t) if (kv.second.bytes.capacity() >= (256u << 10) && kv.second.bytes.capacity() <= (4u << 20) && g_texbuf_pool.size() < 4) g_texbuf_pool.push_back(std::move(kv.second.bytes));
++            } } hs_recycle{take};
+             for (auto& kv : take) {
+                 // A 3D/cube volume is REWRITTEN every frame (the lighting volume
+                 // is copied in per frame), so "already registered" must not mean
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+index ada8cea..5c275e0 100644
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -25,6 +25,7 @@
+ #include <thread>
+ #include <chrono>
+ #include <mutex>               // g_d3d_mu, the D3D11 device lock (P651)
++#include <os/lock.h>           // os_unfair_lock for g_d3d_mu
+ #include <sys/stat.h>          // mkdir, for BO2_MSL_DUMP
+ #include <dirent.h>            // steam_dlc_zone_present
+ 
+@@ -543,6 +544,11 @@ extern "C" int win32_current_tid();
+ // so VB/IB overwrite each other and no coherent geometry survives to Draw).
+ extern "C" uint8_t  win32_mem_read8(uint32_t a);
+ extern "C" uint32_t win32_mem_read32(uint32_t a);
++// win32_mem_read32 is `memcpy(&v, g_base + a, 4)` in win32_runtime.cpp (flat guest map, bo2_g_base == g_base); every d3d call read
++// 4-6 stdcall args through that out-of-line function. Same expression, inlined here (calls after this line only).
++extern "C" uint8_t* bo2_g_base;
++static inline uint32_t hs_rd32(uint32_t a) { uint32_t v; memcpy(&v, bo2_g_base + a, 4); return v; }
++#define win32_mem_read32(a) hs_rd32(a)
+ extern "C" void     win32_mem_write32(uint32_t a, uint32_t v);
+ extern "C" uint32_t win32_guest_alloc(uint32_t size, uint32_t align);
+ static int g_geo = [] { const char* e = bo2_getenv("BO2_GEO_DUMP"); return e ? atoi(e) : 0; }();
+@@ -555,6 +561,27 @@ static int g_window_gfx = [] { return bo2_env_on("BO2_WINDOW") ? 1 : 0; }();
+ static const int g_track = (g_geo || g_window_gfx) ? 1 : 0;
+ struct GeoBuf { uint32_t backing, size, bind; };
+ static std::unordered_map<uint32_t, GeoBuf> g_geo_bufs;   // resource obj ptr -> backing
++// ── per-draw CPU on the producer thread ────────────────────────────────────────────────────────
++// The draw path did ~60 unordered_map / std::set lookups per DrawIndexed (16 constant-buffer slots x up to 4 finds,
++// the input layout, four shader-set .count(), SRV and shader-bind maps). Each is replaced by a cache whose key set
++// can only change at a few insert sites (versions bumped there). Nodes of g_geo_bufs / g_buf_gen / g_il are never
++// erased (grep: no erase/clear), and unordered_map keeps node addresses across rehash, so a found node stays valid.
++// Everything below is switchable in the SAME binary: BO2_HS_OFF=<hex mask> turns bits off (default 0 = all on),
++// BO2_HS_AB=<n> flips the mask between 0 and 0xffff every n presented frames and prints the producer thread's CPU
++// per frame for each mode ([HS-AB]); BO2_HS_VERIFY=1 re-runs the original lookup next to every cached one and counts
++// differences ([HS-VERIFY] ecarts=, must stay 0).
++enum { HS_BUF = 1, HS_CB = 2, HS_IL = 4, HS_SETS = 8, HS_SRV = 16, HS_SHBIND = 32, HS_DYN = 64, HS_STATE = 128, HS_MAP = 256, HS_ALL = 511, HS_LOCK = 512 /* fixed at startup, never flipped by BO2_HS_AB */ };
++static uint32_t g_hs_off = [] { const char* e = bo2_getenv("BO2_HS_OFF"); return e ? (uint32_t)strtoul(e, nullptr, 16) : 0u; }();
++static const bool g_hs_verify = bo2_env_on("BO2_HS_VERIFY");
++static uint64_t g_hs_ecarts = 0, g_hs_verifs = 0;
++static uint32_t g_hs_setver = 1;     // bumped at every insert into g_font_ps / g_lutgen_ps / g_lutuse_ps
++static uint32_t g_hs_srvver = 1;     // bumped at every write to g_geo_srv / g_srv_mip
++static uint32_t g_hs_stver = 1;      // bumped at every insert into g_blend_states / g_depth_states / g_raster_states
++static uint32_t g_hs_ringver = 1;    // bumped at every insert into, and every clear of, g_ui_ring_map
++static bool     g_hs_zero_key = false;   // a g_geo_bufs key 0 was inserted: the obj==0 early-out is off
++static uint64_t g_hs_frame_draws = 0;   // DrawIndexed calls handed to gfx_real_draw since the last Present (BO2_HS_AB)
++static uint64_t g_hs_dyn_up = 0, g_hs_dyn_same = 0, g_hs_dyn_bytes = 0, g_hs_dyn_same_bytes = 0;   // BO2_HS_VERIFY: dynamic-texture uploads and how many repeat the previous bytes
++static inline bool hs_on(uint32_t bit) { return !(g_hs_off & bit); }
+ static uint32_t g_geo_vb = 0, g_geo_vb_stride = 0, g_geo_vb_off = 0;
+ static uint32_t g_geo_ib = 0, g_geo_ib_fmt = 0, g_geo_ib_off = 0;
+ // Live path IA state (tracked whenever g_track, independent of the dump).
+@@ -746,6 +773,7 @@ static uint32_t g_backbuffer_res = 0;         // the swapchain buffer resource i
+ static uint32_t g_cur_il = 0;                 // IASetInputLayout
+ static uint32_t g_cur_vs = 0, g_cur_ps = 0;   // VS/PSSetShader
+ static bool g_cur_vs_vid = true;              // C46 : g_cur_vs lit SV_VertexID (vrai tant qu'on ne sait pas)
++static uint32_t g_cur_vs_vid_so = 0;           // the VS g_cur_vs_vid was computed for
+ static uint32_t g_vscb[kMaxCB] = {0}, g_pscb[kMaxCB] = {0};
+ static uint32_t g_pstex[kMaxPSTex] = {0};
+ static uint32_t g_psmip[kMaxPSTex] = {0};     // GfxDraw::psmip of the SRV bound per slot
+@@ -789,16 +817,76 @@ static std::unordered_map<uint32_t, uint32_t> g_ui_ring_map;
+ // constants — which for a per-object transform means the whole frame collapses onto
+ // one object's matrix.
+ static std::unordered_map<uint32_t, uint32_t> g_buf_gen;
+-static uint32_t buf_data_addr(uint32_t obj) {
++static uint32_t buf_data_addr_ref(uint32_t obj) {
+     auto b = g_geo_bufs.find(obj);
+     if (b != g_geo_bufs.end() && b->second.backing) return b->second.backing;
+     auto r = g_ui_ring_map.find(obj);
+     return (r != g_ui_ring_map.end()) ? r->second : 0;
+ }
+-static bool dyn_sans_tranche(uint32_t obj) {   // P772
++static bool dyn_sans_tranche_ref(uint32_t obj) {   // P772
+     auto b = g_geo_bufs.find(obj);
+     return obj && b != g_geo_bufs.end() && !b->second.backing && b->second.size && !g_ui_ring_map.count(obj);
+ }
++// direct-mapped cache obj -> node of g_geo_bufs (found nodes only) and of g_buf_gen.
++struct HsBufEnt { uint32_t obj; GeoBuf* node; uint32_t* gen; uint32_t rver, raddr; };   // rver/raddr: g_ui_ring_map[obj] (0 = absent) valid while rver == g_hs_ringver
++static HsBufEnt g_hs_buf[1024];
++static inline uint32_t hs_slot(uint32_t k) { return ((k >> 4) * 0x9E3779B1u) >> 22; }   // 10 bits; guest objects are 16-64 byte aligned
++static inline GeoBuf* hs_geo_node(uint32_t obj) {   // obj != 0
++    HsBufEnt& e = g_hs_buf[hs_slot(obj)];
++    if (e.obj == obj && e.node) return e.node;
++    const auto b = g_geo_bufs.find(obj);
++    if (b == g_geo_bufs.end()) return nullptr;
++    e.obj = obj; e.node = &b->second; e.gen = nullptr; e.rver = 0;
++    return e.node;
++}
++// g_buf_gen[obj] for an obj hs_geo_node() just returned a node for (so its entry is still e).
++static inline uint32_t& hs_gen_ref(uint32_t obj) {
++    HsBufEnt& e = g_hs_buf[hs_slot(obj)];
++    if (e.obj == obj && e.node) {
++        if (!e.gen) e.gen = &g_buf_gen[obj];
++        return *e.gen;
++    }
++    return g_buf_gen[obj];
++}
++
++static uint32_t buf_data_addr(uint32_t obj) {
++    if (!hs_on(HS_BUF) || g_hs_zero_key) return buf_data_addr_ref(obj);
++    uint32_t r;
++    if (!obj) r = 0;   // key 0 was never inserted into either map (g_hs_zero_key guards it)
++    else {
++        const GeoBuf* n = obj ? hs_geo_node(obj) : nullptr;
++        if (n && n->backing) r = n->backing;
++        else if (n) {   // a tracked buffer without backing: its ring slice, cached until the ring map changes
++            HsBufEnt& e = g_hs_buf[hs_slot(obj)];
++            if (e.rver != g_hs_ringver) { const auto q = g_ui_ring_map.find(obj); e.raddr = (q != g_ui_ring_map.end()) ? q->second : 0; e.rver = g_hs_ringver; }
++            r = e.raddr;
++        }
++        else { const auto q = g_ui_ring_map.find(obj); r = (q != g_ui_ring_map.end()) ? q->second : 0; }
++    }
++    if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; if (r != buf_data_addr_ref(obj)) ++g_hs_ecarts; }
++    return r;
++}
++// size of a tracked buffer (0 if g_geo_bufs has none) and its Map generation (g_buf_gen[obj], inserting like before).
++static uint32_t hs_buf_size(uint32_t obj) {
++    if (!hs_on(HS_CB) || g_hs_zero_key) { const auto b = g_geo_bufs.find(obj); return b != g_geo_bufs.end() ? b->second.size : 0; }
++    const GeoBuf* n = obj ? hs_geo_node(obj) : nullptr;
++    const uint32_t r = n ? n->size : 0;
++    if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; const auto b = g_geo_bufs.find(obj); if (r != (b != g_geo_bufs.end() ? b->second.size : 0)) ++g_hs_ecarts; }
++    return r;
++}
++static uint32_t hs_buf_gen(uint32_t obj) {
++    if (!hs_on(HS_CB) || g_hs_zero_key || !obj) return g_buf_gen[obj];
++    const uint32_t r = hs_gen_ref(obj);
++    if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; if (r != g_buf_gen[obj]) ++g_hs_ecarts; }
++    return r;
++}
++static bool dyn_sans_tranche(uint32_t obj) {   // P772
++    if (!hs_on(HS_BUF) || g_hs_zero_key) return dyn_sans_tranche_ref(obj);
++    bool r = false;
++    if (obj) { const GeoBuf* n = hs_geo_node(obj); r = n && !n->backing && n->size && !g_ui_ring_map.count(obj); }
++    if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; if (r != dyn_sans_tranche_ref(obj)) ++g_hs_ecarts; }
++    return r;
++}
+ static FILE*    g_geo_f = nullptr;
+ // Texture capture: turns the reconstruction from wireframe into a real image.
+ // Immutable textures arrive at CreateTexture2D with pInitialData (the fastfile
+@@ -1592,6 +1680,69 @@ static void rd_sortie(const char* why, uint32_t idxCount) {
+     if (puiss2(++n)) fprintf(stderr, "[RD-SORTIE] %s cumul=%llu idx=%u vs=%08x ps=%08x il=%08x vb=%08x ib=%08x stride=%u rtv=%08x\n", why, (unsigned long long)n,
+                              idxCount, g_cur_vs, g_cur_ps, g_cur_il, g_ui_vb, g_ui_ib, g_ui_stride, g_cur_rtv);
+ }
++// g_il.find(g_cur_il) and the shader-set membership tests, once per draw before.
++static const std::vector<GfxDrawElem>* hs_il(uint32_t il) {
++    static uint32_t last_obj = 0; static const std::vector<GfxDrawElem>* last_vec = nullptr;   // g_il is never erased
++    if (hs_on(HS_IL) && last_vec && il == last_obj) {
++        if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; const auto q = g_il.find(il); if (q == g_il.end() || &q->second != last_vec) ++g_hs_ecarts; }
++        return last_vec;
++    }
++    const auto q = g_il.find(il);
++    if (q == g_il.end()) return nullptr;
++    last_obj = il; last_vec = &q->second;
++    return last_vec;
++}
++struct HsPsFlags { uint32_t ps, ver; bool font, lutgen, lutuse; };
++static const HsPsFlags& hs_psf(uint32_t ps) {
++    static HsPsFlags tab[64]; static HsPsFlags tmp;
++    HsPsFlags& e = hs_on(HS_SETS) ? tab[(ps ^ (ps >> 8) ^ (ps >> 16)) & 63u] : tmp;
++    if (hs_on(HS_SETS) && e.ver == g_hs_setver && e.ps == ps) {
++        if (__builtin_expect(g_hs_verify, 0)) {
++            ++g_hs_verifs;
++            if (e.font != (g_font_ps.count(ps) != 0) || e.lutgen != (g_lutgen_ps.count(ps) != 0) || e.lutuse != (g_lutuse_ps.count(ps) != 0)) ++g_hs_ecarts;
++        }
++        return e;
++    }
++    e.ps = ps; e.ver = g_hs_setver;
++    e.font = g_font_ps.count(ps) != 0; e.lutgen = g_lutgen_ps.count(ps) != 0; e.lutuse = g_lutuse_ps.count(ps) != 0;
++    return e;
++}
++static inline bool ps_is_font(uint32_t ps)   { return hs_psf(ps).font; }
++static inline bool ps_is_lutgen(uint32_t ps) { return hs_psf(ps).lutgen; }
++static inline bool ps_is_lutuse(uint32_t ps) { return hs_psf(ps).lutuse; }
++// HS_SRV (2nd level): SRV object -> (texture, mip packing) for a view the slot cache missed; valid while g_hs_srvver is unchanged.
++static void hs_srv_lookup(uint32_t sv, uint32_t* tex, uint32_t* mip) {
++    struct E { uint32_t sv, ver, tex, mip; };
++    static E tab[1024];
++    const bool on = hs_on(HS_SRV);
++    E& e = tab[hs_slot(sv)];
++    if (on && e.ver == g_hs_srvver && e.sv == sv) {
++        *tex = e.tex; *mip = e.mip;
++        if (__builtin_expect(g_hs_verify, 0)) {
++            ++g_hs_verifs; const auto q = g_geo_srv.find(sv); const auto m = sv ? g_srv_mip.find(sv) : g_srv_mip.end();
++            if (*tex != (q != g_geo_srv.end() ? q->second : 0) || *mip != (m != g_srv_mip.end() ? m->second : 0)) ++g_hs_ecarts;
++        }
++        return;
++    }
++    const auto q = g_geo_srv.find(sv); const auto m = sv ? g_srv_mip.find(sv) : g_srv_mip.end();
++    *tex = q != g_geo_srv.end() ? q->second : 0; *mip = m != g_srv_mip.end() ? m->second : 0;
++    if (on) { e.sv = sv; e.ver = g_hs_srvver; e.tex = *tex; e.mip = *mip; }
++}
++// HS_STATE: OMSetBlendState / OMSetDepthStencilState / RSSetState look the bound object up in a hash map on every bind. Cache
++// key -> node (or "absent") per map; g_hs_stver is bumped at the three Create*State inserts, the only writers.
++template <class M> static const typename M::mapped_type* hs_state_find(M& m, uint32_t key) {
++    struct E { uint32_t key, ver; const typename M::mapped_type* v; };
++    static E tab[1024];
++    if (!hs_on(HS_STATE)) { const auto i = m.find(key); return i != m.end() ? &i->second : nullptr; }
++    E& e = tab[((key >> 4) * 0x9E3779B1u) >> 22];
++    if (e.ver == g_hs_stver && e.key == key) {
++        if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; const auto i = m.find(key); if (e.v != (i != m.end() ? &i->second : nullptr)) ++g_hs_ecarts; }
++        return e.v;
++    }
++    const auto i = m.find(key);
++    e.key = key; e.ver = g_hs_stver; e.v = i != m.end() ? &i->second : nullptr;
++    return e.v;
++}
+ static std::atomic<uint64_t> prepDrawNs{0}, prepDeviceWaitNs{0}, prepDrawCount{0};
+ extern "C" void bo2_draw_timing_take(double* draws, double* waits, uint64_t* calls) {
+     *draws = prepDrawNs.exchange(0, std::memory_order_relaxed) / 1000000.;
+@@ -1668,8 +1819,8 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+         return e ? (uint32_t)strtoul(e, nullptr, 10) : 8000u;
+     }();
+     if (cap && per_frame >= cap) { drop_cap++; return; }
+-    auto il = g_il.find(g_cur_il);
+-    if (il == g_il.end() || il->second.empty()) { rd_sortie("sans_il", idxCount); return; }
++    const std::vector<GfxDrawElem>* ilv = hs_il(g_cur_il);
++    if (!ilv || ilv->empty()) { rd_sortie("sans_il", idxCount); return; }
+     uint32_t vbd = buf_data_addr(g_ui_vb), ibd = buf_data_addr(g_ui_ib);
+     if (!vbd || !ibd) {
+         rd_sortie(!vbd ? "sans_vb" : "sans_ib", idxCount);
+@@ -1697,7 +1848,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+         return on;
+     }();
+     bool want[4] = {true, false, false, false};
+-    for (const GfxDrawElem& el : il->second)
++    for (const GfxDrawElem& el : *ilv)
+         if (el.slot >= 1 && el.slot <= 3) want[el.slot] = true;
+     uint32_t res_va[4] = {0, 0, 0, 0}, res_n[4] = {0, 0, 0, 0};
+     bool resident = c50;
+@@ -1737,7 +1888,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+ 
+     GfxDraw d{};
+     d.vs = g_cur_vs; d.ps = g_cur_ps;
+-    d.elems = il->second.data(); d.nelems = (uint32_t)il->second.size();
++    d.elems = ilv->data(); d.nelems = (uint32_t)ilv->size();
+     d.vb = vbp; d.vb_bytes = (uint32_t)vb_bytes;
+     d.vb_stride = g_ui_stride; d.vb_off = 0;
+     // THE EXTRA STREAMS. Only the slots this input layout actually reads from
+@@ -1773,7 +1924,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+     // with what it asks for. Its MSL declares one texture and one sampler and reads
+     // TEXCOORD0 + a colour; if all of that is present and it still writes nothing,
+     // the problem is not the input state.
+-    if (g_font_ps.count(g_cur_ps)) {
++    if (ps_is_font(g_cur_ps)) {
+         static uint32_t nfd = 0;
+         if (++nfd <= 10) {
+             uint32_t vbd2 = buf_data_addr(g_ui_vb);
+@@ -1819,11 +1970,13 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+     static uint32_t last_vs_addr[kMaxCB] = {0}, last_ps_addr[kMaxCB] = {0};
+     static uint32_t last_vs_gen[kMaxCB] = {0}, last_ps_gen[kMaxCB] = {0};
+     for (int i = 0; i < kMaxCB; i++) {
++        // HS_CB: an unbound slot (obj 0) resolves to nothing - no address, size 0, no gen read, not "dyn sans tranche".
++        const bool hs_cb = hs_on(HS_CB) && !g_hs_zero_key;
++        if (!hs_cb || g_vscb[i]) {
+         uint32_t a = buf_data_addr(g_vscb[i]);
+-        auto b = g_geo_bufs.find(g_vscb[i]);
+-        uint32_t n = (b != g_geo_bufs.end()) ? b->second.size : 0;
++        uint32_t n = hs_buf_size(g_vscb[i]);
+         if (a && n && n <= (1u << 20)) {
+-            uint32_t gen = g_buf_gen[g_vscb[i]];
++            uint32_t gen = hs_buf_gen(g_vscb[i]);
+             if (g_vscb[i] != last_vs_obj[i] || a != last_vs_addr[i] ||
+                 gen != last_vs_gen[i] || g_scratch_cb[i].size() != n) {
+                 g_scratch_cb[i].resize(n);
+@@ -1834,11 +1987,12 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+             d.vscb[i] = g_scratch_cb[i].data(); d.vscb_bytes[i] = n; d.vscb_fill[i] = g_cb_fill_of[i];
+         }
+         else if (!a && dyn_sans_tranche(g_vscb[i])) g_dynperdu_cb++;
+-        a = buf_data_addr(g_pscb[i]);
+-        b = g_geo_bufs.find(g_pscb[i]);
+-        n = (b != g_geo_bufs.end()) ? b->second.size : 0;
++        }
++        if (!hs_cb || g_pscb[i]) {
++        uint32_t a = buf_data_addr(g_pscb[i]);
++        uint32_t n = hs_buf_size(g_pscb[i]);
+         if (a && n && n <= (1u << 20)) {
+-            uint32_t gp = g_buf_gen[g_pscb[i]];
++            uint32_t gp = hs_buf_gen(g_pscb[i]);
+             if (g_pscb[i] != last_ps_obj[i] || a != last_ps_addr[i] ||
+                 gp != last_ps_gen[i] || g_scratch_cb[kMaxCB + i].size() != n) {
+                 g_scratch_cb[kMaxCB + i].resize(n);
+@@ -1850,6 +2004,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+             d.pscb_fill[i] = g_cb_fill_of[kMaxCB + i];
+         }
+         else if (!a && dyn_sans_tranche(g_pscb[i])) g_dynperdu_cb++;
++        }
+     }
+     for (int i = 0; i < kMaxPSTex; i++) d.pstex[i] = g_pstex[i];
+     for (int i = 0; i < kMaxPSTex; i++) d.psmip[i] = g_psmip[i];
+@@ -1920,7 +2075,8 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+     // THE FOG VALUES, by NAME and at the translator's own offsets. The floor and
+     // the far wall resolve to pure fog colour when the factor is 0, so these six
+     // vectors decide whether the washout that is left is a fog bug at all.
+-    if (bo2_getenv("BO2_FOG_PROBE") && g_fog_vs.count(g_cur_vs)) {
++    static const bool fog_probe = bo2_getenv("BO2_FOG_PROBE") != nullptr;
++    if (fog_probe && g_fog_vs.count(g_cur_vs)) {
+         // ⚠️ A RUN-WIDE CAP OF 3 REPORTED THE TITLE SCREEN'S SHADERS AND NOTHING
+         // ELSE — the first three fog draws of the run are 2D UI, and their fog
+         // constants are legitimately zero. Reading "the fog constants are zero"
+@@ -2047,7 +2203,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+     // REMEMBER WHERE THE LUT LANDS, on every generator draw and unconditionally:
+     // the consumer probe below has to compare against it, and a value that only
+     // exists when a probe is on is a value the probe cannot check.
+-    if (g_lutgen_ps.count(g_cur_ps)) {
++    if (ps_is_lutgen(g_cur_ps)) {
+         auto rv = g_rtv_res.find(g_cur_rtv);
+         if (rv != g_rtv_res.end() && rv->second) g_lut_rt_res = rv->second;
+     }
+@@ -2057,7 +2213,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+     // the declared sampler name at that index, the D3D register it was fed from,
+     // the resource and its dimensions — because the failure mode this shape
+     // invites is a PERMUTATION, and a permutation is invisible one slot at a time.
+-    if (g_lutuse_ps.count(g_cur_ps)) {
++    if (ps_is_lutuse(g_cur_ps)) {
+         // Run-wide caps of 4 and 6 are early-draw views, and this session has
+         // already been burned twice by exactly that (the fog probe reported the
+         // title screen's shaders, then reported "5/612 floats non-zero" off a
+@@ -2087,7 +2243,7 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+                                 "— every slot binds IDENTITY\n");
+         }
+     }
+-    if (g_lutgen_ps.count(g_cur_ps)) {
++    if (ps_is_lutgen(g_cur_ps)) {
+         static uint32_t nl = 0;
+         ++nl;
+         if (bo2_getenv("BO2_LUT_PROBE") && (nl <= 6 || (nl % 3000) == 0)) {
+@@ -2164,13 +2320,14 @@ static void real_draw(uint32_t idxCount, uint32_t startIdx, int32_t baseVtx) {
+         }
+     }
+     static const int nolutgen = bo2_getenv("BO2_UI_NOLUTGEN") ? 1 : 0;
+-    if (nolutgen && g_lutgen_ps.count(g_cur_ps)) {
++    if (nolutgen && ps_is_lutgen(g_cur_ps)) {
+         static uint32_t nskip = 0;
+         if (++nskip == 1)
+             fprintf(stderr, "[LUT] BO2_UI_NOLUTGEN: skipping the LUT generator so the "
+                             "composite resolves to black instead of placeholder white\n");
+         return;
+     }
++    ++g_hs_frame_draws;
+     gfx_real_draw(&d);
+ }
+ 
+@@ -3266,13 +3423,23 @@ static constexpr int      D3D_VTBL_SLOTS = 256;
+ // des mutex feuilles. Un seul mutex, pris apres le test de sentinelle, suffit.
+ // Temoins : [D3D-TID] (premier couple interface/methode/tid vu) et
+ // [D3D-MU #N] (acquisition contendue, en puissances de deux, attente en us).
+-static std::mutex g_d3d_mu;
++// HS_LOCK: the D3D11 device lock is taken and released ~10 times per draw. pthread_mutex costs two library calls and a
++// fairness check each time; os_unfair_lock is one inline CAS on the fast path and blocks in the kernel under contention. Same mutual
++// exclusion, same BasicLockable use (unique_lock). The primitive is chosen once at startup (BO2_HS_OFF bit 0x200 keeps std::mutex).
++struct HsMutex {
++    std::mutex sm; os_unfair_lock ul = OS_UNFAIR_LOCK_INIT;
++    const bool unfair = !(g_hs_off & HS_LOCK);
++    void lock() { if (unfair) os_unfair_lock_lock(&ul); else sm.lock(); }
++    bool try_lock() { return unfair ? os_unfair_lock_trylock(&ul) : sm.try_lock(); }
++    void unlock() { if (unfair) os_unfair_lock_unlock(&ul); else sm.unlock(); }
++};
++static HsMutex g_d3d_mu;
+ static uint64_t   g_d3d_contended = 0;       // sous g_d3d_mu
+ static uint64_t   g_d3d_wait_us   = 0;       // sous g_d3d_mu
+ static uint32_t   g_d3d_tids[16][D3D_VTBL_SLOTS];  // tids vus par methode, sous g_d3d_mu
+ 
+-static std::unique_lock<std::mutex> d3d_lock(int iface, int slot) {
+-    std::unique_lock<std::mutex> lk(g_d3d_mu, std::try_to_lock);
++static std::unique_lock<HsMutex> d3d_lock(int iface, int slot) {
++    std::unique_lock<HsMutex> lk(g_d3d_mu, std::try_to_lock);
+     if (!lk.owns_lock()) {
+         const auto t0 = std::chrono::steady_clock::now();
+         lk.lock();
+@@ -3377,7 +3544,7 @@ static void translate_shader(uint32_t so, int slot) {
+             if (mf) { fputs(msl, mf); fclose(mf); }
+         }
+         if (strstr(msl, "FontTextutre") || strstr(msl, "FontTexture")) {
+-            g_font_ps.insert(so);
++            g_font_ps.insert(so); ++g_hs_setver;
+             fprintf(stderr, "[FONT] pixel shader obj=%08x identified\n", so);
+         }
+         // BO2_UI_NOLUTGEN=1 — WORKAROUND, not a fix, for the missing
+@@ -3431,7 +3598,7 @@ static void translate_shader(uint32_t so, int slot) {
+             }
+         }
+         if (strstr(msl, "baseLut2D")) {
+-            g_lutgen_ps.insert(so);
++            g_lutgen_ps.insert(so); ++g_hs_setver;
+             fprintf(stderr, "[LUT] generator pixel shader obj=%08x "
+                             "identified\n", so);
+         }
+@@ -3443,7 +3610,7 @@ static void translate_shader(uint32_t so, int slot) {
+         // mismatch we are hunting.
+         if (slot == 9 && strstr(msl, "0.0009765625") &&
+             strstr(msl, "0.96875")) {
+-            g_lutuse_ps.insert(so);
++            g_lutuse_ps.insert(so); ++g_hs_setver;
+             fprintf(stderr, "[LUT] tone-map composite obj=%08x identified "
+                             "(1/1024 and 31/32 both present)\n", so);
+         }
+@@ -3524,6 +3691,35 @@ static void translate_shader(uint32_t so, int slot) {
+     if (slot != 9) vs_reads_vertex_id(so);   // memo avant d'effacer : VSSetShader le relit
+                 it->second.clear();                 // bytecode no longer needed
+ }
++// A/B harness (BO2_HS_AB=<n>: flip every n presented frames). Per mode: the CPU time (CLOCK_THREAD_CPUTIME_ID) the
++// presenting thread burnt between two Presents, divided by the DrawIndexed calls that frame handed to gfx_real_draw. Only frames
++// with >= 800 draws count (a match, not a menu) and the first 8 frames after a flip are dropped.
++struct HsAbStat { uint64_t frames = 0, draws = 0, cpu_ns = 0, rd_ns = 0, rd_calls = 0; };
++static void hs_frame_tick() {
++    static const uint32_t ab = [] { const char* e = bo2_getenv("BO2_HS_AB"); return e ? (uint32_t)strtoul(e, nullptr, 10) : 0u; }();
++    if (!ab && !g_hs_verify) return;
++    static HsAbStat st[2]; static uint64_t prev_cpu = 0, n = 0; static int prev_tid = -2; static uint32_t since_flip = 0;
++    const uint64_t rdns = prepDrawNs.load(std::memory_order_relaxed), rdn = prepDrawCount.load(std::memory_order_relaxed);   // wall time inside real_draw (our whole per-draw layer); reset by bo2_draw_timing_take at each published frame
++    const uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    const int tid = win32_current_tid();
++    const int mode = (g_hs_off & HS_ALL) ? 1 : 0;   // 0 = optimised (all on), 1 = reference path
++    if (ab && prev_cpu && tid == prev_tid && since_flip >= 8 && g_hs_frame_draws >= 800) {
++        HsAbStat& s = st[mode]; ++s.frames; s.draws += g_hs_frame_draws; s.cpu_ns += cpu - prev_cpu;
++        s.rd_ns += rdns; s.rd_calls += rdn;   // counters are reset by bo2_draw_timing_take at each published frame, after this tick
++    }
++    prev_cpu = cpu; prev_tid = tid; g_hs_frame_draws = 0; ++since_flip; ++n;
++    if (ab && n % ab == 0) { g_hs_off = (g_hs_off & HS_ALL) ? (g_hs_off & ~(uint32_t)HS_ALL) : (g_hs_off | HS_ALL); since_flip = 0; }
++    if (n % 600 == 0) {
++        fprintf(stderr, "[HS-AB] present=%llu tid=%d", (unsigned long long)n, tid);
++        for (int m = 0; m < 2; m++) {
++            const HsAbStat& s = st[m];
++            if (s.frames) fprintf(stderr, " | %s frames=%llu draws/frame=%.0f cpu/frame=%.3f ms = %.1f ns/draw, real_draw %.0f ns/call", m ? "REF" : "OPT",
++                                  (unsigned long long)s.frames, (double)s.draws / s.frames, s.cpu_ns / 1e6 / s.frames, (double)s.cpu_ns / s.draws, s.rd_calls ? (double)s.rd_ns / s.rd_calls : 0.0);
++        }
++        fprintf(stderr, " | [HS-VERIFY] verifs=%llu ecarts=%llu\n", (unsigned long long)g_hs_verifs, (unsigned long long)g_hs_ecarts);
++        if (g_hs_verify) fprintf(stderr, "[HS-DYN] uploads=%llu (%.1f MB) identical-to-previous=%llu (%.1f MB)\n", (unsigned long long)g_hs_dyn_up, g_hs_dyn_bytes / 1048576.0, (unsigned long long)g_hs_dyn_same, g_hs_dyn_same_bytes / 1048576.0);
++    }
++}
+ 
+ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+     if ((addr & 0xFF000000u) != D3D_VTBL_BASE) return false;
+@@ -4042,6 +4238,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+             }
+         }
+         g_present_frames++;   // progress signal for the no-progress runaway guard
++        hs_frame_tick();      // A/B switch + producer CPU per frame (BO2_HS_AB)
+         // Present IS the frame boundary for the live path: hand this frame's UI
+         // triangles to the Metal window and start collecting the next one.
+         if (g_window_gfx) {
+@@ -4054,7 +4251,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+             // The frame's draws have been consumed: recycle the ring and let
+             // each buffer take a fresh slice next frame.
+             g_ui_ring_off = 0;
+-            g_ui_ring_map.clear();
++            g_ui_ring_map.clear(); ++g_hs_ringver;
+             gfx_real_frame_end();
+         }
+         // P773 : sous Windows, Present(SyncInterval ≥ 1) attend le retour de trame : le jeu ne dépasse pas le
+@@ -4194,6 +4391,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+             }
+             // Buffers are created every frame by the UI; without a bound the map
+             // grows without limit over a long run.
++            if (!obj) g_hs_zero_key = true;
+             g_geo_bufs[obj] = { backing, width, bind };
+             g_d3d_refs[obj] = 1;                // P1049 : la reference que Create rend au jeu
+             tampons_morts_rendre();
+@@ -4660,7 +4858,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+             uint32_t vt = win32_mem_read32(d3d_iface_obj(D3D_IF_VIEW));
+             uint32_t obj = win32_guest_alloc(64, 4); win32_mem_write32(obj + 0, vt);
+             for (int i = 4; i < 64; i += 4) win32_mem_write32(obj + i, 0);
+-            g_geo_srv[obj] = res;
++            g_geo_srv[obj] = res; ++g_hs_srvver;
+             // D3D11_SHADER_RESOURCE_VIEW_DESC: Format 0, ViewDimension 4 (TEXTURE2D 4),
+             // Texture2D.MostDetailedMip 8, MipLevels 12 (-1 = down to the last level).
+             if (const uint32_t pv = arg(2); pv && win32_mem_read32(pv + 4) == 4) {
+@@ -4669,7 +4867,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 const auto t = g_tex2d_wh.find(res);
+                 const uint32_t tm = t != g_tex2d_wh.end() ? t->second.mips : 1;
+                 if (m0 || (nl != 0xFFFFFFFFu && tm != 1 && nl != tm)) {   // tm 0 = full chain
+-                    g_srv_mip[obj] = pk;
++                    g_srv_mip[obj] = pk; ++g_hs_srvver;
+                     static uint32_t nsm = 0;
+                     if (++nsm <= 16)
+                         fprintf(stderr, "[SRV-MIP] vue %08x ressource=%08x (mips %u) niveaux %u+%d (#%u)\n",
+@@ -4700,7 +4898,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+             uint32_t obj = win32_guest_alloc(64, 4);
+             win32_mem_write32(obj + 0, vt);
+             for (int i = 4; i < 64; i += 4) win32_mem_write32(obj + i, 0);
+-            if (res) g_geo_srv[obj] = res;
++            if (res) { g_geo_srv[obj] = res; ++g_hs_srvver; }
+             if (slot == 10 && g_depth_dsv) {   // D3D11_DEPTH_STENCIL_VIEW_DESC: Format 0, ViewDimension 4, Flags 8, MipSlice 12, FirstArraySlice 16, ArraySize 20
+                 const uint32_t pv = arg(2);
+                 fprintf(stderr, "[DEPTH-DSV] vue %08x ressource=%08x desc=%s format=%u dimension=%u drapeaux=%u mip=%u tranche=%u+%u\n",
+@@ -4759,7 +4957,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 bl.op_a       = win32_mem_read32(rt + 24);
+                 bl.write_mask = win32_mem_read32(rt + 28) & 0xFu;
+             }
+-            g_blend_states[obj] = bl;
++            g_blend_states[obj] = bl; ++g_hs_stver;
+             static uint32_t nbs = 0;
+             if (++nbs <= 12)
+                 fprintf(stderr, "[D3D-BLEND] state %08x: enable=%u rgb(%u,%u,op %u) "
+@@ -4795,7 +4993,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         dz.st_ops |= (win32_mem_read32(pd + 20 + 4 * i) & 0xFu) << (4 * i);
+                 }
+             }
+-            g_depth_states[obj] = dz;
++            g_depth_states[obj] = dz; ++g_hs_stver;
+             static uint32_t nds = 0, nst = 0, nst_jeu = 0;
+             nst_jeu += st_jeu;
+             if (++nds <= 12)
+@@ -4836,7 +5034,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                     fprintf(stderr, "[DEPTH-BIAS] etat de rasterisation : DepthBias=%d pente=%g max=%g DepthClipEnable=%u (%s)\n",
+                             er.biais, er.pente, er.biais_max, !er.pince_z, g_depth_bias ? "traduits" : "NON traduits");
+             }
+-            g_raster_states[obj] = er;
++            g_raster_states[obj] = er; ++g_hs_stver;
+             ++n_cull[er.cull & 3]; n_ciseau += er.ciseau;
+             if (puiss2(++nrs))
+                 fprintf(stderr, "[CISEAU] etats de rasterisation crees=%u dont ScissorEnable=1 : %u ; CullMode "
+@@ -5151,7 +5349,9 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 // ever uploaded it. Handled before the buffer path because a
+                 // texture is never in g_geo_bufs.
+                 {
+-                    auto dt = g_dyntex.find(arg(1));
++                    const bool hs_isbuf = hs_on(HS_MAP) && !g_hs_zero_key && arg(1) && hs_geo_node(arg(1));   // "a texture is never in g_geo_bufs"
++                    auto dt = hs_isbuf ? g_dyntex.end() : g_dyntex.find(arg(1));
++                    if (__builtin_expect(g_hs_verify, 0) && hs_isbuf) { ++g_hs_verifs; if (g_dyntex.find(arg(1)) != g_dyntex.end()) ++g_hs_ecarts; }
+                     if (dt != g_dyntex.end()) {
+                         // ⚠️ POOLING THIS BUFFER ACROSS LIVE TEXTURES CORRUPTS THE
+                         // PICTURE — tried, and it put GREEN VERTICAL BANDS on
+@@ -5215,9 +5415,11 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                     }
+                 }
+                 if (g_track) {
+-                    g_buf_gen[arg(1)]++;
+-                    auto b = g_geo_bufs.find(arg(1));
+-                    if (b != g_geo_bufs.end()) {
++                    // HS_MAP: one cached node lookup instead of g_buf_gen[]++ + g_geo_bufs.find (+ g_buf_gen[] again below)
++                    GeoBuf* gbp = (hs_on(HS_MAP) && !g_hs_zero_key && arg(1)) ? hs_geo_node(arg(1)) : nullptr;
++                    if (gbp) ++hs_gen_ref(arg(1)); else g_buf_gen[arg(1)]++;
++                    if (!gbp) { const auto bi = g_geo_bufs.find(arg(1)); if (bi != g_geo_bufs.end()) gbp = &bi->second; }
++                    if (gbp) {
+                         // Sous Windows un tampon dynamique garde son contenu jusqu'a son Map suivant, et
+                         // NO_OVERWRITE ajoute sans toucher a ce qui y est deja. La tranche d'anneau, elle,
+                         // est rendue a chaque Present, et l'adresse de la suivante depend de l'ordre des
+@@ -5228,29 +5430,29 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         // Stockage propre, garde d'un Map a l'autre ; les dessins recopient a chaque dessin
+                         // (sommets) ou a chaque Map (constantes, g_buf_gen).
+                         bool cb_neuf = false;
+-                        if (!b->second.backing && b->second.size && b->second.size <= (16u << 20)) {
+-                            b->second.backing = win32_guest_alloc((b->second.size + 15u) & ~15u, 16);
++                        if (!gbp->backing && gbp->size && gbp->size <= (16u << 20)) {
++                            gbp->backing = win32_guest_alloc((gbp->size + 15u) & ~15u, 16);
+                             static uint64_t n = 0, octets = 0;
+-                            if (b->second.backing) {
+-                                cb_neuf = true; ++n; octets += b->second.size;
++                            if (gbp->backing) {
++                                cb_neuf = true; ++n; octets += gbp->size;
+                                 if (n <= 2 || (n & (n - 1)) == 0)
+                                     fprintf(stderr, "[DYN-PERSISTANT] tampon dynamique #%llu (bind=%u, %u o) garde son "
+                                                     "contenu entre deux Map (%llu ko au total)\n",
+-                                            (unsigned long long)n, b->second.bind, b->second.size,
++                                            (unsigned long long)n, gbp->bind, gbp->size,
+                                             (unsigned long long)(octets >> 10));
+                             }
+                         }
+-                        if (b->second.backing) {          // static, created with data
+-                            if (g_buf_gen[arg(1)] == 1 && !cb_neuf) ++g_c50_statiques_mappes;   // C50 : plus resident
+-                            data = b->second.backing; pitch = b->second.size;
+-                        } else if (b->second.size) {
++                        if (gbp->backing) {          // static, created with data
++                            if (hs_buf_gen(arg(1)) == 1 && !cb_neuf) ++g_c50_statiques_mappes;   // C50 : plus resident
++                            data = gbp->backing; pitch = gbp->size;
++                        } else if (gbp->size) {
+                             // Dynamic: bump-allocate out of a fixed ring, so this
+                             // Map cannot land on the bytes another live buffer is
+                             // still using. Reset every Present, which is well
+                             // after the draws that read it.
+                             static uint32_t ring = 0, ring_sz = 32u << 20;
+                             if (!ring) ring = win32_guest_alloc(ring_sz, 16);
+-                            uint32_t need = (b->second.size + 15u) & ~15u;
++                            uint32_t need = (gbp->size + 15u) & ~15u;
+                             if (ring && need < ring_sz) {
+                                 // ONE slice per buffer per frame. Handing out a
+                                 // fresh slice on every Map loses everything an
+@@ -5262,12 +5464,12 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                                 auto prev = g_ui_ring_map.find(arg(1));
+                                 if (prev != g_ui_ring_map.end()) {
+                                     data  = prev->second;
+-                                    pitch = b->second.size;
++                                    pitch = gbp->size;
+                                 } else {
+                                     if (g_ui_ring_off + need > ring_sz) g_ui_ring_off = 0;
+                                     data  = ring + g_ui_ring_off;
+-                                    pitch = b->second.size;
+-                                    g_ui_ring_map[arg(1)] = data;
++                                    pitch = gbp->size;
++                                    g_ui_ring_map[arg(1)] = data; ++g_hs_ringver;
+                                     g_ui_ring_off += need;
+                                 }
+                             }
+@@ -5287,16 +5489,35 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 auto dt = g_dyntex.find(arg(1));
+                 if (g_window_gfx && dt != g_dyntex.end() && dt->second.backing) {
+                     static std::vector<uint8_t> tb;
+-                    tb.resize(dt->second.bytes);
+-                    win32_mem_read_block(tb.data(), dt->second.backing, dt->second.bytes);
++                    // HS_DYN: the guest backing is flat memory (bo2_g_base + va): hand gfx_register_texture* the guest bytes
++                    // directly instead of copying the whole texture into tb first (a 2 MB lighting volume every frame).
++                    const uint8_t* tbp;
++                    if (hs_on(HS_DYN) && (uint64_t)dt->second.backing + dt->second.bytes <= (1ull << 32)) {
++                        tbp = bo2_g_base + dt->second.backing;
++                        if (__builtin_expect(g_hs_verify, 0)) {
++                            tb.resize(dt->second.bytes); win32_mem_read_block(tb.data(), dt->second.backing, dt->second.bytes);
++                            ++g_hs_verifs; if (memcmp(tb.data(), tbp, dt->second.bytes) != 0) ++g_hs_ecarts;
++                        }
++                    } else {
++                        tb.resize(dt->second.bytes);
++                        win32_mem_read_block(tb.data(), dt->second.backing, dt->second.bytes);
++                        tbp = tb.data();
++                    }
++                    if (__builtin_expect(g_hs_verify, 0)) {   // measurement only: how many uploads repeat the previous bytes of the same texture?
++                        static std::unordered_map<uint32_t, uint64_t> last; uint64_t h = 1469598103934665603ull;
++                        const uint64_t* w64 = (const uint64_t*)tbp; for (uint32_t q = 0; q < dt->second.bytes / 8; q++) h = (h ^ w64[q]) * 1099511628211ull;
++                        auto it2 = last.find(arg(1)); ++g_hs_dyn_up; g_hs_dyn_bytes += dt->second.bytes;
++                        if (it2 != last.end() && it2->second == h) { ++g_hs_dyn_same; g_hs_dyn_same_bytes += dt->second.bytes; }
++                        last[arg(1)] = h;
++                    }
+                     if (dt->second.depth > 1)
+                         gfx_register_texture_vol(arg(1), dt->second.w, dt->second.h,
+                                                  dt->second.depth, 1, dt->second.fmt,
+-                                                 tb.data(), dt->second.bytes,
++                                                 tbp, dt->second.bytes,
+                                                  dt->second.pitch, dt->second.slice);
+                     else
+                         gfx_register_texture(arg(1), dt->second.w, dt->second.h,
+-                                             dt->second.fmt, tb.data(),
++                                             dt->second.fmt, tbp,
+                                              dt->second.bytes, dt->second.pitch);
+                     // IS THE FRAME WE ARE UPLOADING ACTUALLY BLACK? The user
+                     // reports brief full-screen black flashes, and there are two
+@@ -5308,7 +5529,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         g_dyntex_up++;
+                         bool black = true;
+                         for (uint32_t q = 0; q < dt->second.bytes && black; q += 997)
+-                            if (tb[q] > 8) black = false;
++                            if (tbp[q] > 8) black = false;
+                         if (black) g_dyntex_black++;
+                         if (bo2_getenv("BO2_DYNTEX") && (g_dyntex_up % 200) == 0)
+                             fprintf(stderr, "[DYNTEX] uploads=%llu black=%llu "
+@@ -5323,7 +5544,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         fprintf(stderr, "[DYNTEX] upload #%u obj=%08x %ux%u fmt=%u "
+                                         "pitch=%u first=%02x %02x %02x %02x\n",
+                                 nup, arg(1), dt->second.w, dt->second.h, dt->second.fmt,
+-                                dt->second.pitch, tb[0], tb[1], tb[2], tb[3]);
++                                dt->second.pitch, tbp[0], tbp[1], tbp[2], tbp[3]);
+                 }
+                 break; }
+             case 44: if (g_track) {              // RSSetViewports(Num,pViewports)
+@@ -5346,9 +5567,9 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                                 geo_f32(vp), geo_f32(vp+4), geo_f32(vp+8), geo_f32(vp+12)); }
+                      } break;
+             case 43: if (g_track) {              // RSSetState(pRasterizerState)
+-                        auto rs = g_raster_states.find(arg(1));
++                        const auto* rs = hs_state_find(g_raster_states, arg(1));
+                         // A null state means D3D's defaults, as for the blend and depth states below.
+-                        g_cur_raster = (rs != g_raster_states.end()) ? rs->second : kRasterDefaut;
++                        g_cur_raster = rs ? *rs : kRasterDefaut;
+                      } break;
+             case 45: if (g_track) {              // RSSetScissorRects(Num,pRects)
+                         uint32_t n = arg(1), p = arg(2);
+@@ -5744,10 +5965,9 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                      } break;
+             case 35: if (g_track) {              // OMSetBlendState(pState,Factor,Mask)
+                         uint32_t bs = arg(1);
+-                        auto b = g_blend_states.find(bs);
++                        const auto* b = hs_state_find(g_blend_states, bs);
+                         // A null state means "D3D defaults", not "keep the last".
+-                        g_cur_blend = (b != g_blend_states.end()) ? b->second
+-                                                                  : kBlendDefault;
++                        g_cur_blend = b ? *b : kBlendDefault;
+                      } break;
+             case 53: if (g_track) {              // ClearDepthStencilView(pDSV,Flags,Depth,Stencil)
+                         // ClearFlags: D3D11_CLEAR_DEPTH = 1, D3D11_CLEAR_STENCIL = 2 (the game passes its command
+@@ -5795,11 +6015,10 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         }
+                      } break;
+             case 36: if (g_track) {              // OMSetDepthStencilState(pState,StencilRef)
+-                        auto z = g_depth_states.find(arg(1));
++                        const auto* z = hs_state_find(g_depth_states, arg(1));
+                         // A null state means D3D's defaults, not "keep the last" —
+                         // the same rule OMSetBlendState above follows.
+-                        g_cur_depth = (z != g_depth_states.end()) ? z->second
+-                                                                  : kDepthDefault;
++                        g_cur_depth = z ? *z : kDepthDefault;
+                         if (g_cur_depth.st) {    // StencilRef belongs to the BINDING, not to the state object
+                             g_cur_depth.st_ref = arg(2) & 0xFFu;
+                             static uint64_t nl = 0; static uint32_t rmax = 0;
+@@ -5819,7 +6038,10 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 uint32_t so = arg(1);
+                 if (g_track) {
+                     if (slot == 9) g_cur_ps = so;
+-                    else { g_cur_vs = so; g_cur_vs_vid = !so || vs_reads_vertex_id(so); }   // C46
++                    else if (!hs_on(HS_SHBIND) || so != g_cur_vs || g_cur_vs_vid_so != so) {   // same VS again: g_cur_vs_vid is already its (memoised) answer
++                        g_cur_vs = so; g_cur_vs_vid = !so || vs_reads_vertex_id(so); g_cur_vs_vid_so = so;   // C46
++                    }
++                    else if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; if (g_cur_vs_vid != (!so || vs_reads_vertex_id(so))) ++g_hs_ecarts; }
+                 }
+                 if (!so) break;
+                 static const int dump = bo2_getenv("BO2_SHADER_DUMP") ? 1 : 0;
+@@ -5831,7 +6053,14 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                 // Translate on FIRST BIND: only the shaders the menu really uses
+                 // pay for it, and the cost is spread over frames instead of one
+                 // 2518-shader burst that trips the stall watchdog.
+-                translate_shader(so, slot);
++                // HS_SHBIND: g_sh_done[so] is set once and never cleared; skip the g_sh_done lookup for the shader just bound again.
++                static uint32_t hs_done_so[2] = {0, 0};
++                const int hs_k = slot == 9 ? 0 : 1;
++                if (!hs_on(HS_SHBIND) || so != hs_done_so[hs_k]) {
++                    translate_shader(so, slot);
++                    if (g_window_gfx && g_sh_done[so]) hs_done_so[hs_k] = so;
++                }
++                else if (__builtin_expect(g_hs_verify, 0)) { ++g_hs_verifs; const auto d = g_sh_done.find(so); if (d == g_sh_done.end() || !d->second) ++g_hs_ecarts; }
+                 break; }
+             case 8: if (g_track) {               // PSSetShaderResources(Start,Num,ppSRVs)
+                         // Record EVERY bind, including a non-zero StartSlot: the old
+@@ -5842,11 +6071,20 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
+                         g_last_srv_obj   = arg(3) ? win32_mem_read32(arg(3)) : 0;
+                         uint32_t st0 = arg(1), nn = arg(2), pp2 = arg(3);
+                         for (uint32_t i = 0; i < nn && st0 + i < kMaxPSTex; i++) {
++                            // HS_SRV: g_pstex/g_psmip of a slot are written only here, from (sv, g_geo_srv, g_srv_mip);
++                            // the same sv under the same g_hs_srvver gives the same answer, so skip the two finds.
++                            static uint32_t hs_sv[kMaxPSTex] = {0}, hs_ver[kMaxPSTex] = {0};
++                            {   const uint32_t sv0 = pp2 ? win32_mem_read32(pp2 + i * 4) : 0;
++                                if (hs_on(HS_SRV) && hs_ver[st0 + i] == g_hs_srvver && hs_sv[st0 + i] == sv0) {
++                                    if (__builtin_expect(g_hs_verify, 0)) {
++                                        ++g_hs_verifs; const auto q = g_geo_srv.find(sv0); const auto m = sv0 ? g_srv_mip.find(sv0) : g_srv_mip.end();
++                                        if (g_pstex[st0 + i] != (q != g_geo_srv.end() ? q->second : 0) || g_psmip[st0 + i] != (m != g_srv_mip.end() ? m->second : 0)) ++g_hs_ecarts;
++                                    }
++                                    continue;
++                                } }
+                             uint32_t sv = pp2 ? win32_mem_read32(pp2 + i * 4) : 0;
+-                            auto f2 = g_geo_srv.find(sv);
+-                            g_pstex[st0 + i] = (f2 != g_geo_srv.end()) ? f2->second : 0;
+-                            auto fm = sv ? g_srv_mip.find(sv) : g_srv_mip.end();
+-                            g_psmip[st0 + i] = fm != g_srv_mip.end() ? fm->second : 0;
++                            hs_srv_lookup(sv, &g_pstex[st0 + i], &g_psmip[st0 + i]);
++                            hs_sv[st0 + i] = sv; hs_ver[st0 + i] = g_hs_srvver;
+                         }
+                         // Le contexte TIENT chaque vue liee (dref_release) : la
+                         // nouvelle gagne une reference, celle qu'elle remplace la perd.

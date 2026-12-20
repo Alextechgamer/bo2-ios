@@ -73,15 +73,18 @@ struct BO2SteamLibraryView: View {
         defer { checking = false }
         let root = Bundle.main.bundleURL
         let bundledGame = root.appendingPathComponent("Game")
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        let bundled = FileManager.default.fileExists(atPath: bundledGame.path)
-        let game = bundled ? bundledGame : support?.appendingPathComponent("BO2GameFiles")
+        // the set of game files the launcher uses (the chosen one, else the only usable one); the bundle no
+        // longer always wins. A copy from a PC carries no Steam-built executables to check.
+        let choice = BO2ChooseAppGameFiles(nil)
+        let bundled = choice.source == .bundle
+        let fromCopy = choice.source == .documents
+        let game = choice.folder ?? (bundled ? bundledGame : BO2SteamDownloadFolder())
         let worker = Task.detached(priority: .utility) {
             let catalog = BO2RuntimeCatalog(bundleRoot: root)
             var result: [UInt32: BO2RuntimeCatalog.Availability] = [:]
             for appID in [UInt32(202970), 202990, 212910] {
                 try Task.checkCancellation()
-                do { result[appID] = try catalog.check(appID: appID, bundleRoot: root, gameRoot: game, downloaded: !bundled) }
+                do { result[appID] = try catalog.check(appID: appID, bundleRoot: root, gameRoot: game, downloaded: !bundled && !fromCopy, requireExecutable: !fromCopy) }
                 catch is CancellationError { throw CancellationError() }
                 catch { result[appID] = .unavailable("Installed files could not be verified") }
             }

@@ -39,3 +39,10 @@
 0x5f1b39  # saut sim
 0x627df0  # appel sim
 0x6c622a  # deroule sim
+# 6 more blocks that one iPhone Multiplayer match (16 Dec 2026, 1,159 interpreter entries) ran through the interpreter; the site kind was not recorded.
+0x4fcfd0  # ios
+0x61a510  # ios
+0x633d10  # ios
+0x806720  # ios
+0x810a20  # ios
+0x812520  # ios

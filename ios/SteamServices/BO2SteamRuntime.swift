@@ -136,10 +136,14 @@ final class BO2SteamRuntime: NSObject {
             let paths = try storage.paths(steamID: snapshot.steamID, appID: appID)
             _ = try storage.migrateLegacy(from: assets.appendingPathComponent("players"),
                 verifiedLegacySteamID: legacySteamID, steamID: snapshot.steamID, appID: appID)
-            let game = try gameDirectory(assets: assets, players: paths.players)
+            let game = try BO2GameAssetLinks.prepare(assets: assets, players: paths.players)
             guard SteamSignIn.revision == revision else { throw SteamError.disconnected }
+            var installedDLC = Set<UInt32>()
+            if appID == 202990 && BO2NuketownMPInstalled(game.path, owned.contains(219091)) {
+                installedDLC.insert(219091)
+            }
             let context = try BO2SteamRuntimeContext(services: services, steamID: snapshot.steamID,
-                appID: appID, ownedApps: owned, installedDLC: [])
+                appID: appID, ownedApps: owned, installedDLC: installedDLC)
             try await services.authentication.beginGameSession(appID: appID)
             guard SteamSignIn.revision == revision, context.steamID() == snapshot.steamID else {
                 context.close()
@@ -153,25 +157,7 @@ final class BO2SteamRuntime: NSObject {
         }
     }
 
-    private static func gameDirectory(assets: URL, players: URL) throws -> URL {
-        let files = FileManager.default
-        let game = players.deletingLastPathComponent().appendingPathComponent("game", isDirectory: true)
-        if let type = try? files.attributesOfItem(atPath: game.path)[.type] as? FileAttributeType {
-            guard type == .typeDirectory else { throw SteamFileError.invalid("Game storage must be an ordinary directory.") }
-        } else { try files.createDirectory(at: game, withIntermediateDirectories: true) }
-        var links = try files.contentsOfDirectory(at: assets, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.lowercased() != "players" }
-            .map { ($0.lastPathComponent, $0) }
-        links.append(("players", players))
-        for (name, target) in links {
-            let destination = game.appendingPathComponent(name)
-            let previous = try? files.destinationOfSymbolicLink(atPath: destination.path)
-            if previous == target.path { continue }
-            if previous != nil { try files.removeItem(at: destination) }
-            try files.createSymbolicLink(at: destination, withDestinationURL: target)
-        }
-        return game
-    }
+
 }
 
 /// Native game-thread callbacks use this synchronized, account-pinned context.
