@@ -1,0 +1,58 @@
+diff --git a/runtime/win32/remaining_dlls_impl.cpp b/runtime/win32/remaining_dlls_impl.cpp
+index a37ce77..08ab5c8 100644
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -2295,10 +2295,20 @@ static bool steam_dlc_zone_present(const char* name) {
+     return false;
+ }
++// Official Steam online = the launcher picked the online transport (Demonware matchmaking). The kit has no live
++// switch to Steam inside a running game, so this is fixed for the whole run.
++static bool steam_official_online() {
++    const char* mode = std::getenv("BO2_DW_TRANSPORT");
++    return mode && std::strcmp(mode, "online") == 0;
++}
+ static bool steam_dlc_answer(uint32_t id, bool owned, bool installed) {
+     // The pack table and the rule live in steam_dlc_table.h (Zombies packs also count on dlczmN_load_zm.ff).
++    // Ownership is checked only on official Steam online; offline, LOCAL, System Link and UNC check files only.
+     bool pack = false;
+     const bool files = steam_dlc_pack_files(id, pack, [](const char* name) { return steam_dlc_zone_present(name); });
+-    const bool answer = steam_dlc_rule(id, owned, installed, pack, files, bo2_env_on("BO2_DLC_INSTALLED_ONLY"));
+-    static DiagCounter<6> seen;   // 64 app ids, no lock (can be called from a hosted thread)
+-    if (seen.bump(id) == 0) fprintf(stderr, "[STEAM-DLC] %u owned %d installed %d files %d -> %d\n", id, (int)owned, (int)installed, (int)files, (int)answer);
++    const bool official = steam_official_online();
++    const bool answer = steam_dlc_rule(id, owned, installed, pack, files, bo2_env_on("BO2_DLC_INSTALLED_ONLY"), official);
++    static DiagCounter<6> seen_offline, seen_online;   // 64 app ids each, no lock (can be called from a hosted thread)
++    if ((official ? seen_online : seen_offline).bump(id) == 0)
++        fprintf(stderr, "[STEAM-DLC] %u online %d owned %d installed %d files %d -> %d\n",
++                id, (int)official, (int)owned, (int)installed, (int)files, (int)answer);
+     return answer;
+diff --git a/runtime/win32/steam_dlc_table.h b/runtime/win32/steam_dlc_table.h
+index 7ecf0b8..fffff24 100644
+--- a/runtime/win32/steam_dlc_table.h
++++ b/runtime/win32/steam_dlc_table.h
+@@ -13,6 +13,7 @@
+ 
+ struct SteamDlcPackFiles { uint32_t id; const char* names[3]; };
+ static const SteamDlcPackFiles kSteamDlcPackFiles[] = {
++    {219091u, {"mp_nuketown_2020.ff", nullptr, nullptr}},
+     {219097u, {"dlc1_load_mp.ff", nullptr, nullptr}},
+     {219098u, {"dlc2_load_mp.ff", nullptr, nullptr}},
+     {219101u, {"dlc3_load_mp.ff", nullptr, nullptr}},
+@@ -38,8 +39,15 @@ static bool steam_dlc_pack_files(uint32_t id, bool& pack, Present present) {
+     return false;
+ }
+ 
+-// installed OR (owned AND id != 219091 AND not BO2_DLC_INSTALLED_ONLY AND (not a pack OR its files are here)).
+-static inline bool steam_dlc_rule(uint32_t id, bool owned, bool installed, bool pack, bool files, bool installedOnly) {
++// Official Steam online: installed OR (owned AND id != 219091 AND not BO2_DLC_INSTALLED_ONLY AND (not a pack OR its files are here)).
++// Offline / LOCAL / System Link / UNC: a pack (including Nuketown 2025 = 219091) is available whenever its files are present;
++// no ownership required. Missing files are never offered. Non-pack ids keep the ownership/installed check.
++static inline bool steam_dlc_rule(uint32_t id, bool owned, bool installed, bool pack, bool files,
++                                  bool installedOnly, bool officialOnline = true) {
++    if (!officialOnline) {
++        if (pack) return files;
++        return installed || (owned && !installedOnly);
++    }
+     const bool by_ownership = owned && id != 219091u && !installedOnly && (!pack || files);
+     return installed || by_ownership;
+ }
