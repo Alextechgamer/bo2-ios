@@ -60,7 +60,7 @@ ARM64 code.
 
 One **GameFiles** folder in the Files app now holds every set of game files (the Steam download in `GameFiles/Steam`, a copy from a PC in
 a folder of its own). **Game Files** lists the sets, shows what each is missing, and the app remembers the one you pick. Saves are shared
-between sets, extra PC files in a set are ignored, and DLC packs show whether their files are there and whether your account owns them.
+between sets, extra PC files in a set are ignored, and DLC packs show whether their files are there (playable offline and on UNC whenever the files are present; Steam online also checks ownership on your account).
 See [docs/INSTALL.md](docs/INSTALL.md#game-files) and [CHANGELOG.md](CHANGELOG.md).
 
 ## What's new in 0.8.21

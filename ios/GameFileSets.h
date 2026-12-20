@@ -73,7 +73,7 @@ extern NSString *const BO2GameSetFlatCopyName;   // "PC copy"
 @interface BO2GameSetStatus : NSObject
 @property(nonatomic, strong) BO2GameSet *set;
 @property(nonatomic, strong) NSArray<BO2GameSetModeStatus *> *modes;
-@property(nonatomic, strong) NSArray<NSString *> *dlcLines;   // "Revolution: files here, you own it: playable"
+@property(nonatomic, strong) NSArray<NSString *> *dlcLines;   // "Revolution: files here: playable offline, on UNC and on Steam online"
 @property(nonatomic, copy) NSString *language;                // the language the check looked at ("English")
 @property(nonatomic) unsigned long long totalBytes;           // everything in the folder
 @property(nonatomic) BOOL stillChanging;                      // a copy into it is still running: not looked at yet
@@ -86,7 +86,7 @@ BO2GameSetStatus *BO2GameSetStatusIn(BO2GameSetPlaces *places, BO2GameSet *set, 
 NSArray<BO2GameSetStatus *> *BO2GameSetStatuses(NSArray<NSString *> *modes);
 
 // One line per DLC pack for a folder (see InstalledContent.h for the packs and their files). ownership: the receipt
-// (owned / installed app ids); nil = no receipt, ownership is only known when the game starts.
+// (owned / installed app ids); nil = no receipt, offline and UNC still use files, Steam online needs ownership.
 NSArray<NSString *> *BO2DLCLinesForFolder(NSURL *folder, NSDictionary * _Nullable receipt);
 // Is the pack's load zone in the folder's zone/ (or a folder below it)? Links are followed.
 BOOL BO2DLCZonePresent(NSURL *folder, const char *zoneName);

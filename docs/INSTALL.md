@@ -231,7 +231,7 @@ The app checks that the files each mode needs are there and not empty. It does n
 
 ### DLC maps
 
-The sets screen shows one line per DLC pack for each set. A pack is unlocked in the game when **you own it and its files are in the set**: Steam ownership alone, or files alone, unlock nothing. Ownership is only known in a Steam session; outside one, only Nuketown 2025 is offered. Multiplayer packs count on their `dlcN_load_mp.ff` file and Zombies packs on `dlczmN_load_zm.ff`, or on the older name `dlcN_load_zm.ff` (the runtime patch `ios/release-0.8.23.patch` adds this rule; see the [changelog](../CHANGELOG.md#0823-december-2026)).
+The sets screen shows one line per DLC pack for each set. **Steam ownership is checked only on official Steam online** (Demonware matchmaking). In every other mode — offline, LOCAL, System Link and UNC servers — a pack is available whenever its files are present in the chosen set. The file check stays everywhere: a pack whose files are missing is never offered, in any mode. The ownership receipt is only about starting the game without a Steam sign-in, not about DLC offline. Multiplayer packs count on their `dlcN_load_mp.ff` file, Nuketown 2025 (219091) on `mp_nuketown_2020.ff`, and Zombies packs on `dlczmN_load_zm.ff` or the older name `dlcN_load_zm.ff` (the runtime patch `ios/release-0.8.23.patch` adds this rule; see the [changelog](../CHANGELOG.md#0823-december-2026)).
 
 ## Controls
 

@@ -253,14 +253,12 @@ static NSString *DLCPartText(NSURL *folder, unsigned app, const char *zone, cons
 #endif
     BOOL own = NO;
     for (NSNumber *a in [owned arrayByAddingObjectsFromArray:installed]) if ([a isKindOfClass:NSNumber.class] && a.unsignedIntValue == app) own = YES;
-    if (!receipt) {
-        if (!files) return nil;
-        return seen ? @"files here, ownership checked when the game starts" : @"files here, not used by the game in this version";
+    if (!files) {
+        return own ? @"files missing" : nil;
     }
-    if (files && own) return seen ? @"files here, you own it: playable" : @"files here, you own it, not used by the game in this version";
-    if (files) return @"files here, not owned: hidden in the game";
-    if (own) return @"owned, files missing";
-    return nil;
+    if (!seen) return @"files here, not used by the game in this version";
+    if (receipt && own) return @"files here: playable offline, on UNC and on Steam online";
+    return @"files here: playable offline and on UNC; Steam online needs the pack on your account";
 }
 
 NSArray<NSString *> *BO2DLCLinesForFolder(NSURL *folder, NSDictionary *receipt) {
