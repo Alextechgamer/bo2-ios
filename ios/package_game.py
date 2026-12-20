@@ -111,7 +111,7 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
         shutil.copyfile(src/"SteamInstaller.h",stage/"SteamInstaller.h")
         for name in ("TouchOverlay.h","TouchOverlay.m"): shutil.copyfile(src/name,stage/name)
         for name in ("UNCDirectory.h","UNCDirectory.m","UNCServerBrowser.h","UNCServerBrowser.m"): shutil.copyfile(src/name,stage/name)
-        for name in ("RunMemory.h","UNCMatchHost.h","UNCHost.h","UNCHostLAN.h","UNCHostForm.h","UNCJoin.h","UNCMatchMenu.inc","UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCQuickJoin.h","UNCFlow.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
+        for name in ("RunMemory.h","UNCMatchHost.h","UNCHost.h","UNCHostLAN.h","UNCHostForm.h","UNCJoin.h","UNCMatchMenu.inc","UNCSession.h","UNCSession.mm","UNCProtocol.h", "UNCPunch.h","UNCNetInfo.h","UNCQuickJoin.h","UNCFlow.h","UNCProtocol.cpp"): shutil.copyfile(src/name,stage/name)
         for name in ("GameFileImport.h","GameFileImport.m","GameFileSets.h","GameFileSets.m","GameFileCheck.h","GameFileCheck.m","GameFileCheckView.h","GameFileCheckView.m"): shutil.copyfile(src/name,stage/name)
         for name in ("LocalContent.h","LocalContent.m","BO2CustomMap.h","BO2CustomMap.m","BO2HijackedMap.h"): shutil.copyfile(src/name,stage/name)
         for name in ("BO2FrameCap.h","BO2TouchSprint.h","RunLogs.h"): shutil.copyfile(src/name,stage/name)

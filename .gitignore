@@ -61,6 +61,7 @@
 !/ios/UNCHostLAN.h
 !/ios/UNCHostForm.h
 !/ios/UNCMatchHost.h
+!/ios/UNCNetInfo.h
 !/ios/UNCMatchMenu.inc
 !/ios/RunMemory.h
 !/ios/UNCPing.h
@@ -90,6 +91,8 @@
 !/ios/tests/UNCHostTests.cpp
 !/ios/tests/UNCHostLANTests.cpp
 !/ios/tests/UNCMatchHostTests.cpp
+!/ios/tests/UNCLanTests.cpp
+!/ios/tests/run_unc_host_tests.sh
 !/ios/tests/UNCHostMenuTests.lua
 !/ios/tests/UNCMatchPublisherTests.mm
 !/ios/tests/ZombieReadyTests.lua

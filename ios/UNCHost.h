@@ -10,6 +10,7 @@ enum class HostPhase { Waiting, Starting, Playing, Returning };
 // supplies its active protocol, schema and occupancy (including loading players).
 struct HostLobby {
     std::string name, map, gametype, mode, location, installID, pin;
+    std::string laddr{};   // own network address, see lanAddressValid; empty when none is listed
     unsigned players=0, capacity=0, protocol=0, checksum=0, readyPlayers=0;
     HostPhase phase=HostPhase::Waiting;
 };
@@ -25,6 +26,32 @@ inline bool hostNameValid(const std::string &name) {
         [](unsigned char c){return c<32 || c>126 || c=='\\' || c=='"' || c==';';});
 }
 
+// The host's address on its own network as "a.b.c.d:port" (the \laddr\ listing key): private IPv4 only (10/8, 172.16/12,
+// 192.168/16), port 1..65535. A public, shared (100.64/10), loopback or link-local address is never listed.
+inline bool lanAddressValid(const std::string &value) {
+    unsigned part[4]={0,0,0,0},port=0,digits=0,field=0;
+    for(size_t i=0;i<value.size();++i){
+        char c=value[i];
+        if(c>='0' && c<='9'){
+            if(++digits>5)return false;
+            if(field<4)part[field]=part[field]*10+unsigned(c-'0');else port=port*10+unsigned(c-'0');
+        }else if(c=='.' && field<3 && digits){++field;digits=0;}
+        else if(c==':' && field==3 && digits){field=4;digits=0;}
+        else return false;
+    }
+    if(field!=4 || !digits || !port || port>65535)return false;
+    for(unsigned p:part)if(p>255)return false;
+    return part[0]==10 || (part[0]==172 && part[1]>=16 && part[1]<=31) || (part[0]==192 && part[1]==168);
+}
+
+// ip in host byte order: 10/8, 172.16/12, 192.168/16.
+inline bool lanRange(uint32_t ip) {return (ip>>24)==10 || (ip>>20)==0xac1 || (ip>>16)==0xc0a8;}
+// A first packet from `source` (a private address) arrives while a direct route to `route` (the guest's public mapping the
+// directory named) is still unanswered: the guest is behind the same router as this host (see MatchHost::lanGuest).
+inline bool lanRebindAllowed(uint32_t source,uint32_t route,bool relay,bool heard,bool forwarded,bool playing,bool live) {
+    return lanRange(source) && live && route && !lanRange(route) && !relay && !heard && !forwarded && !playing;
+}
+
 inline std::optional<std::string> hostInfo(const HostLobby &lobby) {
     if(!hostNameValid(lobby.name))return {};
     if((lobby.mode!="mp" && lobby.mode!="zm") || !hostToken(lobby.map,63) || !hostToken(lobby.gametype,31) ||
@@ -33,6 +60,7 @@ inline std::optional<std::string> hostInfo(const HostLobby &lobby) {
        lobby.readyPlayers>lobby.players)return {};
     if(lobby.map.compare(0,3,lobby.mode+"_") || lobby.gametype=="k9" || lobby.gametype=="K9")return {};
     if(!lobby.location.empty() && (lobby.mode!="zm" || !hostToken(lobby.location,31)))return {};
+    if(!lobby.laddr.empty() && !lanAddressValid(lobby.laddr))return {};
     std::string phase;
     switch(lobby.phase){
         case HostPhase::Waiting: phase=lobby.mode=="zm" && lobby.players==lobby.readyPlayers?"ready":"wait";break;
@@ -46,6 +74,7 @@ inline std::optional<std::string> hostInfo(const HostLobby &lobby) {
         "\\protocol\\"+std::to_string(lobby.protocol)+"\\netfieldchk\\"+std::to_string(lobby.checksum)+
         "\\mode\\"+lobby.mode+"\\plat\\ios\\uid\\"+lobby.installID+"\\showip\\0";
     if(!lobby.location.empty())info+="\\zmloc\\"+lobby.location;
+    if(!lobby.laddr.empty())info+="\\laddr\\"+lobby.laddr;
     if(!lobby.pin.empty())info+="\\pin\\"+lobby.pin;
     return info;
 }

@@ -85,6 +85,28 @@ int main(){
     assert(sendto(guest,answer.data(),answer.size(),0,(sockaddr*)&client,sizeof(client))==ssize_t(answer.size()));
     pump(200);
     assert(peer.read()==answer);
+    // A server browser's ping through an admitted route is answered with the same token (letters and digits as the relay sends
+    // them, up to 23 characters); a stranger, a longer token and a malformed one get nothing.
+    auto answers=[&](TestSocket &who){
+        int count=0;pollfd q{who.fd,POLLIN,0};
+        while(poll(&q,1,30)>0){char t[64];if(recv(who.fd,t,sizeof t,0)<=0)break;++count;}
+        return count;
+    };
+    peer.write("T6IX1 ping a1B2c3D4e5F6g7H8i9");pump(300);
+    assert(peer.read()=="T6IX1 pong a1B2c3D4e5F6g7H8i9");
+    peer.write("T6IX1 ping abcdefghijklmnopqrstuvw");pump(301);
+    assert(peer.read()=="T6IX1 pong abcdefghijklmnopqrstuvw");
+    peer.write("T6IX1 ping abcdefghijklmnopqrstuvwx");pump(302);
+    peer.write("T6IX1 ping bad token");pump(303);
+    peer.write("T6IX1 ping ");pump(304);
+    stranger.write("T6IX1 ping a1B2c3D4e5F6g7H8i9");pump(305);
+    assert(answers(peer)==0 && answers(stranger)==0);
+    // At most 50 answers a second; the budget comes back in the next second.
+    for(int i=0;i<60;++i)peer.write("T6IX1 ping p"+std::to_string(i));
+    pump(306);
+    assert(answers(peer)==48);   // two of this second's 50 went out above
+    peer.write("T6IX1 ping again");pump(1100);
+    assert(peer.read()=="T6IX1 pong again");
     // A transport handshake does not count as a party member.
     pump(1200);
     assert(poll(&pending,1,10)==0);
