@@ -109,6 +109,19 @@ static uint32_t ClientState(void *handle, BOOL mp) {
     return value;
 }
 
+// The multiplayer lobby this game hosts: bit 0 it is the host, bit 1 the party exists, bit 2 the party is awake (it
+// sleeps during a match). Guest words g_lobbyData+0x9584, +0x958c and +0x9590.
+static uint32_t HostedParty(void *handle,BOOL zombies) {
+    uint8_t **arena=dlsym(handle,"bo2_g_base");
+    const uint8_t *base=arena ? *arena : NULL;
+    if (!base) return 0;
+    uint32_t host,member,active;
+    // Multiplayer words at 0x11d2a44/4c/50; the same three party words in the Zombies executable are 0x11d0ad4/dc/e0.
+    const uint32_t at=zombies?0x11d0ad4:0x11d2a44;
+    memcpy(&host,base+at,4); memcpy(&member,base+at+8,4); memcpy(&active,base+at+12,4);
+    return (host?1:0)|(member?2:0)|(active?4:0);
+}
+
 // The frontend can still be loading when the first connect is queued. Repeat
 // it only while the client connection state has not moved at all.
 static void QueueConnect(void *handle, void (*queue)(const char *), NSString *command, BOOL mp, unsigned retries) {
@@ -648,6 +661,7 @@ static NSString *const kMapDownloadText = @"github.com/Liam-McCormack-Github/bo2
     int64_t _hostDeadline;
     BOOL _hostStarting;
     BOOL _hostPlaying;
+    BOOL _closeForSteam;               // STEAM was chosen in the game: it is closing, the next opening connects first
     id _hostObserver;
     BO2UNCMatchPublisher *_publisher;
     BOOL _gameEnded;
@@ -982,6 +996,18 @@ static NSString *const kMapDownloadText = @"github.com/Liam-McCormack-Github/bo2
         __weak typeof(self) weakSelf = self;
         _launcherPadTimer = [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES
             block:^(NSTimer *timer) { [weakSelf pollLauncherPad]; }];
+    }
+    NSDictionary *next = _started ? nil : [NSUserDefaults.standardUserDefaults dictionaryForKey:@"BO2SteamNextStart"];
+    if (next) {   // STEAM was chosen in the game (closeForSteam:). Used once, and dropped if the app was not reopened soon.
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:@"BO2SteamNextStart"];
+        NSString *mode = next[@"mode"];
+        NSDate *chosen = next[@"at"];
+        const NSTimeInterval age = [chosen isKindOfClass:NSDate.class] ? -chosen.timeIntervalSinceNow : -1;
+        if (age >= 0 && age < 900 && [mode isKindOfClass:NSString.class] && Modes()[mode] && !_checking &&
+            [BO2SteamSignIn accountName].length) {
+            [self startSteam:mode online:YES];
+            return;
+        }
     }
     NSString *steamMode = [NSUserDefaults.standardUserDefaults stringForKey:@"BO2RequestedSteamMode"];
     if (Modes()[steamMode ?: @""] && !_started && !_checking) {
@@ -1832,11 +1858,87 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         }
     }];
 }
+// STEAM in the game's main menu. A host listing that outlives the lobby is withdrawn first; this build then closes the game and
+// the next opening connects to Steam before the game starts and goes straight into the same mode (askCloseForSteam:).
+- (void)connectSteam {
+    if (_gameEnded || _closeForSteam) { fprintf(stderr,"[steam-tap] not started: the game is closing\n"); return; }
+    if (_onlineRequested) {
+        fprintf(stderr,"[steam-tap] not started: already on Steam\n");
+        [self steamNotice:@"Already connected to Steam."];
+        return;
+    }
+    if (_publisher) {
+        // STEAM is a main menu row, so the player has normally left the lobby already, but the listing outlives it until its own deadline
+        // (9 s after the last lobby report, 2 minutes while a match loads). A tap in that window used to be refused and looked dead.
+        const uint32_t state=ClientState(_game,!_uncZombies),party=HostedParty(_game,_uncZombies);
+        const BOOL stillHosting=state==10 || _hostPlaying || (party&3)==3;
+        fprintf(stderr,"[steam-tap] a host listing is up: state=%u party=%u playing=%d -> %s\n",state,party,_hostPlaying,
+                stillHosting?"still hosting, not started":"the lobby was left, withdrawing the listing now");
+        if (stillHosting) { [self steamNotice:@"You are hosting a lobby. Leave it first, then choose STEAM again."]; return; }
+        [self endUNCMatch];   // sends bye to the directory before the game closes
+    }
+    if (_uncBusy) { fprintf(stderr,"[steam-tap] not started: a join is running\n"); [self steamNotice:@"A join is running. Cancel it, then choose STEAM again."]; return; }
+    if (self.presentedViewController) { fprintf(stderr,"[steam-tap] not started: another screen is open\n"); return; }
+    if (![BO2SteamSignIn accountName].length) {
+        fprintf(stderr,"[steam-tap] sign in first\n");
+        if (_guestMenu) [self finishUNCAttempt:@"Sign in, then choose STEAM again."];
+        [BO2SteamSignIn presentFromViewController:self];
+        return;
+    }
+    [self askCloseForSteam:nil];
+}
+// A short line over the game (the UNC notice), for a tap that cannot start anything.
+- (void)steamNotice:(NSString *)text {
+    [self showUNCNotice:text cancellable:NO];
+    const NSUInteger generation=_joinGeneration;__weak typeof(self) weakSelf=self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        typeof(self) self=weakSelf;
+        if(self && generation==self->_joinGeneration && !self->_uncBusy)[self clearUNCNotice];
+    });
+}
+// STEAM remembers the mode and closes the game; the next opening connects before the game starts and goes straight into that
+// mode (viewDidAppear:).
+- (void)askCloseForSteam:(NSString *)reason {
+    NSString *mode=_uncZombies?@"zms":@"mps";
+    UIAlertController *ask=[UIAlertController alertControllerWithTitle:@"Connect to Steam?"
+        message:[NSString stringWithFormat:@"%@The game has to close first. Open it again and it will connect to Steam and go straight to %@.",
+                 reason?[reason stringByAppendingString:@" "]:@"",Modes()[mode]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [ask addAction:[UIAlertAction actionWithTitle:@"Not Now" style:UIAlertActionStyleCancel handler:nil]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"Close Game" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action){ [self closeForSteam:mode]; }]];
+    [self presentViewController:ask animated:YES completion:nil];
+}
+- (void)closeForSteam:(NSString *)mode {
+    if (_closeForSteam || _gameEnded) return;
+    _closeForSteam=YES;
+    [NSUserDefaults.standardUserDefaults setObject:@{@"mode":mode,@"at":NSDate.date} forKey:@"BO2SteamNextStart"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    fprintf(stderr,"[steam-start] closing %s to reconnect with Steam\n",mode.UTF8String);
+    EndRunLog();   // a chosen close, not a crash: the game's quit ends the process itself
+    // The game's own quit saves its settings. Close anyway if it has not returned in time.
+    void (*queue)(const char *)=[self gameFunction:"bo2_cmd_queue"];
+    if (queue) queue("quit");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((queue?6:0)*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+        fprintf(stderr,"[steam-start] closed without waiting for the game\n");
+        BO2RL_End(@"restart-for-steam");
+        fflush(stderr);
+        _exit(0);
+    });
+}
 - (void)handleGuestMenu {
     bool (*take)(char *,size_t)=[self gameFunction:"bo2_unc_menu_action"];
     char buffer[80];
-    if (!take || !take(buffer,sizeof(buffer)) || _uncBusy || ![self uncAtMenu] || self.presentedViewController) return;
+    if (!take || !take(buffer,sizeof(buffer))) return;
     NSString *command=[NSString stringWithUTF8String:buffer];
+    // STEAM is always answered: take() has already removed the tap, so a quiet return here would look like a dead button.
+    if ([command isEqual:@"bo2_unc_steam"]) {
+        fprintf(stderr,"[steam-tap] received: busy=%d atMenu=%d presented=%d online=%d\n",
+                _uncBusy,[self uncAtMenu],self.presentedViewController!=nil,_onlineRequested);
+        [self connectSteam];
+        return;
+    }
+    if (_uncBusy || ![self uncAtMenu] || self.presentedViewController) return;
     NSString *setupPrefix=@"bo2_unc_find setup:";
     if ([command hasPrefix:setupPrefix]) {
         [self presentUNCHostSetup:[command substringFromIndex:setupPrefix.length]];
@@ -1848,11 +1950,6 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         return;
     }
     if(_publisher)return;
-    if ([command isEqual:@"bo2_unc_steam"]) {
-        [self finishUNCAttempt:@"After signing in, reopen the app and choose Multiplayer to use your Steam account."];
-        [BO2SteamSignIn presentFromViewController:self];
-        return;
-    }
     if ([command isEqual:@"bo2_unc_refresh"]) { [self refreshGuestDirectory]; return; }
     if ([command isEqual:@"bo2_unc_find popular"]) {
         _findPopular=YES;
@@ -2983,6 +3080,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
         EndRunLog();
         BO2RL_ModeStop(result);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_closeForSteam) { BO2RL_End(@"restart-for-steam"); _exit(0); }
             self->_gameEnded=YES;
             [self endUNCMatch];
             [self->_menuRequest cancel];self->_menuRows=nil;self->_joinPin=nil;[self->_uncSession cancel];self->_uncSession=nil;self->_uncPin=nil;
