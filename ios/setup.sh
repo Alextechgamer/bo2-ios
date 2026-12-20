@@ -55,7 +55,7 @@ UPSTREAM=218dc8040956c0ec033eed02fe39866b7967892a   # bo2-mac v0.2.0-test.4
 VPX=v1.15.2
 TCI=e3f075a62742913bb734a55a474aec65c9e5745e          # github.com/1rhino2/unicorn-tci
 HKSC=afa5ace6b2d11891b094ca637ccc772b9ef4ea59         # github.com/Jake-NotTheMuss/hksc
-LINK_REV=0.8.21
+LINK_REV=0.8.23
 ONLINE=${ONLINE:-1}
 PRIVATE_SERVER=${PRIVATE_SERVER:-1}
 # The link stage changes folder, so the scripts' path is made absolute here.

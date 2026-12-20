@@ -47,6 +47,8 @@ no kit release of its own). Like 0.8.21 it ships no app: each player builds thei
   frame for each mode, so you can measure it on your own phone. We give no speed-up figure for the kit: none was measured on a build made from it.
 - `ios/interp_vas_mps.txt` lists six more code addresses that an iPhone Multiplayer match ran through the interpreter; they are translated
   ahead of time like the others (`NO_INTERP_LIFT=1` still leaves them out).
+- `setup.sh` now links with release label 0.8.23 (it was 0.8.21), so a build folder from an older release re-links: the runtime is compiled again
+  with the two release patches and the longer interpreter list. The convert and fold stages are not repeated.
 - `BO2_RUNTIME_DLCZM_NAMES` (`ios/InstalledContent.h`, default 1) says whether the game's runtime also accepts `dlczmN_load_zm.ff`
   for Zombies packs. It is 1 because the runtime patch above adds that; build the launcher with `-DBO2_RUNTIME_DLCZM_NAMES=0` if you
   link game frameworks without the patch, so the screen and the game agree.
