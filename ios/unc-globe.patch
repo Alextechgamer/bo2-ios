@@ -1,0 +1,42 @@
+--- a/runtime/gfx/metal_backend.mm
++++ b/runtime/gfx/metal_backend.mm
+@@ -23,4 +23,5 @@
+ #import <ImageIO/ImageIO.h>
+ #import <Metal/Metal.h>
++extern "C" id<MTLTexture> ios_unc_globe_texture(id<MTLDevice>) __attribute__((weak_import));
+ #include <sys/stat.h>
+ #include <sys/time.h>
+@@ -748,6 +749,7 @@
+ // attribute-index map HLSLcc chose (parsed out of the MSL by the bridge).
+ struct ShaderRec {
+     id<MTLFunction> fn;
++    bool populationGlobe = false;
+     std::unordered_map<std::string, uint32_t> attrs;
+     // Metal texture index -> D3D shader-resource slot. HLSLcc renumbers textures
+     // from zero in declaration order, so binding slot k at index k feeds the shader
+@@ -2403,6 +2405,16 @@
+                             fprintf(stderr, "[SRV-CIBLE] ps=%016llx lit sa propre cible %08x (indice %d) : %s (#%llu, BO2_SRV_CIBLE_NULL)\n",
+                                     (unsigned long long)r.ps, res, i, d3d ? "NULL comme D3D11" : "lue telle quelle", (unsigned long long)n);
+                         if (d3d) bound = fallback;
++                    }
++                    // Retail globe PS reads its heat layer at D3D t2. A pair
++                    // of unused PerObjectConsts.scriptVector0 components
++                    // identifies UNC pages without changing the stock globe.
++                    if (d3d_slot == 2 && declared && ps_rec && ps_rec->populationGlobe &&
++                        ios_unc_globe_texture && r.pscb[1].size() >= 384) {
++                        float marker[2];
++                        memcpy(marker, r.pscb[1].data() + 376, sizeof(marker));
++                        if (marker[0] == 617.f && marker[1] == 953.f)
++                            bound = ios_unc_globe_texture(g_device) ?: g_nulltex;
+                     }
+                     if (!g_c49 || g_c49e.tex[i] != bound) {
+                         [enc2 setFragmentTexture:bound atIndex:i]; g_c49e.tex[i] = bound; ++g_c49_n[8];
+@@ -4861,6 +4873,8 @@
+                 if (fn) {
+                     g_shader_fn[st.obj] = fn;
+                     ShaderRec rec; rec.fn = fn; rec.msl_h = msl_fnv64(st.msl);
++                    rec.populationGlobe = st.is_pixel && st.msl.find("heatmapSampler") != std::string::npos &&
++                        st.msl.find("DayMap") != std::string::npos && st.msl.find("Mesh") != std::string::npos;
+                     if (st.is_pixel)   // "    depth2d<float, access::sample > shadowmapSamplerSpot [[ texture(5) ]] ," on one line
+                         for (size_t p = 0; (p = st.msl.find("depth2d<", p)) != std::string::npos; p += 8) {
+                             const size_t q = st.msl.find("[[ texture(", p);

@@ -40,7 +40,15 @@ HOOKS = {
     "send": (0x77eeb0,0x77ff60), "receive": (0x77eb60,0x77fc10), "ui_dispatch": (0x9333a0,0x930360),
     "allocate": (0x54f700,0x5516b0), "audio_fill": (0x830d60,0x831d40), "gamestate_long": (0x6cd630,0x6ce640),
     "client_memory": (0x554df0,0x556dd0), "server_id": (0x558320,0x5592f0), "packet_event": (0x553800,0x5557a0),
-    "lua_init": (0x938090,0x935060), "lua_read": (0x9386b0,None),
+    "lua_init": (0x938090,0x935060), "lua_read": (0x9386b0,0x935680),
+    "disconnect": (0x554450,None),
+    "cbuf": (0x6bad90,None),
+    "lua_lookup": (0x938710,0x9356e0),
+    # UNC lobby join (Multiplayer only): retail party code against a plain UDP host. See PlutoniumLAN.cpp.
+    "convert": (0x77fa10,None), "conn_status": (0x59fe40,None), "dw_register": (0x5a0ac0,None),
+    "incoming_address": (0x59fec0,None),
+    "usercmd_byte": (0x6cddc0,None), "read_usercmd_byte": (0x6cde10,None),
+    "session_mode": (0x6bf6b0,None), "session_bit2": (0x6bf810,None),
 }
 
 
@@ -169,6 +177,9 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     extra = [] if mode=="sps" else ["win32/cull_native.cpp","win32/match_rules.cpp"]
     sources = [src/"runtime"/name for name in (*RUNTIME,*extra)]
     sources.append(root/"ios/SteamRuntimeProvider.mm")
+    if mode=="zms": sources.append(root/"ios/HijackedSoundBank.cpp")
+    if mode in ("mps", "zms"):
+        sources.append(root/"ios/UNCGlobeTexture.mm")
     if online: sources.append(root/"ios/dw_online.cpp")
     # The Steam transport replaces the guest's Winsock imports when the launcher asks for it at startup.
     switches = {"remaining_dlls_impl.cpp": ["-DBO2_NATIVE_WINSOCK"], "dw_online.cpp": ["-DBO2_DW_ACCOUNT_SESSION"]}
@@ -202,6 +213,18 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
     if not all(p.is_file() for p in inputs):
         raise RuntimeError("The conversion has not finished producing iOS objects")
     nm = str(tc/"llvm@17/bin/llvm-nm")
+    if mode=="zms":
+        listing=subprocess.check_output([nm,"-A",*map(str,inputs)],text=True)
+        owners=[line.rsplit(": ",1)[0] for line in listing.splitlines() if line.endswith(" T _sub_584740")]
+        if len(owners)!=1:
+            raise RuntimeError("Expected one Zombies soundbank pointer loader")
+        obj=Path(owners[0])
+        imports=subprocess.check_output([nm,"-u","-j",str(obj)],text=True).splitlines()
+        if "_sub_59a8e0" not in imports:
+            raise RuntimeError("The Zombies bank loader no longer imports its stock registrar")
+        wrapped=output/"local-bank-loader.o"
+        run([str(tc/"llvm@17/bin/llvm-objcopy"),"--redefine-sym","_sub_59a8e0=_bo2_register_zm_soundbank",str(obj),str(wrapped)])
+        inputs[inputs.index(obj)]=wrapped
     def defined(objects):
         text = subprocess.check_output([nm,"--defined-only","--extern-only","-j",*map(str,objects)],text=True)
         return set(re.findall(r"^_sub_[a-fA-F0-9]+(?:_impl\d*)?$", text, re.M))
@@ -260,14 +283,19 @@ def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=N
             f".globl _pluto_original_{name}\n_pluto_original_{name}:\n.rept 6\n nop\n.endr\n" for name in targets)+lua_asm)
         trampoline = output/"entry.o"
         run(clang+["-c",str(asm),"-o",str(trampoline)])
-        transport = [shim,trampoline]
+        unc = output/"unc.o"
+        run(clang+["-std=c++17","-O2","-DADDRESS_SIZE_BITS=32",
+            "-I"+str(tc/"remill/include"),"-I"+str(src/"runtime/win32"),
+            "-c",str(root/"ios/UNCTransport.cpp"),"-o",str(unc)])
+        transport = [shim,trampoline,unc]
     framework = output/(mode+".framework")
     framework.mkdir(exist_ok=True)
     binary=framework/mode
     cmd = clang+["-dynamiclib","-install_name",f"@rpath/{mode}.framework/{mode}","-o",str(binary),
         *map(str,[host,bridge,*inputs,*runtime,*shader_objects,*transport,vpx,unicorn]),
         "-lz","-lc++",*[a for f in ("Foundation","UIKit","Metal","QuartzCore","GameController",
-        "AudioToolbox","CoreGraphics","ImageIO","CoreFoundation","CoreHaptics") for a in ("-framework",f)]]
+        "AudioToolbox","CoreGraphics","ImageIO","CoreFoundation") for a in ("-framework",f)],
+        "-weak_framework","CoreHaptics"]   # rumble (pad_gc.mm): weak, an older system just has no haptics
     attempt=subprocess.run(cmd,capture_output=True,text=True)
     (output/"first-link.log").write_text(attempt.stderr)
     if attempt.returncode:

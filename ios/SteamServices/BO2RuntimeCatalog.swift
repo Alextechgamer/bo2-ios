@@ -66,7 +66,7 @@ struct BO2RuntimeCatalog {
     func entry(appID: UInt32) -> BO2RuntimeEntry? { entries[appID] }
 
     /// Run off the main actor: sections are large and must be streamed.
-    func check(appID: UInt32, bundleRoot: URL, gameRoot: URL?, downloaded: Bool) throws -> Availability {
+    func check(appID: UInt32, bundleRoot: URL, gameRoot: URL?, downloaded: Bool, requireExecutable: Bool = true) throws -> Availability {
         guard let entry = entries[appID] else { return .unavailable("Runtime unavailable for this game") }
         guard entry.nativeProvider else { return .unavailable("Steam session support is unavailable in this runtime") }
         let framework = bundleRoot.appendingPathComponent("Frameworks/\(entry.mode).framework/\(entry.mode)")
@@ -76,7 +76,7 @@ struct BO2RuntimeCatalog {
             return .unavailable("Runtime files do not match this build")
         }
         guard let gameRoot,
-              FileManager.default.fileExists(atPath: gameRoot.appendingPathComponent(entry.executable).path),
+              !requireExecutable || FileManager.default.fileExists(atPath: gameRoot.appendingPathComponent(entry.executable).path),
               FileManager.default.fileExists(atPath: gameRoot.appendingPathComponent("zone/all").path) else {
             return .unavailable("Game files are not installed")
         }

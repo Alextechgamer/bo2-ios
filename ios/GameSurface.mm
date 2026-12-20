@@ -1,8 +1,10 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <mach/mach.h>
+#import "InstalledContent.h"
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 
 // Each mode framework owns its input queue and renderer. The launcher draws
 // the touch controls over this view (TouchOverlay.m); a touch that reaches
@@ -32,6 +34,10 @@ extern "C" bool ios_steam_owns(void *, uint32_t app) {
     return [SteamReceipt()[@"owned"] containsObject:@(app)];
 }
 extern "C" bool ios_steam_dlc(void *, uint32_t app) {
+#if defined(BO2_TARGET_MPS)
+    const char *root=getenv("BO2_GAME_DIR");
+    if(app==219091 && root && BO2NuketownMPInstalled([NSString stringWithUTF8String:root],ios_steam_owns(nullptr,app)))return true;
+#endif
     return [SteamReceipt()[@"installed"] containsObject:@(app)];
 }
 

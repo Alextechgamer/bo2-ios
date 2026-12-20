@@ -81,7 +81,11 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     UILabel *_fpsStatus;
     void (*_fpsCommand)(const char *);
     BOOL _requestedHighRate;
+    bool (*_uncHost)(void), (*_uncClient)(void);
+    BOOL _restoreShadows;
     double _resumeSprint;
+    UISegmentedControl *_mpResolution;
+    UISegmentedControl *_onlineGraphics;
     CMMotionManager *_motion;
     NSTimeInterval _gyroTime;
     CFTimeInterval _downAt[kPadCount], _releaseAt[kPadCount], _fireLead, _menuAt;
@@ -108,6 +112,10 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     _event = dlsym(handle, "ios_game_event");
     _frameCap = dlsym(handle, "bo2_set_frame_cap");
     _fpsCommand = dlsym(handle, "bo2_cmd_queue");
+    if ([mode isEqualToString:@"mps"]) {
+        _uncHost = dlsym(handle, "bo2_unc_host_lan_active");
+        _uncClient = dlsym(handle, "bo2_unc_active");
+    }
     _perfSet = dlsym(handle, "bo2_perf_mode_set");
     _perfTake = dlsym(handle, "bo2_perf_mode_take");
     _perfKnown = -1;
@@ -267,6 +275,17 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     [_fpsStatus.heightAnchor constraintEqualToConstant:18].active = YES;
     _fpsStatus.adjustsFontSizeToFitWidth = YES;
     NSMutableArray *rows = [NSMutableArray arrayWithObjects:[self row:@"FPS target" control:_fpsChoice], _fpsStatus, nil];
+    if (_uncHost && _uncClient && _fpsCommand) {
+        _onlineGraphics = [[UISegmentedControl alloc] initWithItems:@[@"Normal",@"Off"]];
+        _onlineGraphics.accessibilityLabel = @"UNC match shadows";
+        _onlineGraphics.selectedSegmentIndex = [NSUserDefaults.standardUserDefaults boolForKey:@"BO2UNCNormalShadows"] ? 0 : 1;
+        [_onlineGraphics addTarget:self action:@selector(changeOnlineGraphics) forControlEvents:UIControlEventValueChanged];
+        [rows addObject:[self row:@"UNC shadows" control:_onlineGraphics]];
+        _mpResolution = [[UISegmentedControl alloc] initWithItems:@[@"85%",@"100%"]];
+        _mpResolution.selectedSegmentIndex = [NSUserDefaults.standardUserDefaults boolForKey:@"BO2MPFullResolution"] ? 1 : 0;
+        [_mpResolution addTarget:self action:@selector(changeMPResolution) forControlEvents:UIControlEventValueChanged];
+        [rows addObject:[self row:@"MP scale (restart)" control:_mpResolution]];
+    }
     [rows addObjectsFromArray:@[
                           [self row:@"Layout" control:_style],
                           [self row:@"Look" control:_lookMode], [self row:@"Look speed" control:_speed],
@@ -279,11 +298,38 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
     scroll.layer.cornerRadius = 14;
     scroll.delaysContentTouches = NO;
     content.hidden = NO;
-    content.frame = CGRectMake(0,0,300,396);
+    content.frame = CGRectMake(0,0,300,_onlineGraphics ? 430 : 396);
     scroll.contentSize = content.frame.size;
     [scroll addSubview:content];
     [self addSubview:scroll];
     _panel = scroll;
+}
+- (void)changeMPResolution {
+    [NSUserDefaults.standardUserDefaults setBool:_mpResolution.selectedSegmentIndex==1 forKey:@"BO2MPFullResolution"];
+}
+- (void)changeOnlineGraphics {
+    [NSUserDefaults.standardUserDefaults setBool:_onlineGraphics.selectedSegmentIndex==0 forKey:@"BO2UNCNormalShadows"];
+    [self updateDisplayRate];
+}
+- (void)updateOnlineShadows {
+    if (!_onlineGraphics) return;
+    BOOL reduce = _inMatch && _onlineGraphics.selectedSegmentIndex==1 && (_uncHost() || _uncClient());
+    if (!reduce) {
+        if (_restoreShadows) _fpsCommand("set sm_enable 1");
+        _restoreShadows = NO;
+        return;
+    }
+    if (_restoreShadows || !_arena || !*_arena) return;
+    // Read only the verified MP Boolean dvar in the translated game's dvar pool.
+    // Do not turn shadows back on for a player who already had them off.
+    const uint8_t *base=*_arena;
+    uint32_t record=0,type=0;
+    memcpy(&record,base+0x29a1848,4);
+    if(record<0x2941848 || record>0x29a1848-0x60 || (record-0x2941848)%0x60)return;
+    memcpy(&type,base+record+0x10,4);
+    if(type!=1 || base[record+0x18]!=1)return;
+    _fpsCommand("set sm_enable 0");
+    _restoreShadows=YES;
 }
 - (void)changeFPS {
     NSInteger fps = [[_fpsChoice titleForSegmentAtIndex:_fpsChoice.selectedSegmentIndex] integerValue];
@@ -368,6 +414,7 @@ static NSString *const kLayoutKey = @"BO2TouchLayout2", *const kGamepadLayoutKey
 // This runs every 2 s, so the limiter follows thermal changes mid-match; 0 means no limiter.
 // BO2_FPS_TEST_THERMAL (0-3) and BO2_FPS_TEST_LOWPOWER (0/1) replace the real readings for testing on a cool device.
 - (void)updateDisplayRate {
+    [self updateOnlineShadows];
     NSProcessInfo *device = NSProcessInfo.processInfo;
     NSInteger thermal = device.thermalState;
     BOOL lowPower = device.lowPowerModeEnabled;

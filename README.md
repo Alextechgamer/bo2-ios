@@ -17,7 +17,7 @@ The statically recompiled game from [bo2-mac](https://github.com/adrbn/bo2-mac),
 ![status: experimental](https://img.shields.io/badge/status-experimental-f4f1ea?style=flat-square&labelColor=0b0b0c)
 
 <sub>[Abstract](#abstract) · [Controls](#controls) · [Repository](#repository) · [Legal](#legal)</sub><br>
-<sub>Experimental, kit release 0.8.21, updated 2026-12-16 · tried on one iPhone 17 Pro Max and the iOS 26 simulator</sub>
+<sub>Experimental, kit release 0.8.23, updated 2026-12-19 · tried on one iPhone 17 Pro Max and the iOS 26 simulator</sub>
 
 </div>
 
@@ -50,8 +50,18 @@ password or a QR code and Steam Guard, and hands the game a real Steam identity,
 app tickets. With that, the stock game client reaches the official online service and joins public matches. A
 second transport joins LAN-mode private servers by address, over Wi-Fi or through a Mac over USB.
 
+The launcher also includes a [UNC server browser](docs/UNC.md). Discovery is implemented; UNC joining and
+crossplay are still in development.
+
 Because iOS forbids JIT, the static translation is what makes this possible at all: the app is ordinary signed
 ARM64 code.
+
+## What's new in 0.8.23
+
+One **GameFiles** folder in the Files app now holds every set of game files (the Steam download in `GameFiles/Steam`, a copy from a PC in
+a folder of its own). **Game Files** lists the sets, shows what each is missing, and the app remembers the one you pick. Saves are shared
+between sets, extra PC files in a set are ignored, and DLC packs show whether their files are there and whether your account owns them.
+See [docs/INSTALL.md](docs/INSTALL.md#game-files) and [CHANGELOG.md](CHANGELOG.md).
 
 ## What's new in 0.8.21
 
@@ -209,6 +219,10 @@ long build and resumes where it stopped. With `TEAM` set it signs with your Xcod
 for SideStore or a signing service. The app then downloads your game files from Steam on the phone (**Game Files**). There is no ready-made IPA: the app contains the game's code, so each player builds
 their own. The setup links online play into Multiplayer and Zombies and the private-server transport into Zombies;
 Multiplayer on private servers also needs your own capture of the server's interface scripts.
+
+For local Zombies with **Perk Limit Removed**, choose **Game Files → Play Zombies With Perk Limit Removed** and select
+`Perk_Limit_Removed-compiled.gsc` in Files. The launcher recognizes the tested 492-byte version by SHA-256.
+The stock TranZit map ran in the iPhone simulator with the live perk purchase limit set to nine. Custom sessions use a separate players folder.
 
 Hosting and joining private servers, the Mac relay, the USB fallback and the match verifiers are in
 [docs/PRIVATE-SERVERS.md](docs/PRIVATE-SERVERS.md).

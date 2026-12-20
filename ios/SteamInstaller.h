@@ -1,4 +1,4 @@
-#import <AuthenticationServices/AuthenticationServices.h>
+#import <AuthenticationServices/ASWebAuthenticationSession.h>
 #import <CommonCrypto/CommonDigest.h>
 
 

@@ -1,0 +1,124 @@
+--- a/runtime/gfx/metal_backend.mm
++++ b/runtime/gfx/metal_backend.mm
+@@ -1684,6 +1684,10 @@
+ uint64_t g_rd_seq = 0, g_rd_frame_seq = 0;
+ // Published and consumed with the draw list under g_rd_mu.
+ static double g_ready_time = 0;
++static bool traceMetalFrame(uint64_t sequence) {
++    static const bool full = bo2_env_on("BO2_FULL_FRAME_TRACE");
++    return full || sequence == 1 || (sequence && sequence % 600 == 0);
++}
+ std::atomic<uint64_t> g_draws_seq{0};
+ // A PER-FRAME RECORD CAP IS A HEAD CUT, NOT A THROTTLE. This list was bounded at
+ // 1024 records while the frontend submits several thousand draws per frame AND
+@@ -2747,16 +2751,17 @@
+         double drawMs = 0, deviceWaitMs = 0;
+         uint64_t drawCalls = 0;
+         bo2_draw_timing_take(&drawMs, &deviceWaitMs, &drawCalls);
+-        fprintf(stderr, "[frame-prep] %llu %.3f %.3f %.3f %.3f %.3f %.3f %llu %llu\n",
+-                (unsigned long long)g_rd_frame_seq,
+-                prepFirstDraw ? (now - prepFirstDraw) * 1000 : 0,
+-                drawMs, prepRecordSeconds * 1000, prepLockSeconds * 1000,
+-                (publishEntered - publishRequested) * 1000, deviceWaitMs,
+-                (unsigned long long)drawCalls, (unsigned long long)prepDrawCalls);
++        if (traceMetalFrame(g_rd_frame_seq)) {
++            fprintf(stderr, "[frame-prep] %llu %.3f %.3f %.3f %.3f %.3f %.3f %llu %llu\n",
++                    (unsigned long long)g_rd_frame_seq,
++                    prepFirstDraw ? (now - prepFirstDraw) * 1000 : 0,
++                    drawMs, prepRecordSeconds * 1000, prepLockSeconds * 1000,
++                    (publishEntered - publishRequested) * 1000, deviceWaitMs,
++                    (unsigned long long)drawCalls, (unsigned long long)prepDrawCalls);
++            fprintf(stderr, "[frame-ready] %llu %.3f\n", (unsigned long long)g_rd_frame_seq, interval);
++        }
+         prepFirstDraw = prepRecordSeconds = prepLockSeconds = 0;
+         prepDrawCalls = 0;
+-
+-        fprintf(stderr, "[frame-ready] %llu %.3f\n", (unsigned long long)g_rd_frame_seq, interval);
+     } else {
+         static uint64_t skipped = 0;
+         if (++skipped == 1 || (skipped % 500) == 0)
+@@ -4019,7 +4024,7 @@
+     if (NSThread.isMainThread) {
+         PumpTiming timing;
+         bool result = pump_on_main(timing);
+-        if (timing.submitted)
++        if (timing.submitted && traceMetalFrame(timing.frame))
+             fprintf(stderr, "[render-pump] %llu 0 0 %.3f\n",
+                     (unsigned long long)timing.frame, timing.encodeSeconds * 1000);
+         return result;
+@@ -4033,7 +4038,7 @@
+         result = pump_on_main(timing);
+     });
+     double resumed = CACurrentMediaTime();
+-    if (timing.submitted)
++    if (timing.submitted && traceMetalFrame(timing.frame))
+         fprintf(stderr, "[render-pump] %llu %.3f %.3f %.3f\n",
+                 (unsigned long long)timing.frame, (entered - dispatched) * 1000,
+                 (resumed - dispatched) * 1000, timing.encodeSeconds * 1000);
+@@ -6470,7 +6475,7 @@
+         [cb commit];
+         timing.frame = timed_seq;
+         timing.submitted = true;
+-        if (timed_seq) {
++        if (timed_seq && traceMetalFrame(timed_seq)) {
+             fprintf(stderr, "[frame-submit] %llu %.3f %.3f %.3f\n",
+                     (unsigned long long)timed_seq, (timed_pickup - timed_ready) * 1000,
+                     (commitStart - timed_pickup) * 1000, (commitStart - timed_ready) * 1000);
+--- a/runtime/input/pad_gc.mm
++++ b/runtime/input/pad_gc.mm
+@@ -212,10 +212,16 @@
+     return std::chrono::duration_cast<std::chrono::nanoseconds>(
+         std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
++static bool fullInputTrace() {
++    static const bool full = bo2_env_on("BO2_FULL_FRAME_TRACE");
++    return full;
++}
+ extern "C" void bo2_pace_report(int user, int mode, int picked, int calls, uint64_t ns) {
+     static uint64_t frame = 0;
++    ++frame;
++    if (!fullInputTrace() && frame != 1 && frame % 600 != 0) return;
+     fprintf(stderr, "[pace] %llu %d %d %d %d %.3f\n",
+-            (unsigned long long)++frame, user, mode, picked, calls, double(ns) / 1000000.);
++            (unsigned long long)frame, user, mode, picked, calls, double(ns) / 1000000.);
+ }
+ 
+ // The counters use guest frame-loop iterations, which can differ from rendered frames.
+@@ -295,7 +301,7 @@
+     if (!std::isfinite(distance) || distance > 0.19 || hand >= 32767) return false;
+     static uint64_t lastRangeLog = 0;
+     uint64_t sampleTime = bo2_pace_clock()/1000000;
+-    if (sampleTime - lastRangeLog >= 200) {
++    if (fullInputTrace() && sampleTime - lastRangeLog >= 200) {
+         fprintf(stderr, "[assist-range] %llu %d %.1f %.5f\n",
+                 (unsigned long long)sampleTime, int(fromNative), view[0], distance);
+         lastRangeLog = sampleTime;
+@@ -343,14 +349,14 @@
+     bool active = physical && (combined.lt > 30 || steering) && pullRightStick(combined);
+     if (active != wasActive) {
+         ++g_paquet;
+-        fprintf(stderr, "[pad-friction] active=%d\n", active);
++        if (fullInputTrace()) fprintf(stderr, "[pad-friction] active=%d\n", active);
+         wasActive = active;
+     }
+     static int lastOutX = 0, lastOutY = 0;
+     if (combined.rx != lastOutX || combined.ry != lastOutY) ++g_paquet;
+     lastOutX = combined.rx;
+     lastOutY = combined.ry;
+-    if (enabled && g_ctl && !g_script_actif) {
++    if (enabled && g_ctl && !g_script_actif && fullInputTrace()) {
+         static int previous[] = {65536, 65536, 65536, 65536, -1, -1};
+         int sample[] = {rawX, rawY, combined.rx, combined.ry, active, combined.lt};
+         if (std::memcmp(previous, sample, sizeof sample)) {
+--- a/runtime/win32/remaining_dlls_impl.cpp
++++ b/runtime/win32/remaining_dlls_impl.cpp
+@@ -5031,7 +5031,8 @@
+             static uint32_t draws = 0;
+             // First 40 in full, then every 1000: the cap alone made the total
+             // unreadable (it looked pinned at 40 once draws finally started).
+-            if (draws < 40 || draws % 1000 == 0)
++            static const bool traceDraws = bo2_env_on("BO2_FULL_FRAME_TRACE");
++            if (traceDraws && (draws < 40 || draws % 1000 == 0))
+                 // [esp] = guest return address of the vtbl call — identifies WHICH
+                 // backend function issues this draw (the working example to trace
+                 // backwards from: only the bg quad is ever drawn, LUI never emits).

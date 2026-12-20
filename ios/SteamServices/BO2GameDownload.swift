@@ -27,6 +27,9 @@ final class BO2GameDownload: NSObject {
     private static var task: Task<Void, Never>?
 
     @objc(isRunning) static var isRunning: Bool { task != nil }
+    /// True only when the last run went all the way through (not paused, not failed). A paused run can leave files at
+    /// full size with holes, so the files alone do not say a run is complete.
+    @objc(lastRunSucceeded) private(set) static var lastRunSucceeded = false
 
     @objc(startWithStatus:)
     static func start(status: @escaping (String, Bool) -> Void) {
@@ -36,10 +39,12 @@ final class BO2GameDownload: NSObject {
             return
         }
         UIApplication.shared.isIdleTimerDisabled = true
+        lastRunSucceeded = false
         task = Task { @MainActor in
             let message: String
             do {
                 try await run { status($0, false) }
+                lastRunSucceeded = true
                 message = "Game files and owned DLC installed. Choose a mode to play."
             } catch is CancellationError {
                 message = "Download paused. Tap Game Files to continue."
@@ -59,15 +64,22 @@ final class BO2GameDownload: NSObject {
         let files = FileManager.default
         let support = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                     appropriateFor: nil, create: true)
-        let installed = support.appendingPathComponent("BO2GameFiles", isDirectory: true)
-        let partial = support.appendingPathComponent("BO2GameFiles.partial", isDirectory: true)
-        let repair = support.appendingPathComponent("BO2GameFiles.repair", isDirectory: true)
-        let retired = support.appendingPathComponent("BO2GameFiles.retired", isDirectory: true)
+        // the download is the set Documents/GameFiles/Steam, which the Files app can see. A first download is
+        // assembled in GameFiles/.Steam.partial (hidden) and renamed when every part is there. The journals stay in
+        // Application Support (they name files by their place in Steam's manifest, not by path).
+        let installed = BO2SteamDownloadFolder()
+        let partial = BO2SteamPartialFolder()
+        // A check of an existing install repairs a copy next to it (hidden by its leading dot, on the same
+        // volume so the copy can share storage and swap in at once); the folder it replaced waits under .retired.
+        let repair = installed.deletingLastPathComponent()
+            .appendingPathComponent(".\(installed.lastPathComponent).repair", isDirectory: true)
+        let retired = installed.deletingLastPathComponent()
+            .appendingPathComponent(".\(installed.lastPathComponent).retired", isDirectory: true)
         let journals = support.appendingPathComponent("BO2GameFiles.download", isDirectory: true)
         try recoverInterruptedPublish(installed: installed, retired: retired)
         // The game folder is never written while it is installed. A first
-        // download fills BO2GameFiles.partial; a check of an existing install
-        // repairs a copy of it in BO2GameFiles.repair. Either one becomes the
+        // download fills .Steam.partial; a check of an existing install
+        // repairs a copy of it in .Steam.repair. Either one becomes the
         // game folder only once every part is there and verified, so a
         // cancelled, failed or out-of-space run leaves the installed files as
         // they were.
@@ -84,41 +96,40 @@ final class BO2GameDownload: NSObject {
         status("Connecting to Steam…")
         let session = BO2SteamServices.shared.session
         try await session.ensureConnected()
+        let account = session.steamID, revision = SteamSignIn.revision
         let fetcher = SteamLibraryFetcher(session: session)
         let downloader = DepotDownloader(session: session)
         // DLC the account owns is installed with the game; the runtime then authorises a pack by ownership.
         status("Checking owned games and DLC with Steam…")
-        let owned = (try? await fetcher.fetchOwnedAppIDs()) ?? []
+        let owned = try await fetcher.fetchOwnedAppIDs()
         var done = 0
-        var refused: Error?
         for (index, app) in apps.enumerated() {
             try Task.checkCancellation()
+            guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
+            guard owned.contains(app.id) else { continue }
             let label = "\(app.name) (\(index + 1) of \(apps.count))"
             status("Reading \(label) from Steam…")
-            guard let info = try await fetcher.fetchInstallInfo(appID: app.id, ownedDLC: owned) else { continue }
-            do {
-                try await downloader.install(info, into: target, journals: journals,
-                    ownedDLC: owned,
-                    ownedDepots: { try? await fetcher.ownedDepotIDs() },
-                    progress: { progress in
-                        switch progress.phase {
-                        case .preparing: status("Checking \(label)…")
-                        case .finishing: status("Finishing \(label)…")
-                        case .downloading:
-                            status(String(format: "Downloading %@ · %.0f%% of %.1f GB · %.1f MB/s", label,
-                                          progress.fraction * 100, Double(progress.totalBytes) / 1e9,
-                                          progress.bytesPerSecond / 1e6))
-                        }
-                    })
-                done += 1
-            } catch SteamError.depotKeyNotFound(let depot) {
-                // A mode this account does not own is left out.
-                refused = SteamError.depotKeyNotFound(depot)
-            } catch SteamError.depotNotFound(let id) {
-                refused = SteamError.depotNotFound(id)
+            guard let info = try await fetcher.fetchInstallInfo(appID: app.id, ownedDLC: owned) else {
+                throw SteamError.depotNotFound(app.id)
             }
+            guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
+            try await downloader.install(info, into: target, journals: journals,
+                ownedDLC: owned,
+                ownedDepots: { try? await fetcher.ownedDepotIDs() },
+                progress: { progress in
+                    switch progress.phase {
+                    case .preparing: status("Checking \(label)…")
+                    case .finishing: status("Finishing \(label)…")
+                    case .downloading:
+                        status(String(format: "Downloading %@ · %.0f%% of %.1f GB · %.1f MB/s", label,
+                                      progress.fraction * 100, Double(progress.totalBytes) / 1e9,
+                                      progress.bytesPerSecond / 1e6))
+                    }
+                })
+            done += 1
         }
-        guard done > 0 else { throw refused ?? SteamError.depotNotFound(apps[0].id) }
+        guard session.steamID == account, SteamSignIn.revision == revision else { throw SteamError.disconnected }
+        guard done > 0 else { throw SteamError.depotNotFound(apps[0].id) }
         try Task.checkCancellation()
         if existing {
             status("Installing the checked game files…")
@@ -156,7 +167,7 @@ final class BO2GameDownload: NSObject {
         try? files.removeItem(at: retired)
         var previous = retired
         if renamex_np(repaired.path, installed.path, UInt32(RENAME_SWAP)) == 0 {
-            // `repaired` now names the previous install. As BO2GameFiles.retired
+            // `repaired` now names the previous install. As .Steam.retired
             // an interrupted removal is finished by the next run.
             if (try? files.moveItem(at: repaired, to: retired)) == nil { previous = repaired }
         } else {
@@ -174,7 +185,7 @@ final class BO2GameDownload: NSObject {
     }
 
     /// A run stopped between moving the old folder aside and removing it
-    /// leaves it as BO2GameFiles.retired: it is put back when nothing took its
+    /// leaves it as .Steam.retired: it is put back when nothing took its
     /// place, and removed otherwise.
     private static func recoverInterruptedPublish(installed: URL, retired: URL) throws {
         let files = FileManager.default

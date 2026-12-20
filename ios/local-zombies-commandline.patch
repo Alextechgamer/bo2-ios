@@ -1,0 +1,17 @@
+--- a/runtime/win32/kernel32_impl.cpp
++++ b/runtime/win32/kernel32_impl.cpp
+@@ -6033,6 +6033,13 @@
+ static void impl_GetCommandLineA(State& s) {
+     static uint32_t p = 0;
+-    if (!p) p = guest_write_cstr(GUEST_SCRATCH, "t6sp.exe");
++    if (!p) {
++        const char *line = "t6sp.exe";
++#if defined(BO2_TARGET_ZMS)
++        const char *localMap = getenv("BO2_LOCAL_ZM_HIJACKED");
++        if (localMap && !strcmp(localMap, "1")) line = "t6zm.exe +set fs_game mods/zm_hijacked";
++#endif
++        p = guest_write_cstr(GUEST_SCRATCH, line);
++    }
+     s.gpr.rax.dword = p;
+     win32_stdcall_ret(s, 0);
+ }
