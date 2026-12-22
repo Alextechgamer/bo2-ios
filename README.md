@@ -51,7 +51,8 @@ app tickets. With that, the stock game client reaches the official online servic
 second transport joins LAN-mode private servers by address, over Wi-Fi or through a Mac over USB.
 
 The launcher also includes a [UNC server browser](docs/UNC.md). Discovery is implemented; UNC joining and
-crossplay are still in development.
+crossplay are still in development. It uses [Unbound Network Crossplay (UNC)](https://unc-bo2.fun/).
+You can find the network code and integration guides on [GitHub](https://github.com/Unbound-Project/UNC-NetworkCode).
 
 Because iOS forbids JIT, the static translation is what makes this possible at all: the app is ordinary signed
 ARM64 code.
