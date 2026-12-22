@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
-from runtime_catalog import write_catalog
+from runtime_catalog import LIMITATION, write_catalog
 
 ALL_MODES = ("sps", "mps", "zms")
 EXECUTABLES = {"sps": "t6sp.exe", "mps": "t6mp.exe", "zms": "t6zm.exe"}
@@ -201,7 +201,11 @@ def package(root, game_zip, out, team, work, bundle_id, receipt, library_origin,
             (app/"HijackedNavigation.bin").write_bytes(prepare_navigation(hijacked_zone))
             if hijacked_assets:
                 stage_hijacked_assets(hijacked_assets, app)
-        write_catalog(app, root, MODES)
+        catalog=write_catalog(app, root, MODES)
+        unverified=[entry["mode"] for entry in catalog["entries"] if not entry["originalToUnpackedVerified"]]
+        if unverified:
+            print("warning: downloaded-game compatibility is not verified for "+" ".join(unverified)+". "+LIMITATION+
+                  " Run python3 ios/runtime_catalog.py <work-folder> for what is missing.",flush=True)
         if not unsigned:
             command("codesign","--force","--sign",identity,"--entitlements",ent,app)
             command("codesign","--verify","--deep","--strict",app)

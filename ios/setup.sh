@@ -37,6 +37,9 @@
 #   NO_INTERP_LIFT   1 leaves the blocks the game runs through the interpreter untranslated (the pre-0.8.21 behaviour)   (link)
 #   NO_NATIVE_REVERB 1 keeps the translated Sound Mix reverb instead of the native one                                    (link)
 #   PLUTO_LUA_ZIP  your own capture of the nine r5369 Multiplayer interface scripts
+#   REQUIRE_PROVENANCE  1 makes the check stop when <work>/runtime-provenance.json and the executables it records
+#                (mac-game/, inputs/) do not verify every mode; by default the check only warns that the Steam library
+#                screen will then not offer Play for downloaded games
 set -eu -o pipefail
 [ $# -ge 1 ] || { sed -n '2,40p' "$0"; exit 2; }
 mkdir -p "$1"; ROOT=$(cd "$1" && pwd); shift
@@ -84,6 +87,11 @@ stage_check() {
   python3 "$HERE/check_inputs.py" "$INPUTS" --modes $MODES || die "fix the executable problems above, then run this again"
   tools=$(cat "$APP/Contents/Resources/version" 2>/dev/null || true)
   case $tools in *"${UPSTREAM:0:7}"*) ;; *) say "warning: bo2-mac's tools are '$tools'; this setup was tested with ${UPSTREAM:0:7}";; esac
+  # Downloaded games are offered in the Steam library screen only for modes whose executables have private provenance.
+  strict=""; [ "${REQUIRE_PROVENANCE:-0}" = 1 ] && strict="--strict"
+  # shellcheck disable=SC2086
+  python3 "$HERE/runtime_catalog.py" "$ROOT" --modes $MODES $strict \
+    || die "downloaded-game compatibility is not verified for every mode (see above); REQUIRE_PROVENANCE=1 makes this stop the build"
   free=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
   [ "$free" -ge "${MIN_FREE_GB:-30}" ] || die "$ROOT has $free GB free; 30 is asked for (MIN_FREE_GB overrides)"
   say "check passed"
@@ -233,18 +241,23 @@ stage_link() {
         options="$options --private-server --lua-zip $PLUTO_LUA_ZIP --hksc deps/hksc/src/hksc"
       fi
     fi
-    # A framework is kept only if it was linked with the same transports.
     [ -z "${NO_INTERP_LIFT:-}" ] || options="$options --no-interp-lift"
     [ -z "${NO_NATIVE_REVERB:-}" ] || options="$options --no-native-reverb"
     # (LINK_REV changes whenever the link itself changes, so a folder from an older release relinks.)
     options="$options --rev $LINK_REV"
-    if [ -f "device/$mode/$mode.framework/Info.plist" ] && [ "$(cat "device/$mode/link-options" 2>/dev/null)" = "$options" ]; then continue; fi
+    # A framework is kept only if its binary is there and it was linked from the same inputs (sources,
+    # translation, libraries, tools) with the same options and transports.
+    # shellcheck disable=SC2086
+    inputs=$(python3 "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a \
+      $options --input-digest) || die "$mode: could not read the link inputs"
+    if [ -s "device/$mode/$mode.framework/$mode" ] && [ -f "device/$mode/$mode.framework/Info.plist" ] \
+      && [ "$(cat "device/$mode/link-inputs" 2>/dev/null)" = "$inputs" ]; then continue; fi
     say "linking $mode${options:+ ($options)}"
-    rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options"
+    rm -f "device/$mode/$mode.framework/Info.plist" "device/$mode/link-options" "device/$mode/link-inputs"
     # shellcheck disable=SC2086
     python3 -u "$HERE/link_mode.py" "$ROOT" "$mode" --vpx deps/vpx-ios/libvpx.a --unicorn deps/tci-device/libunicorn.a $options \
       >"link-$mode.log" 2>&1 || die "$mode did not link; see $ROOT/link-$mode.log"
-    echo "$options" >"device/$mode/link-options"
+    echo "$inputs" >"device/$mode/link-inputs"
   done
   if [ "$PRIVATE_SERVER" = 1 ] && ! mp_private; then
     case " $MODES " in *" mps "*) say "Multiplayer has no private-server transport: PLUTO_LUA_ZIP is not set";; esac

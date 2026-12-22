@@ -110,6 +110,10 @@ final class BO2SteamServices: ObservableObject {
         state = .refreshing(previous: previous)
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            // Every exit unregisters this refresh, unless a newer account
+            // generation already replaced it; a refresh left registered would
+            // make every later one return without fetching.
+            defer { if generation == accountGeneration { refreshTask = nil } }
             do {
                 try await session.ensureConnected()
                 try Task.checkCancellation()
@@ -120,8 +124,16 @@ final class BO2SteamServices: ObservableObject {
                 state = .refreshing(previous: previous?.steamID == steamID ? previous : nil)
                 let apps = try await fetchOwnedApps()
                 try Task.checkCancellation()
-                guard generation == accountGeneration, credentialRevision() == accountRevision,
-                      session.steamID == steamID else { return }
+                guard generation == accountGeneration, credentialRevision() == accountRevision else { return }
+                guard session.steamID == steamID else {
+                    // The connection dropped or logged on as another account
+                    // while the list was on its way: it is not shown, and the
+                    // view leaves the refreshing state so Refresh can retry.
+                    let retained = session.steamID == 0 || previous?.steamID == session.steamID ? previous : nil
+                    state = .failed(message: "Steam disconnected before the library arrived. Tap Refresh to try again.",
+                                    previous: retained)
+                    return
+                }
                 state = .ready(BO2SteamLibrarySnapshot(steamID: steamID, apps: apps))
             } catch {
                 guard generation == accountGeneration, credentialRevision() == accountRevision,
@@ -129,7 +141,6 @@ final class BO2SteamServices: ObservableObject {
                 let retained = session.steamID == 0 || previous?.steamID == session.steamID ? previous : nil
                 state = .failed(message: SteamSignIn.message(error), previous: retained)
             }
-            if generation == accountGeneration { refreshTask = nil }
         }
         refreshTask = task
         await task.value

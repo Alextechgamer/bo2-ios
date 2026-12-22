@@ -82,6 +82,60 @@ def prepare_mp_lua(archive, compiler, out):
             f'_bo2_mp_lua_bytes:\n.incbin {json.dumps(str(blob))}\n')
 
 
+def input_digest(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None,
+                 interp_lift=True, native_reverb=True, rev=None):
+    """A digest of everything link() reads, so a rerun of the link stage relinks when any of it changed."""
+    src = root/"conversion"
+    tc = root/"tc"
+    work = src/"boot_cache"/mode
+    here = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    def add(label, value):
+        digest.update(label.encode()+b"\0"+value.encode()+b"\0")
+    def add_file(path):
+        path = Path(path)
+        if not path.is_file():
+            add(str(path), "missing")
+            return
+        content = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024*1024), b""):
+                content.update(chunk)
+        add(str(path), content.hexdigest())
+    add("options", json.dumps([mode, online, private_server, str(vpx), str(unicorn), str(lua_zip), str(hksc),
+                               interp_lift, native_reverb, rev]))
+    # The tools: bo2-mac's toolchain release, and the compiler and SDK this Mac provides.
+    add_file(tc.resolve().parent/"version")
+    for command in (["xcrun","clang++","--version"], ["xcrun","--sdk","iphoneos","--show-sdk-path"]):
+        try:
+            add(" ".join(command), subprocess.run(command, capture_output=True, text=True).stdout)
+        except OSError:
+            add(" ".join(command), "unavailable")
+    # The sources: upstream's runtime, shader converter and tools, and this folder's sources and headers.
+    for folder in (src/"runtime", src/"third_party/HLSLcc", src/"tools"):
+        for path in sorted(folder.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                add_file(path)
+    for path in sorted(here.iterdir()):
+        if path.is_file() and (path.suffix in (".h", ".mm", ".c", ".cpp") or
+                               path.name in ("link_mode.py", "plutonium_sections.py", "interp_lift.py")):
+            add_file(path)
+    # The list of interpreted blocks to translate ahead of time, when that is on.
+    if interp_lift:
+        add_file(here/f"interp_vas_{mode}.txt")
+    # The translation: its generated entry, unit list, objects and sections.
+    for name in ("main.cpp", "ios-units.json", "t6sp_interpose_stubs.cpp", "pe_sections.bin"):
+        add_file(work/name)
+    units = work/"ios-units.json"
+    if units.is_file():
+        for unit in json.loads(units.read_text()):
+            add_file(Path(unit).with_suffix(".ios.o"))
+    # The libraries and, for a private-server Multiplayer link, the scripts and their compiler.
+    for path in (vpx, unicorn, lua_zip, hksc):
+        if path: add_file(path)
+    return digest.hexdigest()
+
+
 def link(root, mode, vpx, unicorn, online=False, private_server=False, lua_zip=None, hksc=None, interp_lift=True, native_reverb=True):
     src = root/"conversion"
     tc = root/"tc"
@@ -312,9 +366,12 @@ if __name__=="__main__":
     p.add_argument("--no-native-reverb",action="store_true",help="keep the translated Sound Mix reverb")
     p.add_argument("--lua-zip",type=Path,help="your r5369 Multiplayer interface scripts (Multiplayer private server)")
     p.add_argument("--hksc",type=Path,help="the Hksc compiler built for T6 (Multiplayer private server)")
+    p.add_argument("--input-digest",action="store_true",help="print a digest of the link's inputs instead of linking")
     a=p.parse_args()
     if a.mode=="sps" and (a.online or a.private_server): p.error("Campaign has no network transport")
     if a.private_server and a.mode=="mps" and not (a.lua_zip and a.hksc):
         p.error("a Multiplayer private-server link needs --lua-zip and --hksc")
-    link(a.root.resolve(),a.mode,a.vpx.resolve(),a.unicorn.resolve(),a.online,a.private_server,
-         a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb)
+    args=(a.root.resolve(),a.mode,a.vpx.resolve(),a.unicorn.resolve(),a.online,a.private_server,
+          a.lua_zip and a.lua_zip.resolve(),a.hksc and a.hksc.resolve(),not a.no_interp_lift,not a.no_native_reverb)
+    if a.input_digest: print(input_digest(*args,rev=a.rev))
+    else: link(*args)

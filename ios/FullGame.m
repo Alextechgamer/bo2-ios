@@ -2621,7 +2621,7 @@ static void WaitForModal(UIViewController *owner, Class kind, CFTimeInterval dea
 }
 - (void)steamDownload {
     if(_installer || _started || _checking || BO2GameDownload.running) return;
-    // Installed files are checked in place and any that differ from Steam's are replaced, so ask first.
+    // Installed files are checked on a copy and any that differ from Steam's are replaced, so ask first.
     if(![BO2SteamDownloadFolder() checkResourceIsReachableAndReturnError:nil]){ [self beginSteamDownload]; return; }
     UIAlertController *ask=[UIAlertController alertControllerWithTitle:@"Check game files with Steam?"
         message:@"Download missing DLC owned by your signed-in Steam account and check existing game files. Files that already match are kept; files that differ from Steam's copy are replaced."
